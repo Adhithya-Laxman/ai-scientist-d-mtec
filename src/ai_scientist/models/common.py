@@ -1,0 +1,43 @@
+"""Shared wire format for the OpenAI-compatible Swiss AI gateway."""
+
+import base64
+from copy import deepcopy
+from dataclasses import dataclass, field
+
+from ai_scientist.documents import PreparedPaper
+
+
+class UnsupportedInput(ValueError):
+    """The model cannot faithfully consume this approved input mode."""
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    key: str
+    model_id: str
+    vision: bool | None = None
+    context_tokens: int | None = None
+    generation: dict = field(default_factory=lambda: {"max_tokens": 16384})
+    references: tuple[str, ...] = ()
+    note: str = "Unspecified sampling settings use provider defaults; live compatibility untested."
+
+
+def build_payload(spec: ModelSpec, paper: PreparedPaper, prompt: str) -> dict:
+    if paper.mode == "markdown" and paper.markdown.strip():
+        content = f"{prompt}\n\n{paper.markdown}"
+    elif paper.mode == "images" and paper.images and spec.vision is True:
+        image_data = paper.image_data or tuple(path.read_bytes() for path in paper.images)
+        content = [
+            {"type": "image_url", "image_url": {
+                "url": "data:image/png;base64," + base64.b64encode(data).decode("ascii"),
+            }} for data in image_data
+        ]
+        content.append({"type": "text", "text": prompt})
+    else:
+        raise UnsupportedInput("This input mode is unsupported.")
+    return {
+        "model": spec.model_id,
+        "messages": [{"role": "user", "content": content}],
+        "stream": False,
+        **deepcopy(spec.generation),
+    }

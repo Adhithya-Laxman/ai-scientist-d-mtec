@@ -1,0 +1,48 @@
+"""Adapter contracts using invented question text only."""
+
+import base64
+from pathlib import Path
+import tempfile
+import unittest
+
+from ai_scientist.documents import PreparedPaper
+from ai_scientist.models.registry import get_model, select_models
+from ai_scientist.models.common import UnsupportedInput
+
+
+class ModelTests(unittest.TestCase):
+    def test_visual_paper_keeps_every_page_and_blocks_unverified_vision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            images = (Path(temp) / "page1.png", Path(temp) / "page2.png")
+            for image in images:
+                image.write_bytes(b"synthetic PNG")
+            paper = PreparedPaper("synthetic", "images", images=images)
+            request = get_model("gemma4-31b").build_request(paper, "Solve the paper.")
+            content = request["messages"][0]["content"]
+            self.assertEqual([part["type"] for part in content], ["image_url", "image_url", "text"])
+            self.assertEqual(base64.b64decode(content[0]["image_url"]["url"].split(",")[1]), b"synthetic PNG")
+            self.assertEqual(content[-1]["text"], "Solve the paper.")
+            for key in ("qwen3-8b", "glm-5.3"):
+                with self.subTest(model=key), self.assertRaises(UnsupportedInput):
+                    get_model(key).build_request(paper, "Solve the paper.")
+
+    def test_all_is_frozen_to_24_distinct_chat_deployments(self):
+        models = select_models(["all"])
+        self.assertEqual(len(models), 24)
+        self.assertEqual(len({model.MODEL.model_id for model in models}), 24)
+        self.assertTrue(all(callable(model.build_request) for model in models))
+        self.assertEqual(select_models(["qwen3-8b", "qwen3-8b"]), [get_model("qwen3-8b")])
+
+    def test_qwen_request_preserves_whole_paper_and_native_settings(self):
+        paper = PreparedPaper("synthetic", "markdown", markdown="# Problem 1\nCompute 2 + 2.")
+        request = get_model("qwen3-8b").build_request(paper, "Solve every problem.")
+        self.assertEqual(request["model"], "SwissAI-Research/Qwen/Qwen3-8B")
+        self.assertEqual(request["temperature"], 0.6)
+        self.assertEqual(request["top_p"], 0.95)
+        self.assertEqual(request["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertIn("# Problem 1\nCompute 2 + 2.", request["messages"][0]["content"])
+        self.assertFalse(request["stream"])
+
+
+if __name__ == "__main__":
+    unittest.main()

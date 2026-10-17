@@ -1,0 +1,15 @@
+"""qwen3.8-27b: settings and wire-format construction only."""
+
+from .common import ModelSpec, build_payload
+
+MODEL = ModelSpec(
+    key="qwen3.8-27b", model_id="SwissAI-Research/Qwen/Qwen3.8-27B",
+    vision=None, context_tokens=262144,
+    generation={"max_tokens": 16384},
+    references=("https://huggingface.co/Qwen/Qwen3.8-27B", "https://api.swissai.svc.cscs.ch/v1/models",),
+    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. max_tokens is an explicit client budget, not a claimed server ceiling.",
+)
+
+
+def build_request(prepared_paper, prompt) -> dict:
+    return build_payload(MODEL, prepared_paper, prompt)
