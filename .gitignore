@@ -1,0 +1,12 @@
+data/
+# Local credentials, dataset inventories, and generated output
+.env
+.env.*
+/structure_of_raw_data.txt
+/results/
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+/build/
+/dist/
