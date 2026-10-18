@@ -96,7 +96,8 @@ def _workspace(repo, workspace):
     return workspace, mapping
 
 
-def _configuration(repo, toolkit, config):
+def load_marking_specification(repo, toolkit, config):
+    """Validate a private human specification without opening rubric PDFs or using a model."""
     config = Path(config).absolute()
     require_private(repo, [config])
     raw = read_json(config)
@@ -123,7 +124,7 @@ def _csv(path, fields, rows):
 
 def marking_template(repo, workspace, config, toolkit, output):
     workspace, mapping = _workspace(repo, workspace)
-    config, specification = _configuration(repo, toolkit, config)
+    config, specification = load_marking_specification(repo, toolkit, config)
     output = Path(output).absolute()
     metadata_path = output.with_suffix(output.suffix + ".metadata.json")
     require_private(repo, [output, metadata_path])
@@ -145,7 +146,7 @@ def marking_template(repo, workspace, config, toolkit, output):
 
 def compile_marks(repo, workspace, config, toolkit, marks, output_dir, *, reviewed=False, require_complete=False):
     workspace, mapping = _workspace(repo, workspace)
-    config, specification = _configuration(repo, toolkit, config)
+    config, specification = load_marking_specification(repo, toolkit, config)
     marks, output_dir = Path(marks).absolute(), Path(output_dir).absolute()
     sidecar = marks.with_suffix(marks.suffix + ".metadata.json")
     require_private(repo, [marks, sidecar, output_dir / "benchmark_scores.csv"])

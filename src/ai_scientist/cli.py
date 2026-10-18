@@ -57,6 +57,7 @@ def _parser():
             command.add_argument("--requests-per-minute", type=float, default=10)
             command.add_argument("--max-attempts", type=int, default=3)
             command.add_argument("--limits-file", type=Path, help="local verified deployment limits and tokenizer paths")
+            command.add_argument("--strategy", choices=("baseline", "question-types"), default="baseline")
     return parser
 
 
@@ -104,11 +105,13 @@ def main(argv=None):
             if set(limits) != {"schema_version", "models"} or limits["schema_version"] != 1 or not isinstance(limits["models"], dict):
                 raise PipelineError("Deployment limits file must contain schema_version 1 and models.")
             print(f"Run {run_id}: starting approved-input checks and model execution.", flush=True)
+            from .strategies import baseline, question_types
             directory = asyncio.run(run(
                 args.input, args.models, repo=repo, run_id=run_id, resume=args.resume,
                 api_key=os.environ.get("SWISSAI_RESEARCH_API_KEY"),
                 options=RunOptions(args.concurrency, args.requests_per_minute, args.max_attempts),
                 deployment_limits=limits["models"],
+                strategy=question_types if args.strategy == "question-types" else baseline,
             ))
             with (directory / "responses.csv").open(encoding="utf-8", newline="") as stream:
                 counts = Counter(row["status"] for row in csv.DictReader(stream))
