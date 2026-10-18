@@ -65,6 +65,20 @@ def _workspace(repo, workspace):
     digest = mapping.pop("fingerprint")
     if fingerprint(mapping) != digest or mapping.get("schema_version") != 1:
         raise PipelineError("Submission mapping changed; create a fresh export batch.")
+    batch_path = workspace.parent / "batch.json"
+    require_private(repo, [batch_path])
+    batch = read_json(batch_path)
+    batch_digest = batch.pop("fingerprint")
+    if (fingerprint(batch) != batch_digest or mapping["document_id"] != workspace.name
+            or workspace.name not in batch["papers"]):
+        raise PipelineError("Export batch changed; create a fresh batch.")
+    for name, expected_hash in batch["run_config_hashes"].items():
+        if Path(name).name != name or not name.endswith(".config.json"):
+            raise PipelineError("Invalid exported run configuration path.")
+        artifact = workspace.parent / "Runs" / name
+        require_private(repo, [artifact])
+        if file_hash(artifact) != expected_hash:
+            raise PipelineError("Exported run settings changed; create a fresh batch.")
     for submission in mapping["submissions"]:
         stem = submission["submission_id"]
         if not re.fullmatch(r"Exam[0-9]{6,}", stem):
@@ -144,6 +158,7 @@ def compile_marks(repo, workspace, config, toolkit, marks, output_dir, *, review
         raise PipelineError("Flagged conversions require local review and --reviewed-conversions.")
     source_hash = file_hash(marks)
     submissions = {item["submission_id"]: item for item in mapping["submissions"]}
+    criterion_names = {item["rubric_item"]: item["rubric_name"] for item in specification["items"]}
     grades = {}
     with marks.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -155,6 +170,9 @@ def compile_marks(repo, workspace, config, toolkit, marks, output_dir, *, review
             stem = row["submission_id"]
             if stem not in submissions:
                 raise PipelineError("Marking CSV contains an unknown submission.")
+            name = criterion_names.get(row["rubric_item"])
+            if row["rubric_name"].startswith("'") and row["rubric_name"][1:] == name:
+                row["rubric_name"] = name
             if row["human_review_recommended"].lower() not in {"true", "false"}:
                 raise PipelineError("Human review flag must be true or false.")
             review = row["human_review_recommended"].lower() == "true"
@@ -283,8 +301,11 @@ def export_submissions(repo, run_ids, batch_id):
                            "submissions": submissions, "excluded_jobs": excluded}
                 mapping["fingerprint"] = fingerprint(mapping)
                 write_json(workspace / "submission_map.json", mapping)
-            write_json(work / "batch.json", {"schema_version": 1, "batch_id": batch_id,
-                       "run_ids": sorted(set(run_ids)), "papers": sorted(papers)})
+            batch = {"schema_version": 1, "batch_id": batch_id,
+                     "run_ids": sorted(set(run_ids)), "papers": sorted(papers),
+                     "run_config_hashes": {path.name: file_hash(path) for path in (work / "Runs").glob("*.json")}}
+            batch["fingerprint"] = fingerprint(batch)
+            write_json(work / "batch.json", batch)
             for path in work.rglob("*"):
                 if path.is_file():
                     require_private(repo, [target / path.relative_to(work)])

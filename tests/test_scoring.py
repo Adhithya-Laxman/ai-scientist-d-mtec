@@ -75,7 +75,7 @@ class ScoringTests(unittest.TestCase):
         }))
         (config_dir / "rubric_manifest.json").write_text(json.dumps({
             "exam_id": "invented", "expected_total_max_points": 2,
-            "items": [{"rubric_item": "1.a", "rubric_name": "Invented arithmetic",
+            "items": [{"rubric_item": "1.a", "rubric_name": "=Invented arithmetic",
                        "max_points": 2, "part_id": "1", "problem_id": "1", "score_mode": "step",
                        "score_step": 0.5, "notes": "", "dependencies": []}],
         }))

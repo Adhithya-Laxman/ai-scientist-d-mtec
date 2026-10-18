@@ -2,12 +2,19 @@
 
 Whole-paper, questions-only baselines for ETH Data Science Lab Project 22.
 One runner executes every model; separate model modules provide settings and
-request formats. Model answers are collected here, not graded.
+request formats. An offline bridge exports anonymous submissions, accepts
+human-entered criterion marks, and reuses the supervisor's local compiler.
+Rubrics are human-authored and never sent to any model.
+
+See [the system diagram](docs/SYSTEM_DESIGN.md) and
+[published model limits](docs/MODEL_LIMITS.md).
 
 ## Setup
 
 Python 3.11+ on Linux/macOS. LibreOffice (`soffice` or `libreoffice`) is needed
 only when a DOCX cannot be faithfully represented as simple Markdown.
+Chrome or Chromium is needed for local answer-PDF rendering. No model weights,
+GPU, remote PDF conversion service, or model-based grader are needed.
 The current workspace already has a project-local `.venv`. For a fresh checkout:
 
 ```bash
@@ -31,21 +38,25 @@ ai-scientist prepare --input "$QUESTION_PAPER"
 ```
 
 Preparation is entirely local. It prints the prepared directory under
-`data/prepared/<source-sha256>/`, without question text. Open the original and
-the prepared `input.md` or every `page_*.png` yourself, locally. Verify that:
+`data/prepared/<source-sha256>/` and conversion-check status, without question
+text. Verify locally that:
 
 1. The original contains questions only, without answers, rubrics, or annotations
    that reveal solutions.
-2. The prepared input preserves all questions, instructions, equations, figures,
-   numbering, and their order.
+2. Any flagged conversion preserves questions, instructions, equations, figures,
+   numbering, and order. Passing mechanical checks clear routine conversions
+   automatically; they do not prove semantic fidelity of every formula/diagram.
 
 If both checks pass, explicitly record your approval:
 
 ```bash
 ai-scientist approve --input "$QUESTION_PAPER"
+# Only after reviewing a flagged conversion:
+ai-scientist approve --input "$QUESTION_PAPER" --reviewed-conversion
 ```
 
-`approve` is a human attestation, not an automated correctness check. Editing
+`approve` always attests question-only status. Conversion fidelity is accepted
+from passing local checks or an explicit review of flagged content. Editing
 the source or any prepared artifact invalidates its approval. Keep the original
 intact; prepare a changed source as a new input. Tampered caches fail closed.
 
@@ -68,13 +79,26 @@ set +a
 Then run all selected models, or individual model keys, through the same CLI:
 
 ```bash
-ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001
-ai-scientist run --input "$QUESTION_PAPER" --models qwen3-8b gemma4-31b --run-id pilot-001
+ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --limits-file data/deployment_limits.json
+ai-scientist run --input "$QUESTION_PAPER" --models qwen3-8b gemma4-31b --run-id pilot-001 --limits-file data/deployment_limits.json
 ```
 
 Multiple files can follow `--input`; repeated `--input` groups are accepted.
 The entire selected batch must be prepared and approved before any request is
 sent. The console shows operational status and result counts, never answers.
+
+Before real inference, provide verified deployment context/output limits and
+matching local tokenizer assets. Start from
+`config/deployment_limits.example.json`; it is deliberately disabled and has
+an unknown output cap, so copying it unchanged does not enable calls. Do not
+replace an unknown cap with an example budget or the upstream context length.
+Tokenizer/processor assets must already exist locally; runtime downloads and
+remote tokenizer code are disabled. No model weights are loaded. Image counts
+also require a verified matching preprocessing setup. The chosen input count,
+largest permitted output budget, sources and asset hashes are recorded in run
+configuration. Unverified limits, missing assets, and oversized inputs record
+blocked jobs without requests. This setup remains necessary before a live pilot;
+published model cards alone do not verify the gateway's deployment settings.
 
 ## Conversion and model behavior
 
@@ -95,7 +119,8 @@ sent. The console shows operational status and result counts, never answers.
   aliases, and verified duplicate provider copies. Thinking variants remain
   distinct configurations. No run discovers or substitutes models dynamically.
 - Each model module records its exact provider-prefixed ID, public references,
-  declared capabilities, generation budget, and sampling settings. Where native
+  declared capabilities and sampling settings. The runner assigns output
+  budgets after exact local chat-template counting. Where native
   settings are unverified, unspecified values remain provider defaults, explicitly
   noted in the profile. A client budget is not a claim about a server's limit.
 - Report visual coverage separately and compare scores on common supported
@@ -135,12 +160,13 @@ status, timing, reported usage, finish reason, attempts, and error category.
 Missing token usage remains unknown. Truncated/refused/empty answers are
 `incomplete`; unsupported input is separate from `error`. Exit codes: `0` for
 a finished run with no errors/incomplete answers, `1` for an operation blocked
-or failed, `2` for recorded errors/incomplete answers, and `130` for interruption.
+or failed, `2` for recorded errors/incomplete answers or a wholly unsupported
+batch, and `130` for interruption.
 
 Resume explicitly with the same input selection, models, settings, and code:
 
 ```bash
-ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --resume
+ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --limits-file data/deployment_limits.json --resume
 ```
 
 Resume checks the frozen configuration, repairs an incomplete final journal
@@ -151,8 +177,87 @@ budget; a lost connection cannot establish whether the server completed work,
 so exactly-once remote execution cannot be guaranteed.
 
 All data, prepared artifacts, credentials, inventories, and results stay
-gitignored. Never send solutions/rubrics to the solver or paste them into
+gitignored. Never send solutions/rubrics to any model or paste them into
 assistants. Read [AGENTS.md](AGENTS.md) before agent-assisted work.
+
+## Offline scoring bridge
+
+Every operation below is local. The toolkit checkout stays separate, on
+`openai-compatible-endpoints`; its source is not copied or modified. The bridge
+never invokes `score_exams.py`, reads `.env`, or calls a grading model.
+
+Export one or more recorded runs into a fresh snapshot:
+
+```bash
+ai-scientist scoring export --run-id baseline-001 pilot-001 --batch-id comparison-001
+```
+
+```text
+results/scoring/comparison-001/
+├── batch.json                         # Frozen run selection and configuration hashes
+├── Runs/<run-id>.config.json          # Original solver settings
+└── <document-sha256>/                 # One workspace per question paper
+    ├── submission_map.json            # Private model/strategy/run/job linkage and exclusions
+    ├── Answers/Exam000001.md          # Exact original Markdown
+    ├── Records/Exam000001.json        # Original job snapshot
+    └── RawExams/Exam000001.pdf        # Anonymous formatted submission
+```
+
+Nonempty complete and incomplete answers are exported. Failed, empty, and
+unsupported jobs stay in the mapping's exclusions; they are not invented zero
+scores. PDFs render Markdown, tables, code and supported LaTeX math through
+local MathML/Chrome. Remote images/resources are never fetched. Unsupported
+math, images, text-coverage issues and detected overflow flag conversion for
+local review. No model identity is added to PDFs or marking templates; an
+answer can still identify itself in its own text, which is preserved unchanged.
+Mechanical checks are conservative signals, not proof of semantic equivalence.
+
+Once **you** author the marking specification, supply a private toolkit
+`exam_config.json` and `rubric_manifest.json` as described in its
+`docs/ADAPT_AN_EXAM.md` and `docs/FORMATS.md`. Keep
+`approved_for_scoring=false`. Offline compilation needs the config and manifest;
+its configured rubric PDF and prompt paths can remain absent. No rubric is
+created by this project or inferred from solutions. The compiler's ordinary
+filename pattern must accept `Exam000001` (or an equivalent configured pattern).
+
+```bash
+WORKSPACE='results/scoring/comparison-001/<document-sha256>'
+MARKING_CONFIG='data/marking/<paper>/exam_config.json'
+TOOLKIT='../command_line_scoring'
+
+ai-scientist scoring template --workspace "$WORKSPACE" --config "$MARKING_CONFIG" \
+  --toolkit "$TOOLKIT" --output results/human_marks.csv
+```
+
+Fill the blank `awarded_points` and `explanation` cells locally. Retain column
+names/order and generated IDs/names/maxima. Exam-level human-review flag/reason
+must agree across that submission's rows. The template's metadata sidecar pins
+the submission snapshot, marking config/manifest and toolkit code version.
+Missing marks are never interpreted as zero. To compile an interim subset,
+remove **all** rows of an entirely unmarked submission; a marked submission
+must include every criterion. Use `--require-complete` for an exact full batch.
+
+```bash
+ai-scientist scoring compile --workspace "$WORKSPACE" --config "$MARKING_CONFIG" \
+  --toolkit "$TOOLKIT" --marks results/human_marks.csv \
+  --output-dir results/marking-001 --require-complete
+# Add --reviewed-conversions only after inspecting all flagged answer PDFs.
+```
+
+Compilation validates criterion identity, maxima, numeric ranges/grids and
+review flags through the toolkit, then publishes a fresh directory containing:
+
+- Unchanged toolkit `ai_grades.csv`, `ai_grades.xlsx`, and human-review exports.
+- `benchmark_scores.csv`: criterion marks joined to paper/model/strategy/run/job
+  identity and solver status, with `marking_source=human`.
+- `coverage.csv`: graded versus ungraded exported submissions. Consult the
+  submission mapping separately for failed/empty/unsupported exclusions.
+- `evals/*.json`, the exact input marking CSV, and `provenance.json`.
+
+Exports refuse overwrites and reject changed submission artifacts/settings or
+marking specifications. Choose new batch/template/output names after changes.
+The original solver `responses.csv` remains unchanged. Question-wise prompting,
+model grading, and human-authored deterministic marking are not implemented.
 
 ## Code and tests
 
@@ -165,7 +270,10 @@ The baseline strategy supplies `NAME`, `PROMPT`, and
 `build_request(model, prepared_paper)`. The Python runner accepts a strategy
 through this contract, recording it in configuration and CSV. More involved
 harness orchestration can extend the shared runner while retaining adapters,
-prepared inputs, and result contracts; retrieval/tools/scoring are not in v1.
+prepared inputs, and result contracts; retrieval, solver tools, question-wise
+execution and model grading are not in v1. The offline scoring bridge lives in
+`scoring.py`; local answer rendering lives in `submission_pdf.py`, and
+`budgets.py` owns context/output preflight.
 
 ```bash
 python -m unittest discover -s tests -v
