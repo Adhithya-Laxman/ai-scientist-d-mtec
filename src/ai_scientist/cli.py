@@ -22,6 +22,23 @@ def _parser():
     parser.add_argument("--repo", type=Path, help="Git repository root; defaults to the current checkout")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("models", help="list the frozen model selection and vision capability")
+    scoring = commands.add_parser("scoring", help="local submission export and human marking; no model calls")
+    scoring_commands = scoring.add_subparsers(dest="scoring_command", required=True)
+    export = scoring_commands.add_parser("export", help="freeze anonymous answer PDFs from recorded runs")
+    export.add_argument("--run-id", nargs="+", required=True)
+    export.add_argument("--batch-id", required=True)
+    for operation in ("template", "compile"):
+        command = scoring_commands.add_parser(operation, help="offline human marking; no rubric/model uploads")
+        command.add_argument("--workspace", type=Path, required=True)
+        command.add_argument("--config", type=Path, required=True)
+        command.add_argument("--toolkit", type=Path, required=True)
+        if operation == "template":
+            command.add_argument("--output", type=Path, required=True)
+        else:
+            command.add_argument("--marks", type=Path, required=True)
+            command.add_argument("--output-dir", type=Path, required=True)
+            command.add_argument("--reviewed-conversions", action="store_true")
+            command.add_argument("--require-complete", action="store_true")
     for name in ("prepare", "approve", "run"):
         command = commands.add_parser(name, help={
             "prepare": "create local candidate Markdown/page images; never sends requests",
@@ -54,7 +71,18 @@ def main(argv=None):
             repo = Path(result.stdout.strip())
         else:
             repo = args.repo.resolve()
-        if args.command == "prepare":
+        if args.command == "scoring":
+            from .scoring import compile_marks, export_submissions, marking_template
+            if args.scoring_command == "export":
+                directory = export_submissions(repo, args.run_id, args.batch_id)
+            elif args.scoring_command == "template":
+                directory = marking_template(repo, args.workspace, args.config, args.toolkit, args.output)
+            else:
+                directory = compile_marks(repo, args.workspace, args.config, args.toolkit, args.marks,
+                                          args.output_dir, reviewed=args.reviewed_conversions,
+                                          require_complete=args.require_complete)
+            print(f"Local scoring output: {directory.relative_to(repo)}")
+        elif args.command == "prepare":
             for source in args.input:
                 directory = prepare(source, repo)
                 print(f"Prepared for local review: {directory.relative_to(repo)}")
