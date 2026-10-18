@@ -132,6 +132,32 @@ class ScoringTests(unittest.TestCase):
                 text.close()
                 page.close()
 
+    def test_inline_and_display_math_preserve_surrounding_prose(self):
+        import pypdfium2 as pdfium
+        self.record["answer_markdown"] = (
+            "Distance ($d$), speed ($v$), and time ($t$):  \n"
+            "$$\nd = v \\times t\n$$  \nSubstituting values:  \n"
+            "$$\nd = 4 \\times 3 = 12 \\, \\text{m}\n$$  \n\nThe result is twelve metres.\n"
+        )
+        store = RunStore(self.repo, "synthetic-run", {"schema_version": 1}, resume=True)
+        store.save(self.record)
+        store.close()
+        code, output = self.command("export", "--run-id", "synthetic-run", "--batch-id", "synthetic-batch")
+        self.assertEqual(code, 0, output)
+        with pdfium.PdfDocument(self.workspace / "RawExams/Exam000001.pdf") as pdf:
+            extracted = []
+            for page in pdf:
+                text = page.get_textpage()
+                try:
+                    extracted.append(text.get_text_range())
+                finally:
+                    text.close()
+                    page.close()
+        rendered = "\n".join(extracted)
+        self.assertNotIn("$", rendered)
+        self.assertIn("Substituting values:", rendered)
+        self.assertIn("The result is twelve metres.", rendered)
+
     def test_export_groups_papers_keeps_partial_answers_and_freezes_run_settings(self):
         store = RunStore(self.repo, "synthetic-run", {"schema_version": 1}, resume=True)
         store.save({**self.record, "job_id": "2" * 64, "status": "incomplete", "finish_reason": "length"})

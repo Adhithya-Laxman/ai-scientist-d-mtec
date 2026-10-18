@@ -58,7 +58,7 @@ def render_submission(markdown: str, destination: Path, submission_id: str) -> d
                     return " (" + escape(previous.attrGet("href") or "") + ")</span>"
         return "</span>"
 
-    parser = MarkdownIt("js-default").enable("table").use(dollarmath_plugin, renderer=math)
+    parser = MarkdownIt("js-default").enable("table").use(dollarmath_plugin, renderer=math, double_inline=True)
     parser.use(texmath_plugin, delimiters="brackets")
     def math_token(renderer, tokens, index, options, env):
         token = tokens[index]
@@ -120,5 +120,5 @@ math {font-size:1.1em} .flagged {background:#fff1d6}
         if any(word not in actual_words for value in expected for word in re.findall(r"\w+", value)):
             issues.add("text_coverage_requires_review")
         shutil.copyfile(pdf, destination)
-    return {"renderer": "chrome-mathml-v1", "page_count": page_count,
+    return {"renderer": "chrome-mathml-v2", "page_count": page_count,
             "math_count": math_count[0], "issues": sorted(issues), "ready": not issues}
