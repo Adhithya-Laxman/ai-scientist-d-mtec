@@ -67,19 +67,32 @@ def local_path(repo, value):
     return path.absolute() if path.is_absolute() else (repo / path).absolute()
 
 
+def model_selection(value):
+    tokens = value.replace(",", " ").split()
+    if tokens == ["all"]:
+        return tokens
+    numbers = {str(index): key for index, key in enumerate(MODELS, 1)}
+    keys = [numbers.get(token, token) for token in tokens]
+    return list(dict.fromkeys(keys)) if keys and all(key in MODELS for key in keys) else None
+
+
 def setup(repo, session):
     paper = local_path(repo, ask("Question-only PDF/DOCX path"))
     require_private(repo, [paper])
     if (not paper.resolve().is_relative_to(repo / "data/organized/questions")
             or not paper.is_file() or paper.suffix.lower() not in {".pdf", ".docx"}):
         raise PipelineError("Select a PDF/DOCX inside data/organized/questions.")
-    print("Model keys: " + ", ".join(MODELS))
-    selection = ask("Model keys separated by spaces, or all", valid=lambda value:
-                    value == "all" or all(key in MODELS for key in value.split())).split()
+    for index, (key, module) in enumerate(MODELS.items(), 1):
+        vision = {True: "vision", False: "text only", None: "vision unverified"}[module.MODEL.vision]
+        print(f"{index:2}. {key} ({vision})")
+    selection = model_selection(ask("Model numbers/keys separated by spaces or commas, or all",
+                                    valid=lambda value: model_selection(value) is not None))
     limits = local_path(repo, ask("Verified limits JSON path", "data/deployment_limits.json"))
     require_private(repo, [limits])
     if not limits.is_file():
-        raise PipelineError("Create the verified deployment limits and local tokenizer/processor assets first; see README.md.")
+        print("No limits file exists. Public setup can verify qwen3-8b and download its tokenizer files (no weights or keys).")
+        gate("Create the missing limits file and tokenizer assets for the selected model now?")
+        command(repo, "setup", "--models", *selection, "--output", limits)
     toolkit = local_path(repo, ask("Toolkit checkout path", "../command_line_scoring"))
     if not all((toolkit / name).is_file() for name in ("exam_common.py", "compile_ai_grades.py")):
         raise PipelineError("Select the command_line_scoring source checkout.")
@@ -255,7 +268,9 @@ def classify_paper(repo, state):
     if "prepare" not in state["completed"]:
         raise PipelineError("Prepare and approve the question-only paper first.")
     classifier = state["models"][0] if state["models"] != ["all"] else "gemma4-31b"
-    classifier = ask("Classifier model key", classifier, lambda value: value in MODELS)
+    classifier = model_selection(ask("Classifier model number/key", classifier,
+                lambda value: model_selection(value) is not None
+                and model_selection(value) != ["all"] and len(model_selection(value)) == 1))[0]
     print("The classifier receives the approved paper and type names only; it receives no human rubric.")
     gate("Send the approved paper for question-type classification?")
     run_id = state["run_id"] + "-types"

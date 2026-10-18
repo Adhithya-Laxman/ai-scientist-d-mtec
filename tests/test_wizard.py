@@ -41,6 +41,16 @@ class WizardTests(unittest.TestCase):
         code, output = self.command("setup", f"{self.paper}\nqwen3-8b\n{self.limits}\n{self.toolkit}\n")
         self.assertEqual(code, 0, output)
 
+    def test_setup_accepts_model_numbers_and_comma_separated_keys(self):
+        cases = (("1", ["qwen3-8b"]), ("qwen3-8b,", ["qwen3-8b"]),
+                 ("1, 2", ["qwen3-8b", "qwen3.8-27b"]))
+        for index, (selection, expected) in enumerate(cases):
+            with self.subTest(selection=selection):
+                self.session = self.repo / "results" / f"wizard-choice-{index}.json"
+                code, output = self.command("setup", f"{self.paper}\n{selection}\n{self.limits}\n{self.toolkit}\n")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(json.loads(self.session.read_text())["models"], expected)
+
     def test_setup_accepts_quoted_paths_with_spaces_parentheses_and_apostrophes(self):
         self.paper = self.paper.parent / "Invented Course" / "Practice Paper (1)'s.pdf"
         self.paper.parent.mkdir()

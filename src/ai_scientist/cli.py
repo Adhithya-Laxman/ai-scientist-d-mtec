@@ -23,6 +23,9 @@ def _parser():
     parser.add_argument("--repo", type=Path, help="Git repository root; defaults to the current checkout")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("models", help="list the frozen model selection and vision capability")
+    setup = commands.add_parser("setup", help="verify public Qwen deployment metadata and download tokenizer files only")
+    setup.add_argument("--models", nargs="+", default=["qwen3-8b"])
+    setup.add_argument("--output", type=Path, default=Path("data/deployment_limits.json"))
     scoring = commands.add_parser("scoring", help="local submission export and human marking; no model calls")
     scoring_commands = scoring.add_subparsers(dest="scoring_command", required=True)
     export = scoring_commands.add_parser("export", help="freeze anonymous answer PDFs from recorded runs")
@@ -76,7 +79,13 @@ def main(argv=None):
             repo = Path(result.stdout.strip())
         else:
             repo = args.repo.resolve()
-        if args.command == "scoring":
+        if args.command == "setup":
+            from .deployment_setup import configure
+            output = args.output if args.output.is_absolute() else repo / args.output
+            directory = configure(repo, args.models, output)
+            print(f"Qwen deployment limits ready: {directory.relative_to(repo)}")
+            print("Public tokenizer metadata only; no model weights, credentials, papers or inference requests were used.")
+        elif args.command == "scoring":
             from .scoring import compile_marks, export_submissions, marking_template
             if args.scoring_command == "export":
                 directory = export_submissions(repo, args.run_id, args.batch_id)
