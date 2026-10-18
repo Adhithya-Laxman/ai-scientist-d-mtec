@@ -11,6 +11,15 @@ from ai_scientist.models.common import UnsupportedInput
 
 
 class ModelTests(unittest.TestCase):
+    def test_reviewed_research_vlms_accept_images_while_qwen3_8b_stays_text_only(self):
+        paper = PreparedPaper("synthetic", "images", images=(Path("invented.png"),), image_data=(b"synthetic PNG",))
+        for key in ("qwen3.8-27b", "gemma4-e4b"):
+            with self.subTest(model=key):
+                content = get_model(key).build_request(paper, "Synthetic prompt.")["messages"][0]["content"]
+                self.assertEqual([part["type"] for part in content], ["image_url", "text"])
+        with self.assertRaises(UnsupportedInput):
+            get_model("qwen3-8b").build_request(paper, "Synthetic prompt.")
+
     def test_visual_paper_keeps_every_page_and_blocks_unverified_vision(self):
         with tempfile.TemporaryDirectory() as temp:
             images = (Path(temp) / "page1.png", Path(temp) / "page2.png")
