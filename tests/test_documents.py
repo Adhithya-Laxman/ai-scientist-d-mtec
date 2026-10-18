@@ -17,6 +17,15 @@ from ai_scientist.models.registry import get_model
 
 
 class DocumentTests(unittest.TestCase):
+    def test_conversion_checks_clear_simple_inputs_without_a_manual_fidelity_attestation(self):
+        import json
+        source = self.make_pdf()
+        directory = prepare(source, self.repo)
+        metadata = json.loads((directory / "metadata.json").read_text())
+        self.assertTrue(metadata["conversion"]["ready"])
+        approve(source, self.repo)
+        approval = json.loads((directory / "approval.json").read_text())
+        self.assertEqual(approval["conversion_check"], "automatic")
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -87,7 +96,9 @@ class DocumentTests(unittest.TestCase):
         doc.save(source)
         directory = prepare(source, self.repo)
         self.assertTrue((directory / "rendered.pdf").is_file())
-        approve(source, self.repo)
+        with self.assertRaisesRegex(ValueError, "review"):
+            approve(source, self.repo)
+        approve(source, self.repo, reviewed_conversion=True)
         self.assertEqual(load_approved(source, self.repo).mode, "images")
 
     def test_approved_visual_request_uses_the_verified_snapshot(self):

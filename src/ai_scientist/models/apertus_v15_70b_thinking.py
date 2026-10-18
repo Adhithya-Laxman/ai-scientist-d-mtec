@@ -5,9 +5,9 @@ from .common import ModelSpec, build_payload
 MODEL = ModelSpec(
     key="apertus-v1.5-70b-thinking", model_id="CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking",
     vision=True, context_tokens=262144,
-    generation={"max_tokens": 16384},
+    generation={},
     references=("https://huggingface.co/swiss-ai/Apertus-v1.5-70B-thinking", "https://api.swissai.svc.cscs.ch/v1/models", "https://docs.cscs.ch/services/inference/api/#available-models-and-pricing",),
-    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. max_tokens is an explicit client budget, not a claimed server ceiling.",
+    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. Published capabilities do not verify deployment limits; the runner requires verified deployment settings.",
 )
 
 

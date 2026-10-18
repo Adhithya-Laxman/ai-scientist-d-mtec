@@ -4,10 +4,10 @@ from .common import ModelSpec, build_payload
 
 MODEL = ModelSpec(
     key="deepseek-v4.1-flash", model_id="RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash",
-    vision=None, context_tokens=None,
-    generation={"max_tokens": 16384},
+    vision=None, context_tokens=1048576, published_output_tokens=393216,
+    generation={},
     references=("https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash", "https://api.swissai.svc.cscs.ch/v1/models",),
-    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. max_tokens is an explicit client budget, not a claimed server ceiling.",
+    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. Published capabilities do not verify deployment limits; the runner requires verified deployment settings.",
 )
 
 

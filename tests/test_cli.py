@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +45,20 @@ class CliTests(unittest.TestCase):
             document = Document()
             document.add_paragraph("Synthetic arithmetic question.")
             document.save(source)
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+            from tokenizers.pre_tokenizers import Whitespace
+            from transformers import PreTrainedTokenizerFast
+            backend = Tokenizer(WordLevel({"[UNK]": 0, "user": 1, "assistant": 2}, unk_token="[UNK]"))
+            backend.pre_tokenizer = Whitespace()
+            tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+            tokenizer.chat_template = "{% for message in messages %}{{ message['role'] }} {{ message['content'] }} {% endfor %}assistant"
+            assets = repo / "data/synthetic-tokenizer"
+            tokenizer.save_pretrained(assets)
+            limits = repo / "data/synthetic-limits.json"
+            limits.write_text(json.dumps({"schema_version": 1, "models": {"qwen3-8b": {
+                "verified": True, "context_tokens": 32768, "max_output_tokens": 30000,
+                "source": "synthetic deployment", "tokenizer_path": str(assets)}}}))
             output = io.StringIO()
             original_client = httpx.AsyncClient
 
@@ -55,10 +70,13 @@ class CliTests(unittest.TestCase):
                 main(["--repo", str(repo), "prepare", "--input", str(source)])
                 main(["--repo", str(repo), "approve", "--input", str(source)])
                 with mock.patch("httpx.AsyncClient", side_effect=client), mock.patch("ai_scientist.cli.os.environ", {"SWISSAI_RESEARCH_API_KEY": "fake"}):
-                    code = main(["--repo", str(repo), "run", "--input", str(source), "--models", "qwen3-8b", "--run-id", "cli-test"])
+                    code = main(["--repo", str(repo), "run", "--input", str(source), "--models", "qwen3-8b", "--run-id", "cli-test", "--limits-file", str(limits)])
             self.assertEqual(code, 0)
             self.assertIn("success=1", output.getvalue())
             self.assertNotIn("SYNTHETIC_RESPONSE_DO_NOT_LOG", output.getvalue())
+            budget = json.loads((repo / "results/cli-test/config.json").read_text())["budgets"][0]
+            self.assertGreater(budget["input_tokens"], 10)
+            self.assertEqual(budget["max_output_tokens"], 30000)
 
 
 if __name__ == "__main__":

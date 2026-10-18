@@ -17,6 +17,7 @@ from .models.common import UnsupportedInput
 from .results import RunStore
 from .storage import file_hash, fingerprint
 from .strategies import baseline
+from . import budgets
 
 BASE_URL = "https://api.swissai.svc.cscs.ch/v1/"
 
@@ -84,7 +85,8 @@ def _retry_delay(response, attempt):
 
 
 async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, transport=None,
-              options=RunOptions(), resume=False, strategy=baseline, sleep=asyncio.sleep, clock=time.monotonic):
+              options=RunOptions(), resume=False, strategy=baseline, sleep=asyncio.sleep, clock=time.monotonic,
+              deployment_limits=None, input_counter=None):
     if not api_key or "\n" in api_key or "\r" in api_key:
         raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
     repo = Path(repo).resolve()
@@ -94,6 +96,18 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
     papers = [(Path(path), load_approved(Path(path), repo)) for path in inputs]
     if not papers:
         raise PipelineError("Select at least one approved paper.")
+    plans, payloads = {}, {}
+    for _, paper in papers:
+        for model in models:
+            key = (paper.fingerprint, model.MODEL.key)
+            try:
+                payload = strategy.build_request(model, paper)
+                plan = budgets.plan_budget(model, paper, payload, (deployment_limits or {}).get(model.MODEL.key), input_counter)
+                payload["max_tokens"] = plan["max_output_tokens"]
+                payloads[key], plans[key] = payload, plan
+            except UnsupportedInput as error:
+                plans[key] = {"blocked": getattr(error, "category", "unsupported_input"),
+                              "limits_fingerprint": fingerprint((deployment_limits or {}).get(model.MODEL.key))}
     config = {
         "schema_version": 1, "strategy": strategy.NAME, "prompt": strategy.PROMPT,
         "base_url": BASE_URL, "registry_date": "2026-10-17",
@@ -101,12 +115,19 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
                        "source_path": str(path.absolute().relative_to(repo)), "input_mode": paper.mode} for path, paper in papers],
         "models": [asdict(model.MODEL) for model in models],
         "execution": asdict(options),
+        "budget_policy": "verified-deployment-v1",
+        "budgets": [{"paper_fingerprint": key[0], "model_key": key[1], **value} for key, value in sorted(plans.items())],
         "code": {
             "runner": file_hash(Path(__file__)), "strategy": file_hash(Path(strategy.__file__)),
+            "budget": file_hash(Path(budgets.__file__)),
             "model_common": file_hash(Path(__file__).parent / "models" / "common.py"),
             "adapters": {model.MODEL.key: file_hash(Path(model.__file__)) for model in models},
         },
     }
+    def job_identity(paper, model):
+        return fingerprint({"paper": paper.fingerprint, "model": asdict(model.MODEL),
+                            "strategy": strategy.NAME, "prompt": strategy.PROMPT,
+                            "budget": plans[(paper.fingerprint, model.MODEL.key)]})
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
     store = RunStore(repo, run_id, config, resume=resume)
     try:
@@ -114,7 +135,7 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
         semaphore = asyncio.Semaphore(options.concurrency)
         async with httpx.AsyncClient(base_url=BASE_URL, headers={"Authorization": f"Bearer {api_key}"}, transport=transport, follow_redirects=False, limits=httpx.Limits(max_connections=options.concurrency), timeout=httpx.Timeout(900, connect=30, write=120, pool=30)) as client:
             async def execute(path, paper, model):
-                job_id = fingerprint({"paper": paper.fingerprint, "model": asdict(model.MODEL), "strategy": strategy.NAME, "prompt": strategy.PROMPT})
+                job_id = job_identity(paper, model)
                 started_at, start = datetime.now(timezone.utc).isoformat(), clock()
                 record = {
                     "run_id": run_id, "job_id": job_id, "document_id": paper.document_id,
@@ -125,10 +146,11 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
                     "prompt_tokens": None, "completion_tokens": None,
                     "finish_reason": "", "attempt_count": 0, "error_category": "unsupported_input",
                 }
-                try:
-                    payload = strategy.build_request(model, paper)
-                except UnsupportedInput:
+                key = (paper.fingerprint, model.MODEL.key)
+                if "blocked" in plans[key]:
+                    record["error_category"] = plans[key]["blocked"]
                     return record
+                payload = payloads[key]
                 previous = store.started.get(job_id, 0)
                 if previous >= options.max_attempts:
                     record.update(status="error", error_category="retry_budget_exhausted", attempt_count=previous)
@@ -166,7 +188,7 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
             jobs = {}
             for path, paper in papers:
                 for model in models:
-                    job_id = fingerprint({"paper": paper.fingerprint, "model": asdict(model.MODEL), "strategy": strategy.NAME, "prompt": strategy.PROMPT})
+                    job_id = job_identity(paper, model)
                     if job_id not in store.records:
                         jobs.setdefault(job_id, (path, paper, model))
             tasks = [asyncio.create_task(execute(*job)) for job in jobs.values()]

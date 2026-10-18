@@ -15,6 +15,7 @@ from . import PipelineError
 from .documents import approve, prepare
 from .models.registry import MODELS
 from .runner import RunOptions, run
+from .storage import read_json
 
 
 def _parser():
@@ -46,6 +47,8 @@ def _parser():
             "run": "submit approved papers through the shared model runner",
         }[name])
         command.add_argument("--input", type=Path, nargs="+", action="extend", required=True)
+        if name == "approve":
+            command.add_argument("--reviewed-conversion", action="store_true", help="attest local review of a flagged conversion")
         if name == "run":
             command.add_argument("--models", nargs="+", default=["all"], metavar="KEY")
             command.add_argument("--run-id")
@@ -53,6 +56,7 @@ def _parser():
             command.add_argument("--concurrency", type=int, default=3)
             command.add_argument("--requests-per-minute", type=float, default=10)
             command.add_argument("--max-attempts", type=int, default=3)
+            command.add_argument("--limits-file", type=Path, help="local verified deployment limits and tokenizer paths")
     return parser
 
 
@@ -86,25 +90,31 @@ def main(argv=None):
             for source in args.input:
                 directory = prepare(source, repo)
                 print(f"Prepared for local review: {directory.relative_to(repo)}")
+                conversion = read_json(directory / "metadata.json").get("conversion", {})
+                print("Conversion checks: " + ("passed" if conversion.get("ready") else "local review required"))
         elif args.command == "approve":
             for source in args.input:
-                directory = approve(source, repo)
+                directory = approve(source, repo, reviewed_conversion=args.reviewed_conversion)
                 print(f"Approved question-only input and conversion fidelity: {directory.name}")
         else:
             if args.resume and not args.run_id:
                 raise PipelineError("Use --run-id with --resume.")
             run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+            limits = read_json(args.limits_file) if args.limits_file else {"schema_version": 1, "models": {}}
+            if set(limits) != {"schema_version", "models"} or limits["schema_version"] != 1 or not isinstance(limits["models"], dict):
+                raise PipelineError("Deployment limits file must contain schema_version 1 and models.")
             print(f"Run {run_id}: starting approved-input checks and model execution.", flush=True)
             directory = asyncio.run(run(
                 args.input, args.models, repo=repo, run_id=run_id, resume=args.resume,
                 api_key=os.environ.get("SWISSAI_RESEARCH_API_KEY"),
                 options=RunOptions(args.concurrency, args.requests_per_minute, args.max_attempts),
+                deployment_limits=limits["models"],
             ))
             with (directory / "responses.csv").open(encoding="utf-8", newline="") as stream:
                 counts = Counter(row["status"] for row in csv.DictReader(stream))
             print("Results: " + ", ".join(f"{status}={counts[status]}" for status in ("success", "incomplete", "unsupported_input", "error")))
             print(f"Run finished. Local results: {directory.relative_to(repo) / 'responses.csv'}")
-            return 2 if counts["error"] or counts["incomplete"] else 0
+            return 2 if counts["error"] or counts["incomplete"] or (counts["unsupported_input"] and not counts["success"]) else 0
         return 0
     except PipelineError as error:
         print(f"Operation blocked: {error}", file=sys.stderr)

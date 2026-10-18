@@ -17,7 +17,9 @@ class ModelSpec:
     model_id: str
     vision: bool | None = None
     context_tokens: int | None = None
-    generation: dict = field(default_factory=lambda: {"max_tokens": 16384})
+    published_output_tokens: int | None = None
+    limits_checked: str = "2026-10-18"
+    generation: dict = field(default_factory=dict)
     references: tuple[str, ...] = ()
     note: str = "Unspecified sampling settings use provider defaults; live compatibility untested."
 

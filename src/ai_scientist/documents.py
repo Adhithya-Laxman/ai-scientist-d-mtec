@@ -35,6 +35,8 @@ def _pdf_markdown(source):
             text = page.extract_text() or ""
             if page.images or page.curves or page.lines or page.rects or page.annots:
                 reasons.add("graphics_or_annotations")
+            if page.annots:
+                reasons.add("annotations_require_review")
             if not text.strip():
                 reasons.add("no_extractable_text")
             if "\ufffd" in text or "(cid:" in text or any(unicodedata.category(char) in {"Sm", "Co"} for char in text if char not in "+=<>|"):
@@ -180,6 +182,8 @@ def prepare(path: Path, repo: Path) -> Path:
             markdown, page_count, reasons = _pdf_markdown(source)
         if reasons:
             artifact_names = _render_pages(visual_source, work)
+            if page_count is not None and len(artifact_names) != page_count:
+                raise PipelineError("Rendered page count differs from the source; no preparation was published.")
             page_count = len(artifact_names)
             artifact_names += extra_artifacts
             mode = "images"
@@ -191,7 +195,13 @@ def prepare(path: Path, repo: Path) -> Path:
             "document_id": document_id, "mode": mode, "page_count": page_count,
             "artifacts": {name: file_hash(work / name) for name in artifact_names},
             "reasons": reasons,
-            "converter": {"pipeline": "1", "pdfplumber": version("pdfplumber"), "python-docx": version("python-docx"), "pypdfium2": version("pypdfium2"), "dpi": 200, **tool_versions},
+            "conversion": {"ready": not (source.suffix.lower() == ".docx" and reasons)
+                           and not any(reason in reasons for reason in ("form_fields", "annotations_require_review")),
+                           "checks": ["complete_page_sequence" if mode == "images" else "simple_structure_text_extraction",
+                                      "artifact_hashes", "unchanged_source"],
+                           "issues": reasons if source.suffix.lower() == ".docx" else
+                                     [reason for reason in reasons if reason in {"form_fields", "annotations_require_review"}]},
+            "converter": {"pipeline": "2", "pdfplumber": version("pdfplumber"), "python-docx": version("python-docx"), "pypdfium2": version("pypdfium2"), "dpi": 200, **tool_versions},
         }
         metadata["fingerprint"] = fingerprint(metadata)
         write_json(work / "metadata.json", metadata)
@@ -201,12 +211,16 @@ def prepare(path: Path, repo: Path) -> Path:
     return target
 
 
-def approve(path: Path, repo: Path) -> Path:
-    """Explicit human attestation: original is question-only and preparation is faithful."""
+def approve(path: Path, repo: Path, *, reviewed_conversion=False) -> Path:
+    """Human question-only approval; flagged conversions require an explicit review."""
     source = _source(Path(path), Path(repo))
     directory, metadata = _prepared(source, repo)
+    automatic = metadata.get("conversion", {}).get("ready") is True
+    if not automatic and not reviewed_conversion:
+        raise PipelineError("Flagged or older conversion requires local review and --reviewed-conversion.")
     write_json(directory / "approval.json", {
         "fingerprint": metadata["fingerprint"], "question_only": True, "faithful": True,
+        "conversion_check": "automatic" if automatic else "human_review",
         "approved_at": datetime.now(timezone.utc).isoformat(),
     })
     return directory

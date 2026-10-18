@@ -5,9 +5,9 @@ from .common import ModelSpec, build_payload
 MODEL = ModelSpec(
     key="qwen3.8-27b", model_id="SwissAI-Research/Qwen/Qwen3.8-27B",
     vision=None, context_tokens=262144,
-    generation={"max_tokens": 16384},
+    generation={},
     references=("https://huggingface.co/Qwen/Qwen3.8-27B", "https://api.swissai.svc.cscs.ch/v1/models",),
-    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. max_tokens is an explicit client budget, not a claimed server ceiling.",
+    note="Sampling/reasoning use provider defaults; no undocumented options are guessed. Published capabilities do not verify deployment limits; the runner requires verified deployment settings.",
 )
 
 

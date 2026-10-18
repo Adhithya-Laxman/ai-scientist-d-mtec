@@ -17,6 +17,8 @@ dependencies = [
   "latex2mathml>=3.78,<4",
   "pypdf>=5.9,<7",
   "openpyxl>=3.1.5,<4",
+  "transformers>=4.56,<6",
+  "jinja2>=3.1.6,<4",
 ]
 
 [project.optional-dependencies]

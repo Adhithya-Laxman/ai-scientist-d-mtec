@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+from functools import partial
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,11 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         pdf.save()
         prepare(self.source, self.repo)
         approve(self.source, self.repo)
+        # Scheduling/transport tests use an explicit synthetic tokenizer seam.
+        limits = {key: {"verified": True, "context_tokens": 32768, "max_output_tokens": 24000,
+                        "source": "synthetic deployment"} for key in
+                  ("qwen3-8b", "apertus-8b-2509", "apertus-70b-2509", "gemma4-31b")}
+        self.run = partial(run, deployment_limits=limits, input_counter=lambda *args: 100)
 
     async def test_run_preserves_response_and_writes_csv_without_credentials(self):
         answer = '## Problem 1\n2 + 2 = 4, so the answer is "4".'
@@ -42,7 +48,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(request.content)["model"], "SwissAI-Research/Qwen/Qwen3-8B")
             return httpx.Response(200, json=response)
 
-        directory = await run([self.source], ["qwen3-8b"], repo=self.repo, run_id="synthetic-run", api_key="synthetic-secret", transport=httpx.MockTransport(handler))
+        directory = await self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="synthetic-run", api_key="synthetic-secret", transport=httpx.MockTransport(handler))
         with (directory / "responses.csv").open(newline="") as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual(len(rows), 1)
@@ -69,7 +75,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["messages"][0]["content"][0]["type"], "image_url")
             return httpx.Response(200, json={"choices": [{"message": {"content": "A circle."}, "finish_reason": "stop"}]})
 
-        directory = await run([self.source], ["qwen3-8b", "gemma4-31b"], repo=self.repo, run_id="visual", api_key="fake", transport=httpx.MockTransport(handler))
+        directory = await self.run([self.source], ["qwen3-8b", "gemma4-31b"], repo=self.repo, run_id="visual", api_key="fake", transport=httpx.MockTransport(handler))
         with (directory / "responses.csv").open(newline="") as stream:
             rows = {row["model_key"]: row for row in csv.DictReader(stream)}
         self.assertEqual(rows["qwen3-8b"]["status"], "unsupported_input")
@@ -78,7 +84,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_truncated_answer_is_incomplete_and_missing_usage_stays_unknown(self):
         transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": [{"type": "text", "text": "Partial answer."}]}, "finish_reason": "length"}]}))
-        directory = await run([self.source], ["qwen3-8b"], repo=self.repo, run_id="truncated", api_key="fake", transport=transport)
+        directory = await self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="truncated", api_key="fake", transport=transport)
         with (directory / "responses.csv").open(newline="") as stream:
             row = next(csv.DictReader(stream))
         self.assertEqual(row["status"], "incomplete")
@@ -103,7 +109,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             active -= 1
             return httpx.Response(200, json={"choices": [{"message": {"content": "Four."}, "finish_reason": "stop"}]})
 
-        directory = await run([self.source], ["qwen3-8b", "apertus-8b-2509", "apertus-70b-2509"], repo=self.repo, run_id="parallel", api_key="fake", transport=httpx.MockTransport(handler), options=RunOptions(concurrency=2), sleep=sleep, clock=lambda: clock[0])
+        directory = await self.run([self.source], ["qwen3-8b", "apertus-8b-2509", "apertus-70b-2509"], repo=self.repo, run_id="parallel", api_key="fake", transport=httpx.MockTransport(handler), options=RunOptions(concurrency=2), sleep=sleep, clock=lambda: clock[0])
         self.assertEqual(peak, 2)
         self.assertTrue(all(later - earlier >= 6 for earlier, later in zip(starts, starts[1:])))
         with (directory / "responses.csv").open(newline="") as stream:
@@ -128,7 +134,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(429, headers={"Retry-After": "7"}, json={"error": "synthetic rate limit"})
             return httpx.Response(200, json={"choices": [{"message": {"content": "Four."}, "finish_reason": "stop"}]})
 
-        directory = await run([self.source], ["qwen3-8b", "apertus-8b-2509"], repo=self.repo, run_id="retry", api_key="fake", transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: clock[0])
+        directory = await self.run([self.source], ["qwen3-8b", "apertus-8b-2509"], repo=self.repo, run_id="retry", api_key="fake", transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: clock[0])
         with (directory / "responses.csv").open(newline="") as stream:
             rows = {row["model_key"]: row for row in csv.DictReader(stream)}
         self.assertEqual(rows["qwen3-8b"]["status"], "success")
@@ -146,16 +152,16 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"choices": [{"message": {"content": "Four."}, "finish_reason": "stop"}]})
 
         kwargs = dict(repo=self.repo, run_id="resume", api_key="fake", transport=httpx.MockTransport(handler))
-        directory = await run([self.source], ["qwen3-8b"], **kwargs)
+        directory = await self.run([self.source], ["qwen3-8b"], **kwargs)
         (directory / "responses.csv").write_text("interrupted CSV write")
         with (directory / "journal.jsonl").open("a") as stream:
             stream.write('{"event":')
-        await run([self.source], ["qwen3-8b"], resume=True, **kwargs)
+        await self.run([self.source], ["qwen3-8b"], resume=True, **kwargs)
         self.assertEqual(len(calls), 1)
         with (directory / "responses.csv").open(newline="") as stream:
             self.assertEqual(next(csv.DictReader(stream))["status"], "success")
         with self.assertRaisesRegex(ValueError, "config"):
-            await run([self.source], ["gemma4-31b"], resume=True, **kwargs)
+            await self.run([self.source], ["gemma4-31b"], resume=True, **kwargs)
 
     async def test_two_process_owners_cannot_write_the_same_run(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -167,11 +173,11 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json=body)
 
         kwargs = dict(repo=self.repo, run_id="exclusive", api_key="fake")
-        first = asyncio.create_task(run([self.source], ["qwen3-8b"], transport=httpx.MockTransport(slow_handler), **kwargs))
+        first = asyncio.create_task(self.run([self.source], ["qwen3-8b"], transport=httpx.MockTransport(slow_handler), **kwargs))
         await asyncio.wait_for(entered.wait(), timeout=2)
         try:
             with self.assertRaisesRegex(ValueError, "running"):
-                await run([self.source], ["qwen3-8b"], resume=True, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)), **kwargs)
+                await self.run([self.source], ["qwen3-8b"], resume=True, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)), **kwargs)
         finally:
             release.set()
             await asyncio.gather(first, return_exceptions=True)
@@ -184,7 +190,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         transport = httpx.MockTransport(lambda request: httpx.Response(429, json={"error": "synthetic limited"}))
-        task = asyncio.create_task(run([self.source], ["qwen3-8b"], repo=self.repo, run_id="interrupted", api_key="fake", transport=transport, sleep=sleep))
+        task = asyncio.create_task(self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="interrupted", api_key="fake", transport=transport, sleep=sleep))
         await asyncio.wait_for(backing_off.wait(), timeout=2)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -201,7 +207,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(json.loads(request.content)["messages"][0]["content"].startswith(prompt))
             return httpx.Response(200, json={"choices": [{"message": {"content": "Four."}, "finish_reason": "stop"}]})
 
-        directory = await run([self.source], ["qwen3-8b"], repo=self.repo, run_id="strategy", api_key="fake", strategy=strategy, transport=httpx.MockTransport(handler))
+        directory = await self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="strategy", api_key="fake", strategy=strategy, transport=httpx.MockTransport(handler))
         with (directory / "responses.csv").open(newline="") as stream:
             self.assertEqual(next(csv.DictReader(stream))["strategy"], "synthetic-strategy")
 
@@ -217,7 +223,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 raise httpx.ReadTimeout("synthetic timeout", request=request)
             return httpx.Response(503, json={"error": "synthetic unavailable"})
 
-        directory = await run([self.source], ["qwen3-8b"], repo=self.repo, run_id="bounded", api_key="fake", transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: now[0])
+        directory = await self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="bounded", api_key="fake", transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: now[0])
         self.assertEqual(len(calls), 3)
         with (directory / "responses.csv").open(newline="") as stream:
             row = next(csv.DictReader(stream))
@@ -234,13 +240,13 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         requests = []
         transport = httpx.MockTransport(lambda request: requests.append(request) or httpx.Response(200, json={}))
         with self.assertRaises(ValueError):
-            await run([self.source, other], ["qwen3-8b"], repo=self.repo, run_id="blocked", api_key="fake", transport=transport)
+            await self.run([self.source, other], ["qwen3-8b"], repo=self.repo, run_id="blocked", api_key="fake", transport=transport)
         self.assertEqual(requests, [])
         self.assertFalse((self.repo / "results" / "blocked").exists())
 
     async def test_explicit_provider_refusal_is_incomplete_even_with_text(self):
         transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "Synthetic refusal text.", "refusal": "synthetic policy refusal"}, "finish_reason": "stop"}]}))
-        directory = await run([self.source], ["qwen3-8b"], repo=self.repo, run_id="refusal", api_key="fake", transport=transport)
+        directory = await self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="refusal", api_key="fake", transport=transport)
         with (directory / "responses.csv").open(newline="") as stream:
             row = next(csv.DictReader(stream))
         self.assertEqual(row["status"], "incomplete")

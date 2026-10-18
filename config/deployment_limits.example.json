@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "models": {
+    "gemma4-31b": {
+      "verified": false,
+      "context_tokens": 262144,
+      "max_output_tokens": null,
+      "source": "https://docs.cscs.ch/services/inference/api/#available-models-and-pricing (context only; verify output cap and tokenizer before enabling)",
+      "tokenizer_path": "/absolute/path/to/reviewed/local/tokenizer-assets",
+      "image_counting_verified": false
+    }
+  }
+}
