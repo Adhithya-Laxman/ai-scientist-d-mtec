@@ -36,11 +36,23 @@ Enter numbers/keys separated by spaces or commas: `1`, `1, 4`,
 23. `gpt-oss-120b`
 24. `glm-5.3-flash`
 
-Only **model 1** has an automatic deployment/tokenizer bootstrap and a completed
-live synthetic workflow test. The other menu entries still need their own
-verified setup. Qwen3-8B is **text only**: if preparation requires page images,
-it records unsupported input instead of dropping figures. Vision models need
-their own verified limits and processor assets.
+Models **1, 2 and 3** have automatic deployment/tokenizer setup. Models **2 and
+3** additionally pass local generated-image counting checks with the `vision`
+dependencies installed. Model 1 remains **text only**; only its earlier synthetic
+full-cycle test used live inference. The other 21 profiles remain unverified.
+See the [complete image-support and readiness table](MODEL_LIMITS.md).
+
+For your next visual-paper test, start a fresh session, select **2**, and use
+`data/deployment_limits.all.json`. Create that file first with:
+
+```bash
+.venv/bin/ai-scientist setup --models all --output data/deployment_limits.all.json
+```
+
+Setup preserves existing files. The current workspace already has this file
+and the matching processor assets. Qwen3.8-27B has a verified 262,144-token
+deployment context; its output allowance is the remaining context after exact
+input counting. A paper that exceeds the context is blocked without truncation.
 
 ## What to enter at each stage
 
@@ -50,9 +62,9 @@ their own verified limits and processor assets.
 |---|---|
 | Continue with this stage? | `y` |
 | Question-only PDF/DOCX path | Your file inside `data/organized/questions/`; absolute or relative, quoted or unquoted. |
-| Model numbers/keys | `1` for the configured Qwen pilot. |
-| Verified limits JSON path | **Enter** for `data/deployment_limits.json`. |
-| Create missing limits/assets? (only when absent) | `y` to verify public Qwen settings and download tokenizer files only. |
+| Model numbers/keys | `2` for Qwen3.8-27B with images; `3` for Gemma 4 E4B. |
+| Verified limits JSON path | `data/deployment_limits.all.json`. |
+| Create missing limits/assets? (only when absent) | `y` to verify public settings and download tokenizer/processor files only. |
 | Toolkit checkout path | **Enter** for `../command_line_scoring`. |
 
 Setup does not parse a paper or upload it. It checks the exact deployment,
@@ -68,7 +80,8 @@ content and answer the additional fidelity question. Answer `n` if a check fails
 
 ### 3. Classify question types
 
-Enter `y` for the stage; use `1` or **Enter** for the classifier. The next `y`
+Enter `y` for the stage; use `2` for the classifier (or **Enter** if it defaults
+to `qwen3.8-27b`). The next `y`
 authorizes sending the approved paper and fixed type list to Swiss AI. Enter
 the API key at the hidden prompt if it is not already in the process environment.
 The wizard does not read `.env` automatically.

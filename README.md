@@ -38,9 +38,11 @@ The script asks before each stage; `n` or Enter stops and preserves completed
 files. It uses the project `.venv` and the existing central CLI/runner. The
 numbered menu accepts numbers/keys separated by spaces or commas. See the
 [prompt-by-prompt entries and full model list](docs/ONE_PAPER_WALKTHROUGH.md).
-For Qwen3-8B, a missing limits file can be created with your approval from
-verified public launch metadata, together with pinned tokenizer files. Other
-profiles still require their own verified setup; no values are guessed.
+Missing limits can be created with your approval from public metadata.
+Qwen3-8B, Qwen3.8-27B and Gemma 4 E4B have reviewed automatic setup; the latter
+two accept images. Other profiles are recorded as unverified and stay blocked.
+For a visual paper, use **model 2** and `data/deployment_limits.all.json` after
+the setup below. Only the earlier Qwen3-8B synthetic pilot was live-tested.
 
 1. Select an explicit question-only PDF/DOCX, solver model numbers/keys (or `all`), the
    limits file and local toolkit checkout.
@@ -142,8 +144,8 @@ set +a
 Then run all selected models, or individual model keys, through the same CLI:
 
 ```bash
-ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --limits-file data/deployment_limits.json
-ai-scientist run --input "$QUESTION_PAPER" --models qwen3-8b gemma4-31b --run-id pilot-001 --limits-file data/deployment_limits.json
+ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --limits-file data/deployment_limits.all.json
+ai-scientist run --input "$QUESTION_PAPER" --models qwen3.8-27b gemma4-e4b --run-id pilot-001 --limits-file data/deployment_limits.all.json
 ```
 
 Multiple files can follow `--input`; repeated `--input` groups are accepted.
@@ -151,19 +153,33 @@ The entire selected batch must be prepared and approved before any request is
 sent. The console shows operational status and result counts, never answers.
 
 Before real inference, provide verified deployment context/output limits and
-matching local tokenizer assets. For the reviewed Qwen deployment, run:
+matching local tokenizer/processor assets. Create all 24 entries with:
 
 ```bash
-ai-scientist setup --models qwen3-8b
+ai-scientist setup --models all --output data/deployment_limits.all.json
 ```
 
 This is public metadata/tokenizer setup only: no API key, model weights, paper
 content or inference. It verifies the gateway's exact vLLM flags, pins the
 upstream tokenizer revision and generation config, checks a synthetic chat
-template locally, and writes `data/deployment_limits.json` plus evidence.
+template locally, and writes the selected limits JSON plus companion evidence.
 The output ceiling follows remaining context and any generation cap. Existing
 files are preserved; unreviewed overrides/deployment changes block setup.
-Qwen is text-only; visual papers need another verified profile.
+Qwen3-8B is text-only. Qwen3.8-27B (model 2) and Gemma 4 E4B (model 3) also
+check local image counting using a generated blank image. Image processors need
+the optional `vision` dependencies. For a CPU-only project environment:
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+python -m pip install -e '.[vision]'
+```
+
+No weights are installed. All-model setup currently enables these three profiles
+and leaves 21 explicitly unverified because their deployments do not publish
+enough launch settings/output limits/revision information. It never copies an
+upstream context size into a supposedly verified deployment cap. Existing limits
+files are preserved; choose the new `.all.json` path in the wizard. Start a fresh
+wizard session to change the model/limits used by an earlier failed classifier.
 
 For other deployments, start from
 `config/deployment_limits.example.json`; it is deliberately disabled and has
@@ -244,7 +260,7 @@ batch, and `130` for interruption.
 Resume explicitly with the same input selection, models, settings, and code:
 
 ```bash
-ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --limits-file data/deployment_limits.json --resume
+ai-scientist run --input "$QUESTION_PAPER" --models all --run-id baseline-001 --limits-file data/deployment_limits.all.json --resume
 ```
 
 Resume checks the frozen configuration, repairs an incomplete final journal
