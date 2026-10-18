@@ -26,6 +26,66 @@ python -m pip install -e '.[test]'
 Use `source .venv/bin/activate` before the commands below, or invoke
 `.venv/bin/ai-scientist` directly. `python -m ai_scientist` is equivalent.
 
+## Interactive full cycle for one paper
+
+From the project checkout:
+
+```bash
+bash scripts/run_paper.sh
+```
+
+The script asks before each stage; `n` or Enter stops and preserves completed
+files. It uses the project `.venv` and the existing central CLI/runner. Have a
+verified deployment limits JSON and matching local tokenizer/processor assets
+ready first, as described below; the script never guesses these settings.
+
+1. Select an explicit question-only PDF/DOCX, solver model keys (or `all`), the
+   limits file and local toolkit checkout.
+2. Prepare locally and attest question-only content. Review flagged conversions.
+3. Select one classifier model and approve its question-only API request. The
+   LLM returns IDs/types from the fixed menu: single-choice MCQ, true/false,
+   grouped MCQ/T-F subitems, multiple-select, matching, numeric, text, or other.
+   Independently answered grouped subitems/matching pairs have separate IDs.
+   Review the inventory against the paper; resolve flags and correct/add/remove
+   units locally. Invalid or truncated classifier responses block progress.
+4. Enter your numeric maximum, score policy and written rule **once per detected
+   type**. Policies can be all-or-nothing, fixed increments, explicit allowed
+   scores, or continuous partial credit. Use common type maxima or override
+   per-unit maxima. Approve and freeze your human-authored marking specification.
+5. Explicitly approve the whole-paper solver request. Its baseline prompt does
+   not receive the classification, rubric, keys or marks. A key already in
+   `SWISSAI_RESEARCH_API_KEY` is reused; otherwise hidden terminal entry is used
+   for that process only, never saved in the session or a file.
+6. Export anonymous answer PDFs through the offline bridge.
+7. Review each PDF locally, enter numeric criterion marks and explanations, then
+   approve saving them. Invalid ranges and score increments are rejected. Saved
+   submissions survive stopping during marking. This is human grading; type
+   classification does not automatically judge correctness or numeric tolerance.
+8. Compile toolkit CSV/XLSX, joined benchmark scores, coverage and provenance.
+
+The script prints its private `results/wizard-....json` session path. Continue
+later with that exact path:
+
+```bash
+bash scripts/run_paper.sh --session results/wizard-REPLACE_WITH_PRINTED_ID.json
+```
+
+Completed stages are preserved. Interrupted solver jobs explicitly confirm
+resume; the existing runner requires matching inputs/configuration and preserves
+its attempt budget. Classifier resume also requires the same classifier key and
+settings. Completed marking submissions retain their marks and still require
+local PDF review. Changed originals, approved maps, or frozen rubrics require a
+fresh session. Partially written rubric/export/output snapshots are preserved
+and may require a fresh session rather than being overwritten.
+
+Question maps stay in `data/classifications/`; your type policies and marking
+specification stay in `data/marking/<session-id>/`. Classifier responses are
+separate runs ending `-types` and are excluded from the wizard's answer-scoring
+batch. The classifier receives only approved questions and fixed type names:
+**no model ever receives your rubric, rules or answer keys**. Types can be
+wrong or incomplete, so your inventory approval is required. Source files are
+not read automatically before the preparation stage is approved.
+
 ## Prepare, review, approve, run
 
 Only explicitly selected `.pdf` and `.docx` files inside

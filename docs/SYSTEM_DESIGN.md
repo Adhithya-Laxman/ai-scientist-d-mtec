@@ -4,6 +4,10 @@
 flowchart TD
     Q[Question PDF / DOCX] --> P[Local preparation and question-only approval]
     P --> B[Context and output budget preflight]
+    P --> T[Question-only LLM type classification]
+    T --> V[Human reviews IDs and types]
+    V --> U[Human enters local policy per type]
+    U --> RUB
     A[Model adapters and verified limits] --> B
     B --> R[Central runner: concurrency, retries, resume]
     R -->|Questions only| M[Swiss AI models]
@@ -34,6 +38,15 @@ Whole-paper direct prompting is the initial baseline. Question-wise prompting
 is a separate future configuration. Nonempty incomplete answers remain eligible
 for partial-credit marking. Empty answers, transport failures, and unsupported
 inputs remain explicit coverage outcomes, never fabricated zero scores.
+
+The optional interactive shell workflow reuses this CLI and runner. A separate
+`question-types` strategy sends only the approved paper and fixed type names;
+it proposes unit identities/types, never points or grading rules. The human
+approves or repairs that inventory, supplies policies per detected type and
+freezes the resulting local specification before solver execution. Mapping a
+human-approved type to a human-authored policy is local and deterministic.
+Neither the type map nor the rubric is added to the whole-paper baseline.
+The classifier's run and cost remain separate from the answer-scoring batch.
 
 Export batches are new immutable snapshots of source job records, original
 answer Markdown, rendered submissions, and identity mappings. PDF conversion
