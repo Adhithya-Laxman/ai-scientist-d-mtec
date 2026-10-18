@@ -67,4 +67,8 @@ scores to paper/model/strategy/run/job identities. All source data, private
 maps, rubric files, marks, reports, and generated outputs remain gitignored.
 
 Tests cross the existing public CLI and file-output seams with temporary,
-invented papers, answers, and criteria. No real-data or live-inference tests.
+invented papers, answers, and criteria; the automated suite uses mocked HTTP.
+A separately authorized live synthetic Qwen3-8B shell test completed all eight
+stages, including local dummy marking and CSV/XLSX compilation. It used a
+question-only derivative of the toolkit's invented example. No real benchmark
+papers or marking materials were inspected or sent.

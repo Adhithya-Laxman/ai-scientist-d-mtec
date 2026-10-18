@@ -35,11 +35,14 @@ bash scripts/run_paper.sh
 ```
 
 The script asks before each stage; `n` or Enter stops and preserves completed
-files. It uses the project `.venv` and the existing central CLI/runner. Have a
-verified deployment limits JSON and matching local tokenizer/processor assets
-ready first, as described below; the script never guesses these settings.
+files. It uses the project `.venv` and the existing central CLI/runner. The
+numbered menu accepts numbers/keys separated by spaces or commas. See the
+[prompt-by-prompt entries and full model list](docs/ONE_PAPER_WALKTHROUGH.md).
+For Qwen3-8B, a missing limits file can be created with your approval from
+verified public launch metadata, together with pinned tokenizer files. Other
+profiles still require their own verified setup; no values are guessed.
 
-1. Select an explicit question-only PDF/DOCX, solver model keys (or `all`), the
+1. Select an explicit question-only PDF/DOCX, solver model numbers/keys (or `all`), the
    limits file and local toolkit checkout.
 2. Prepare locally and attest question-only content. Review flagged conversions.
 3. Select one classifier model and approve its question-only API request. The
@@ -148,7 +151,21 @@ The entire selected batch must be prepared and approved before any request is
 sent. The console shows operational status and result counts, never answers.
 
 Before real inference, provide verified deployment context/output limits and
-matching local tokenizer assets. Start from
+matching local tokenizer assets. For the reviewed Qwen deployment, run:
+
+```bash
+ai-scientist setup --models qwen3-8b
+```
+
+This is public metadata/tokenizer setup only: no API key, model weights, paper
+content or inference. It verifies the gateway's exact vLLM flags, pins the
+upstream tokenizer revision and generation config, checks a synthetic chat
+template locally, and writes `data/deployment_limits.json` plus evidence.
+The output ceiling follows remaining context and any generation cap. Existing
+files are preserved; unreviewed overrides/deployment changes block setup.
+Qwen is text-only; visual papers need another verified profile.
+
+For other deployments, start from
 `config/deployment_limits.example.json`; it is deliberately disabled and has
 an unknown output cap, so copying it unchanged does not enable calls. Do not
 replace an unknown cap with an example budget or the upstream context length.
@@ -186,8 +203,9 @@ published model cards alone do not verify the gateway's deployment settings.
 - Report visual coverage separately and compare scores on common supported
   inputs; a skipped visual paper is not evidence of poor reasoning.
 
-Generation presets and deployed parameter acceptance still require a separately
-authorized service smoke test. A CSV `success` means a complete API answer was
+Qwen3-8B's preset, text transport and complete shell workflow passed a separately
+authorized live synthetic smoke test on 2026-10-18. Other profiles still need
+their own endpoint tests. A CSV `success` means a complete API answer was
 received, not that the answer is correct.
 
 ## Scheduling, recovery, and outputs

@@ -1,9 +1,10 @@
 # Published capabilities and deployment verification
 
 Checked 2026-10-18 using Context7 for serving/tokenizer semantics and primary
-provider/model documentation for model facts. No inference, keys, datasets or
-private model artifacts were used. Values below are technical metadata, not
-authorization for data processing or proof of active endpoint compatibility.
+provider/model documentation for model facts. That public metadata research
+used no inference, keys or exam data. A separate authorized live synthetic Qwen
+workflow test is recorded in the walkthrough/README. Published capabilities
+alone are not authorization for data processing or proof of endpoint behavior.
 
 The registry's `context_tokens` describes a published capability. Runtime
 preflight separately requires explicit verified **deployment** context/output
@@ -11,6 +12,27 @@ limits and matching local tokenizer/processor assets. It never infers a
 deployment cap from a model's architecture or from a sample `max_tokens` value.
 `config/deployment_limits.example.json` is intentionally disabled until its
 missing settings have been verified. Example budgets are not hard limits.
+
+## Reviewed Qwen3-8B bootstrap
+
+`ai-scientist setup --models qwen3-8b` verifies the exact public deployment in
+`https://api.swissai.svc.cscs.ch/v1/models`. On 2026-10-18 its vLLM launch
+advertised `--model Qwen/Qwen3-8B --max-model-len 32768`, without tokenizer,
+chat-template or generation overrides. The reviewed upstream revision is
+`b968826d9c46dd6066d109eabc6255188de91218`, last modified before that deployment
+started. Setup rejects changed revisions/unknown launch flags.
+
+The pinned generation config has no `max_new_tokens`. vLLM bounds generation by
+remaining context and any explicit generation cap, so the profile's 32768
+output ceiling is a context-derived bound; each request reserves its exact
+input first. It is not a claim that a nonempty request can generate 32768
+tokens. Public tokenizer files are checked on synthetic text without weights
+or inference. Limits and evidence remain local/gitignored.
+
+Sources: [public catalog](https://api.swissai.svc.cscs.ch/v1/models),
+[pinned generation config](https://huggingface.co/Qwen/Qwen3-8B/blob/b968826d9c46dd6066d109eabc6255188de91218/generation_config.json),
+[vLLM output budgeting](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/utils/api_utils.py),
+[vLLM generation configuration](https://docs.vllm.ai/en/stable/api/vllm/config/model/).
 
 ## CSCS-published deployment context sizes
 
@@ -57,8 +79,8 @@ This is why capability and deployment limits remain separate.
 
 Runtime counts the actual request's chat template locally, including its
 generation prefix and configured thinking options. Image token counting also
-requires a verified matching processor/preprocessing setup. No tokenizer/model
-downloads, remote code execution, heuristic page-to-token conversion, silent
+requires a verified matching processor/preprocessing setup. No inference-time
+tokenizer/model downloads, remote code execution, heuristic page-to-token conversion, silent
 truncation, automatic question splitting, or continuation requests occur.
 Unknown limits/assets produce an explicit blocked job without an API request.
 The chosen budget and tokenizer asset fingerprints are frozen in run config;
