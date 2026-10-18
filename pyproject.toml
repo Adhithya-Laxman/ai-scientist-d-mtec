@@ -23,6 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["reportlab>=4.4,<5"]
+vision = ["transformers>=5.20.1,<6", "torch>=2.6,<3", "torchvision>=0.21,<1"]
 
 [project.scripts]
 ai-scientist = "ai_scientist.cli:main"

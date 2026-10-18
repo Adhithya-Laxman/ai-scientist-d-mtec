@@ -23,7 +23,7 @@ def _parser():
     parser.add_argument("--repo", type=Path, help="Git repository root; defaults to the current checkout")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("models", help="list the frozen model selection and vision capability")
-    setup = commands.add_parser("setup", help="verify public Qwen deployment metadata and download tokenizer files only")
+    setup = commands.add_parser("setup", help="create selected/all limits profiles using public metadata and tokenizer/processor files only")
     setup.add_argument("--models", nargs="+", default=["qwen3-8b"])
     setup.add_argument("--output", type=Path, default=Path("data/deployment_limits.json"))
     scoring = commands.add_parser("scoring", help="local submission export and human marking; no model calls")
@@ -83,7 +83,12 @@ def main(argv=None):
             from .deployment_setup import configure
             output = args.output if args.output.is_absolute() else repo / args.output
             directory = configure(repo, args.models, output)
-            print(f"Qwen deployment limits ready: {directory.relative_to(repo)}")
+            profiles = read_json(directory)["models"]
+            ready = [key for key, profile in profiles.items() if profile["verified"]]
+            visual = [key for key, profile in profiles.items() if profile["image_counting_verified"]]
+            print(f"Deployment limits: {directory.relative_to(repo)}")
+            print(f"Verified profiles: {', '.join(ready) or 'none'}; image counting verified: {', '.join(visual) or 'none'}.")
+            print(f"Unverified profiles remain blocked: {len(profiles) - len(ready)}. See the companion .evidence.json for reasons.")
             print("Public tokenizer metadata only; no model weights, credentials, papers or inference requests were used.")
         elif args.command == "scoring":
             from .scoring import compile_marks, export_submissions, marking_template

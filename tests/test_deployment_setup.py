@@ -26,6 +26,7 @@ class DeploymentSetupTests(unittest.TestCase):
         self.output = self.repo / "data/deployment_limits.json"
         self.revision = "b968826d9c46dd6066d109eabc6255188de91218"
         self.launch = "--model Qwen/Qwen3-8B --max-model-len 32768 --served-model-name SwissAI-Research/Qwen/Qwen3-8B"
+        self.replica_launch = None
         tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
         self.assets = {
             "tokenizer.json": tokenizer.to_str().encode(),
@@ -45,8 +46,11 @@ class DeploymentSetupTests(unittest.TestCase):
         self.assertEqual(request.method, "GET")
         self.assertNotIn("authorization", request.headers)
         if request.url.host == "api.swissai.svc.cscs.ch":
-            return httpx.Response(200, json={"data": [{"id": "SwissAI-Research/Qwen/Qwen3-8B", "status": "ready",
-                "framework": "vllm", "started_at": "2026-10-15T13:53:10Z", "labels": {"framework_args": self.launch}}]})
+            entries = [{"id": "SwissAI-Research/Qwen/Qwen3-8B", "status": "ready",
+                "framework": "vllm", "started_at": "2026-10-15T13:53:10Z", "labels": {"framework_args": self.launch}}]
+            if self.replica_launch is not None:
+                entries.append({**entries[0], "labels": {"framework_args": self.replica_launch}})
+            return httpx.Response(200, json={"data": entries})
         if request.url.path == "/api/models/Qwen/Qwen3-8B":
             return httpx.Response(200, json={"sha": self.revision, "lastModified": "2025-07-26T03:49:13Z",
                 "siblings": [{"rfilename": name} for name in self.assets]})
@@ -55,11 +59,24 @@ class DeploymentSetupTests(unittest.TestCase):
         self.assertIn(name, self.assets, "Never download weights or arbitrary repository files")
         return httpx.Response(200, content=self.assets[name])
 
-    def command(self, *args):
+    def command(self, *args, models=None):
         output = io.StringIO()
         with mock.patch("httpx.Client", side_effect=self.client), redirect_stdout(output), redirect_stderr(output):
-            code = main(["--repo", str(self.repo), "setup", "--models", "qwen3-8b", "--output", str(self.output), *args])
+            code = main(["--repo", str(self.repo), "setup", "--models", *(models or ["qwen3-8b"]), "--output", str(self.output), *args])
         return code, output.getvalue()
+
+    def test_all_records_every_profile_without_inventing_missing_deployment_limits(self):
+        code, output = self.command(models=["all"])
+        self.assertEqual(code, 0, output)
+        profiles = json.loads(self.output.read_text())["models"]
+        self.assertEqual(len(profiles), 24)
+        self.assertTrue(profiles["qwen3-8b"]["verified"])
+        self.assertFalse(profiles["gemma4-31b"]["verified"])
+        self.assertIsNone(profiles["gemma4-31b"]["max_output_tokens"])
+        self.assertEqual(profiles["gemma4-31b"]["tokenizer_path"], "")
+        evidence = json.loads(self.output.with_suffix(".evidence.json").read_text())["models"]
+        self.assertEqual(evidence["gemma4-31b"]["blocked_reason"], "deployment_unavailable")
+        self.assertIn("unverified", output.lower())
 
     def test_setup_creates_working_local_limits_without_keys_weights_or_inference(self):
         code, output = self.command()
@@ -108,3 +125,10 @@ class DeploymentSetupTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         configuration = json.loads(self.output.read_text())["models"]["qwen3-8b"]
         self.assertEqual(configuration["max_output_tokens"], 8192)
+
+    def test_replica_launch_settings_must_match_before_verification(self):
+        self.replica_launch = self.launch + " --enable-auto-tool-choice"
+        code, output = self.command()
+        self.assertEqual(code, 1, output)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(self.requests), 1)

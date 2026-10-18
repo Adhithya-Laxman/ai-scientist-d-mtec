@@ -90,7 +90,7 @@ def setup(repo, session):
     limits = local_path(repo, ask("Verified limits JSON path", "data/deployment_limits.json"))
     require_private(repo, [limits])
     if not limits.is_file():
-        print("No limits file exists. Public setup can verify qwen3-8b and download its tokenizer files (no weights or keys).")
+        print("No limits file exists. Public setup checks selected profiles and downloads reviewed tokenizer/processor files (no weights or keys). Unverified profiles remain blocked.")
         gate("Create the missing limits file and tokenizer assets for the selected model now?")
         command(repo, "setup", "--models", *selection, "--output", limits)
     toolkit = local_path(repo, ask("Toolkit checkout path", "../command_line_scoring"))
