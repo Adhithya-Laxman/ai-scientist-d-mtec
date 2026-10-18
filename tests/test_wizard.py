@@ -41,6 +41,21 @@ class WizardTests(unittest.TestCase):
         code, output = self.command("setup", f"{self.paper}\nqwen3-8b\n{self.limits}\n{self.toolkit}\n")
         self.assertEqual(code, 0, output)
 
+    def test_setup_accepts_quoted_paths_with_spaces_parentheses_and_apostrophes(self):
+        self.paper = self.paper.parent / "Invented Course" / "Practice Paper (1)'s.pdf"
+        self.paper.parent.mkdir()
+        self.paper.write_bytes(b"%PDF-synthetic-placeholder")
+        for index, quote in enumerate(("", "'", '"')):
+            with self.subTest(quote=quote):
+                self.session = self.repo / "results" / f"wizard-quoted-{index}.json"
+                answers = f"{quote}{self.paper}{quote}\nqwen3-8b\n{quote}{self.limits}{quote}\n{quote}{self.toolkit}{quote}\n"
+                code, output = self.command("setup", answers)
+                self.assertEqual(code, 0, output)
+                state = json.loads(self.session.read_text())
+                self.assertEqual(state["paper"], str(self.paper))
+                self.assertEqual(state["limits"], str(self.limits))
+                self.assertEqual(state["toolkit"], str(self.toolkit))
+
     def classify_synthetic(self, questions=None, answers="\ny\nn\ny\n", finish_reason="stop"):
         from docx import Document
         from tokenizers import Tokenizer

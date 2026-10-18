@@ -61,6 +61,8 @@ def identifier(prompt):
 
 
 def local_path(repo, value):
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1]
     path = Path(value).expanduser()
     return path.absolute() if path.is_absolute() else (repo / path).absolute()
 
