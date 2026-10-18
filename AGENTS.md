@@ -48,8 +48,11 @@ does not authorize opening the documents it lists.
 - Do not run an organizer, parser, scorer, indexer, or model job on real data
   without an explicit request to execute that operation. Local scripts may
   process documents for the user, but their contents must not enter tool output.
-- Never send solutions or rubrics to closed-model APIs, including an automated
-  LLM grader. Use local human grading or an explicitly approved grading setup.
+- Rubrics are authored exclusively by the human. Keep rubric contents, criterion
+  manifests, answer keys, and marking rules out of every model, including open
+  models, grading models, and coding assistants. Use synthetic criteria in tests.
+  The scoring bridge supports human-entered marks and local deterministic
+  validation/compilation. Never invoke the toolkit's networked `score_exams.py`.
 - Model/API execution requires a separate instruction. Use only approved
   endpoints for the specified data class; supplied links alone do not authorize
   a data upload. Verify the provider's data policy for confidential material.
@@ -145,6 +148,13 @@ Only `runner.py` owns execution; model modules supply settings and payloads.
 assistant to inspect data. `run` requires human-approved artifacts and an
 environment key. Never run these three commands on project data during coding.
 CLI help and the code-only `models` listing are safe inspection commands.
+
+Scoring commands are also human workflows. Assistants may execute them only on
+temporary synthetic fixtures during implementation. Exported batches freeze
+submission contents and identity mappings; changed inputs require a new batch.
+Whole-paper baseline requests remain independent; question-wise solving and
+human-authored deterministic marking rules are deferred. See
+`docs/SYSTEM_DESIGN.md` for the agreed integration and data contracts.
 
 Report synthetic checks separately from real-data execution. Consult the
 supervisor's exam-scoring toolkit and `docs/ADAPT_AN_EXAM.md` when implementing
