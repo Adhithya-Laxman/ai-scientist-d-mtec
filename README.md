@@ -9,6 +9,20 @@ supervisor's offline validator and compiler. Solver models receive questions onl
 See [the system diagram](docs/SYSTEM_DESIGN.md) and
 [published model limits](docs/MODEL_LIMITS.md).
 
+## New machine setup
+
+For Windows, follow the [Docker walkthrough](docs/WINDOWS_DOCKER.md). The same
+container also works on Linux: one image supplies Python, Chromium, LibreOffice
+and the locked dependencies for this project and the separate scoring toolkit.
+Start with the offline demo and synthetic tests; credentials and datasets are not
+needed for those checks. No GPU is required for remote model calls.
+
+`uv.lock` is the reproducible Python dependency lock. On a new Linux checkout with
+the required system tools already installed, use
+`uv sync --locked --extra test --extra toolkit`. Do not sync an environment while
+a pipeline is using it. Docker installs into its own environment and leaves the
+host `.venv` and active runs alone.
+
 ## One paper, then the hardcoded batch
 
 `scripts/run_papers.py` uses the explicit local whitelist in

@@ -1,0 +1,10 @@
+# Allow only source and reproducible build inputs into the Docker build context.
+**
+!Dockerfile
+!.dockerignore
+!pyproject.toml
+!uv.lock
+!src/**/*.py
+!src/ai_scientist/templates/*.html
+**/__pycache__/
+**/.env*

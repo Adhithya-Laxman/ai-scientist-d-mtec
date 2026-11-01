@@ -1,0 +1,27 @@
+services:
+  ai-scientist:
+    image: ${AI_SCIENTIST_IMAGE:-ai-scientist-d-mtec:local}
+    build:
+      context: .
+    init: true
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    working_dir: /workspace/ai-scientist-d-mtec
+    environment:
+      PYTHONPATH: /workspace/ai-scientist-d-mtec/src
+      HF_HOME: /workspace/ai-scientist-d-mtec/data/cache/huggingface
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace/ai-scientist-d-mtec
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../command_line_scoring
+        target: /workspace/command_line_scoring
+        read_only: true
+        bind:
+          create_host_path: false
