@@ -69,7 +69,8 @@ class DeploymentSetupTests(unittest.TestCase):
         code, output = self.command(models=["all"])
         self.assertEqual(code, 0, output)
         profiles = json.loads(self.output.read_text())["models"]
-        self.assertEqual(len(profiles), 24)
+        from ai_scientist.models.registry import MODELS
+        self.assertEqual(set(profiles), set(MODELS))
         self.assertTrue(profiles["qwen3-8b"]["verified"])
         self.assertFalse(profiles["gemma4-31b"]["verified"])
         self.assertIsNone(profiles["gemma4-31b"]["max_output_tokens"])

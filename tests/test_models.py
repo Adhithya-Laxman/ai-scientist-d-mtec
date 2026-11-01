@@ -11,6 +11,32 @@ from ai_scientist.models.common import UnsupportedInput
 
 
 class ModelTests(unittest.TestCase):
+    def test_dspark_adapter_uses_exact_catalogue_id_and_its_own_context_limit(self):
+        model = get_model("apertus-v1.5-8b-dspark-e10-k3")
+        paper = PreparedPaper("synthetic", "dual", markdown="Q1. Compute 2 + 2.",
+                              images=(Path("invented.png"),), image_data=(b"synthetic PNG",))
+        request = model.build_request(paper, "Solve.")
+        self.assertEqual(request["model"], "SwissAI-Research/swiss-ai/Apertus-v1.5-8B-dspark-e10-k3")
+        self.assertEqual(model.MODEL.context_tokens, 32768)
+        self.assertIn("Q1. Compute 2 + 2.", request["messages"][0]["content"])
+
+    def test_additional_catalogue_variants_keep_their_exact_deployment_identity(self):
+        variants = {
+            "apertus-v1.5-8b-issue-fix": "SwissAI-Research/swiss-ai/Apertus-v1.5-8B-issue-fix",
+            "apertus-v1.5-8b-fixed": "SwissAI-Research/swiss-ai/Apertus-v1.5-8B-fixed",
+            "apertus-v1.5-8b-tools-thinking": "SwissAI-Research/swiss-ai/Apertus-v1.5-8B-tools-thinking",
+            "apertus-v1.5-8b-dprime": "SwissAI-Research/swiss-ai/Apertus-v1.5-8B-dprime",
+            "apertus-v1.5-70b-issue-fix": "SwissAI-Research/swiss-ai/Apertus-v1.5-70B-issue-fix",
+            "apertus-v1.5-70b-fixed": "SwissAI-Research/swiss-ai/Apertus-v1.5-70B-fixed",
+            "deepseek-v4.1-flash-1017": "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        }
+        paper = PreparedPaper("synthetic", "markdown", markdown="Q1. Compute 2 + 2.")
+        for key, identity in variants.items():
+            with self.subTest(model=key):
+                request = get_model(key).build_request(paper, "Solve.")
+                self.assertEqual(request["model"], identity)
+                self.assertIn("Q1.", request["messages"][0]["content"])
+
     def test_reviewed_research_vlms_accept_images_while_qwen3_8b_stays_text_only(self):
         paper = PreparedPaper("synthetic", "images", images=(Path("invented.png"),), image_data=(b"synthetic PNG",))
         for key in ("qwen3.8-27b", "gemma4-e4b"):
@@ -35,10 +61,9 @@ class ModelTests(unittest.TestCase):
                 with self.subTest(model=key), self.assertRaises(UnsupportedInput):
                     get_model(key).build_request(paper, "Solve the paper.")
 
-    def test_all_is_frozen_to_24_distinct_chat_deployments(self):
+    def test_registry_contains_distinct_reviewed_chat_deployments(self):
         models = select_models(["all"])
-        self.assertEqual(len(models), 24)
-        self.assertEqual(len({model.MODEL.model_id for model in models}), 24)
+        self.assertEqual(len(models), len({model.MODEL.model_id for model in models}))
         self.assertTrue(all(callable(model.build_request) for model in models))
         self.assertEqual(select_models(["qwen3-8b", "qwen3-8b"]), [get_model("qwen3-8b")])
 

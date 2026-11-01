@@ -2,7 +2,7 @@
 
 import base64
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ai_scientist.documents import PreparedPaper
 
@@ -24,7 +24,14 @@ class ModelSpec:
     note: str = "Unspecified sampling settings use provider defaults; live compatibility untested."
 
 
+def select_input(spec: ModelSpec, paper: PreparedPaper) -> PreparedPaper:
+    if paper.mode == "dual":
+        return replace(paper, mode="images" if spec.vision is True and paper.images else "markdown")
+    return paper
+
+
 def build_payload(spec: ModelSpec, paper: PreparedPaper, prompt: str) -> dict:
+    paper = select_input(spec, paper)
     if paper.mode == "markdown" and paper.markdown.strip():
         content = f"{prompt}\n\n{paper.markdown}"
     elif paper.mode == "images" and paper.images and spec.vision is True:
@@ -34,7 +41,7 @@ def build_payload(spec: ModelSpec, paper: PreparedPaper, prompt: str) -> dict:
                 "url": "data:image/png;base64," + base64.b64encode(data).decode("ascii"),
             }} for data in image_data
         ]
-        content.append({"type": "text", "text": prompt})
+        content.append({"type": "text", "text": prompt + ("\n\n" + paper.markdown if paper.markdown else "")})
     else:
         raise UnsupportedInput("This input mode is unsupported.")
     return {

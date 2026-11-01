@@ -1,4 +1,4 @@
-"""Explicit frozen model selection; no live catalogue auto-discovery."""
+"""Reviewed chat adapters; each execution freezes its own selection."""
 
 from ai_scientist import PipelineError
 from . import (
@@ -26,6 +26,14 @@ from . import (
     mistral_small32,
     gpt_oss_120b,
     glm53_flash,
+    apertus_v15_8b_dspark,
+    apertus_v15_8b_issue_fix,
+    apertus_v15_8b_fixed,
+    apertus_v15_8b_tools_thinking,
+    apertus_v15_8b_dprime,
+    apertus_v15_70b_issue_fix,
+    apertus_v15_70b_fixed,
+    deepseek_v41_flash_1017,
 )
 
 _MODULES = (
@@ -53,6 +61,14 @@ _MODULES = (
     mistral_small32,
     gpt_oss_120b,
     glm53_flash,
+    apertus_v15_8b_dspark,
+    apertus_v15_8b_issue_fix,
+    apertus_v15_8b_fixed,
+    apertus_v15_8b_tools_thinking,
+    apertus_v15_8b_dprime,
+    apertus_v15_70b_issue_fix,
+    apertus_v15_70b_fixed,
+    deepseek_v41_flash_1017,
 )
 MODELS = {module.MODEL.key: module for module in _MODULES}
 

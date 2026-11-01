@@ -6,24 +6,78 @@ used no inference, keys or exam data. A separate authorized live synthetic Qwen
 workflow test is recorded in the walkthrough/README. Published capabilities
 alone are not authorization for data processing or proof of endpoint behavior.
 
-The registry's `context_tokens` describes a published capability. Runtime
+The registry's `context_tokens` describes a published capability. Legacy runtime
 preflight separately requires explicit verified **deployment** context/output
 limits and matching local tokenizer/processor assets. It never infers a
 deployment cap from a model's architecture or from a sample `max_tokens` value.
 `config/deployment_limits.example.json` is intentionally disabled until its
 missing settings have been verified. Example budgets are not hard limits.
 
+The unattended `pipeline --remote-tokenizer` also supports exact deployed counts
+through `/v1/tokenize`. When a provider router explicitly lacks that route, it can
+request a published ceiling under labelled `provider_enforced` validation and
+adapt to explicit server context/output limits. This is not exact preflight;
+`--strict-preflight` disables it. Context overflow or truncated whole-paper output
+can recover as separately labelled question batches. See the README for this
+path and inspect each run's final settings rather than treating this historical
+local-profile table as proof that a deployment remains available.
+
 ## Image support and current setup
 
 Qwen3-8B is a text model. [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
 is a native vision-language model; the exact version matters.
 
-`setup --models all --output data/deployment_limits.all.json` now creates 24
-profiles and a companion `.evidence.json`. Three have enough published launch
-metadata for automatic verification. The other 21 remain `verified: false`,
-with unknown output limits, no fabricated tokenizer paths and a recorded reason.
+`setup --models all --output data/deployment_limits.all.json` creates all reviewed
+profiles and a companion `.evidence.json`. In the original 24-profile snapshot,
+three had enough published launch metadata for automatic verification and 21
+remained `verified: false`, with unknown output limits, no fabricated tokenizer
+paths and a recorded reason.
 Their populated context fields describe published capabilities; they are not
 verified runtime budgets. Existing limits files are never overwritten.
+
+### Catalogue discovery added on 2026-10-31
+
+`ai-scientist models --live` queries the gateway's public
+[`/v1/models`](https://api.swissai.svc.cscs.ch/v1/models). This snapshot lists 42
+entries: 28 reviewed chat deployment profiles, five non-chat services, three
+known provider duplicates, and six unresolved or task-specific identities.
+Four original IDs are absent: Qwen3-8B, Gemma4-E4B and both Apertus-2509 sizes.
+Their adapters remain available for historical records. Meditron3 is listed but
+its published context limit is still unknown; listing it does not verify a budget.
+
+New adapters preserve these exact deployment suffixes:
+
+| Key | Catalogue-advertised or published context | Image routing |
+|---|---:|---|
+| apertus-v1.5-8b-dspark-e10-k3 | 32768 deployed | Unverified; literal text |
+| apertus-v1.5-8b-issue-fix | 262144 deployed | Native Apertus images; record rejection fallback |
+| apertus-v1.5-8b-fixed | 262144 deployed | Native Apertus images; record rejection fallback |
+| apertus-v1.5-8b-tools-thinking | 262144 deployed | Native Apertus images; record rejection fallback |
+| apertus-v1.5-8b-dprime | 262144 deployed | Native Apertus images; record rejection fallback |
+| apertus-v1.5-70b-issue-fix | 262144 deployed | Native Apertus images; record rejection fallback |
+| apertus-v1.5-70b-fixed | 262144 deployed | Native Apertus images; record rejection fallback |
+| deepseek-v4.1-flash-1017 | 1048576 published text_config | Unverified; literal text |
+
+These eight additional profiles are not eight independent model families. The
+Apertus variants retain their deployment, checkpoint and template identities.
+Research IDs can expire.
+Unknown aliases and private task-specific checkpoints require identity/capability
+verification before inclusion. New unattended runs save the selected cohort,
+exclusions, safe revision/template metadata and retrieval time in `config.json`;
+resume and grading recovery reuse it without querying a new catalogue. No raw
+launch arguments are saved. Exact tokenization and server responses still
+determine each request's accepted budget; the table is not proof of chat success.
+
+A separately authorized live run on the toolkit's synthetic sample completed
+27 solver responses and 27 automatic grades from the 28-profile cohort, including
+all eight added profiles. Toolkit CSV/XLSX exports and the Artificial Analysis
+reference were produced. Meditron3 stayed blocked because its router lacks
+tokenization and its context budget could not be verified. The six native
+Apertus variants used images; dspark used text with a 32768-token deployed
+context; DeepSeek-1017 used a labelled provider-enforced text budget. This checks
+pipeline compatibility, not performance on real departmental data.
+
+### Original profile table (historical local verification)
 
 In the table, **yes** means documented deployed support or a reviewed research
 launch using the native VLM without a language-only override. **Native only**
@@ -50,7 +104,7 @@ upstream values come from the exact model configs linked below.
 | 14 | glm-5.3 | No | 1048576 upstream | Unverified |
 | 15 | apertus-meditronfo | No | 65536 upstream | Unverified |
 | 16 | meditron3-70b | Unresolved | Unverified | Unverified; redirected/gated upstream |
-| 17 | meditron-chuv-dpo | Unresolved | Unverified | Unverified; exact ID redirects to another name |
+| 17 | meditron-chuv-dpo | No | 131072 upstream (config checked 2026-10-31) | Deployment unverified; provider-enforced fallback available |
 | 18 | qwen3.5-397b | Native only | 262144 upstream | Unverified |
 | 19 | qwen3.6-35b | Native only | 262144 upstream | Unverified |
 | 20 | deepseek-v4.1-flash | Native only | 1048576 upstream | Unverified |
@@ -155,7 +209,7 @@ does not prove that vision is enabled in the served deployment.
 | [DeepSeek V4.1 Flash](https://api-docs.deepseek.com/api/list-models/) | 1048576 author service | 393216 author-service output cap; verify deployment |
 | [Apertus MeditronFO](https://huggingface.co/EPFLiGHT/Apertus-70B-MeditronFO/blob/main/config.json) | 65536 configured | No separate hard cap established |
 | [Meditron3-70B](https://huggingface.co/OpenMeditron/Meditron3-70B) | Unverified; redirected model config is gated | Unverified |
-| [meditron-CHUV-dpo](https://huggingface.co/OpenMeditron/meditron-CHUV-dpo) | Exact ID unresolved; no alias substituted | Unverified |
+| [meditron-CHUV-dpo config](https://huggingface.co/OpenMeditron/meditron-CHUV-dpo/resolve/main/config.json) | Llama text-only config; max_position_embeddings 131072, checked 2026-10-31 | Deployment still requires verification or labelled provider enforcement |
 | [MedGemma 27B text](https://huggingface.co/google/medgemma-27b-text-it) | Card gives 128K input/long-context capability, not a verified deployment ceiling | 8192 published output tokens |
 | [Mistral Small 3.2](https://huggingface.co/mistralai/Mistral-Small-3.2-24B-Instruct-2506/blob/main/config.json) | 131072 configured | No separate hard cap established |
 | [GPT OSS 120B](https://huggingface.co/openai/gpt-oss-120b/blob/main/config.json) | 131072 released configuration | No separate hard cap established |
@@ -164,7 +218,7 @@ Nemotron's upstream card supports up to 1M tokens, while CSCS publishes 262144
 for its deployment. [NVIDIA model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16).
 This is why capability and deployment limits remain separate.
 
-Runtime counts the actual request's chat template locally, including its
+The legacy local-budget path counts the actual request's chat template locally, including its
 generation prefix and configured thinking options. Image token counting also
 requires a verified matching processor/preprocessing setup. No inference-time
 tokenizer/model downloads, remote code execution, heuristic page-to-token conversion, silent
