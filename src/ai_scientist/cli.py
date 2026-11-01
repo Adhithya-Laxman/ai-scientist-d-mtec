@@ -6,6 +6,7 @@ from collections import Counter
 import csv
 from datetime import datetime, timezone
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -14,15 +15,34 @@ import uuid
 from . import PipelineError
 from .documents import approve, prepare
 from .models.registry import MODELS
-from .runner import RunOptions, run
-from .storage import read_json
+from .runner import Execution, RunOptions, run
+from .storage import read_json, require_private
 
 
 def _parser():
     parser = argparse.ArgumentParser(prog="ai-scientist")
     parser.add_argument("--repo", type=Path, help="Git repository root; defaults to the current checkout")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("models", help="list the frozen model selection and vision capability")
+    models = commands.add_parser("models", help="list reviewed adapters and vision capability")
+    models.add_argument("--live", action="store_true", help="read the gateway catalogue and show current eligible chat models")
+    pipeline = commands.add_parser("pipeline", help="unattended preprocess/baseline/grade/all; no human gates")
+    pipeline.add_argument("stage", choices=("preprocess", "baseline", "grade", "all"))
+    pipeline.add_argument("--run-id", required=True)
+    pipeline.add_argument("--resume", action="store_true")
+    pipeline.add_argument("--from-run", help="grade a preserved run in a new run ID; reuse completed grades and retry failures")
+    pipeline.add_argument("--models", nargs="+", default=["all"])
+    pipeline.add_argument("--author", default="qwen3.8-27b")
+    pipeline.add_argument("--judge", default="qwen3.8-27b")
+    pipeline.add_argument("--limits-file", type=Path, default=Path("data/deployment_limits.all.json"))
+    pipeline.add_argument("--toolkit", type=Path, default=Path("../command_line_scoring"))
+    pipeline.add_argument("--papers-file", type=Path, help="optional private JSON array of question/solution/rubric paths")
+    pipeline.add_argument("--concurrency", type=int, default=3)
+    pipeline.add_argument("--requests-per-minute", type=float, default=10)
+    pipeline.add_argument("--max-attempts", type=int, default=3)
+    pipeline.add_argument("--schema-attempts", type=int, default=3)
+    pipeline.add_argument("--request-timeout", type=float, default=3600, help="seconds per response; 0 disables the read timeout")
+    pipeline.add_argument("--remote-tokenizer", action="store_true", help="verify each request with the deployment's /v1/tokenize endpoint instead of local assets")
+    pipeline.add_argument("--strict-preflight", action="store_true", help="block providers lacking exact tokenization instead of using a labelled provider-enforced budget")
     setup = commands.add_parser("setup", help="create selected/all limits profiles using public metadata and tokenizer/processor files only")
     setup.add_argument("--models", nargs="+", default=["qwen3-8b"])
     setup.add_argument("--output", type=Path, default=Path("data/deployment_limits.json"))
@@ -68,9 +88,19 @@ def main(argv=None):
     args = _parser().parse_args(argv)
     try:
         if args.command == "models":
-            for key, module in MODELS.items():
+            selected = MODELS
+            if args.live:
+                import httpx
+                from .models.catalogue import URL, selection
+                response = httpx.get(URL, timeout=30, follow_redirects=False)
+                response.raise_for_status()
+                catalogue = selection(response.json(), ["all"])
+                selected = {key: MODELS[key] for key in catalogue["selected"]}
+                print(f"Catalogue: {len(catalogue['entries'])} entries; {len(selected)} selected; "
+                      f"{len(catalogue['excluded'])} excluded. Chat compatibility still requires execution.")
+            for index, (key, module) in enumerate(selected.items(), 1):
                 vision = {True: "yes", False: "no", None: "unverified"}[module.MODEL.vision]
-                print(f"{key}\tvision={vision}\t{module.MODEL.model_id}")
+                print(f"{index}. {key}\tvision={vision}\t{module.MODEL.model_id}")
             return 0
         if args.repo is None:
             result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
@@ -79,7 +109,40 @@ def main(argv=None):
             repo = Path(result.stdout.strip())
         else:
             repo = args.repo.resolve()
-        if args.command == "setup":
+        if args.command == "pipeline":
+            from .pipeline import execute_pipeline
+            limits_path = args.limits_file if args.limits_file.is_absolute() else repo / args.limits_file
+            if args.remote_tokenizer:
+                limits = {"schema_version": 1, "models": {}}
+            else:
+                require_private(repo, [limits_path])
+                limits = read_json(limits_path)
+            if set(limits) != {"schema_version", "models"} or limits["schema_version"] != 1 or not isinstance(limits["models"], dict):
+                raise PipelineError("Deployment limits file must contain schema_version 1 and models.")
+            toolkit = args.toolkit if args.toolkit.is_absolute() else repo / args.toolkit
+            papers_file = (args.papers_file if args.papers_file.is_absolute() else repo / args.papers_file) if args.papers_file else None
+            async def unattended():
+                async with Execution(_api_key(repo),
+                    options=RunOptions(args.concurrency, args.requests_per_minute, args.max_attempts,
+                                       None if args.request_timeout == 0 else args.request_timeout, args.remote_tokenizer,
+                                       args.remote_tokenizer and not args.strict_preflight)) as execution:
+                    return await execute_pipeline(repo, args.stage, args.run_id, args.models, toolkit=toolkit,
+                        execution=execution, deployment_limits=limits["models"], resume=args.resume,
+                        author=args.author, judge=args.judge, schema_attempts=args.schema_attempts, papers_file=papers_file,
+                        reference_key=_api_key(repo, "ARTIFICIAL_ANALYSYS_KEY") or _api_key(repo, "ARTIFICIAL_ANALYSIS_API_KEY"),
+                        from_run=args.from_run)
+            print(f"Pipeline {args.run_id}: {args.stage}; unattended execution starting.", flush=True)
+            directory = asyncio.run(unattended())
+            status = read_json(directory / "status.json")["papers"]
+            counts = Counter(paper["status"] for paper in status)
+            print(f"Papers: complete={counts['complete']}, partial={counts['partial']}, failed={counts['failed']}.")
+            ungraded = False
+            if args.stage in {"grade", "all"}:
+                with (directory / "scores.csv").open(encoding="utf-8", newline="") as stream:
+                    ungraded = any(row["grading_status"] != "graded" or row["solver_status"] != "success" for row in csv.DictReader(stream))
+            print(f"Local pipeline output: {directory.relative_to(repo)}")
+            return 2 if counts["failed"] or counts["partial"] or ungraded else 0
+        elif args.command == "setup":
             from .deployment_setup import configure
             output = args.output if args.output.is_absolute() else repo / args.output
             directory = configure(repo, args.models, output)
@@ -143,3 +206,19 @@ def main(argv=None):
         # Third-party exception messages can contain document text or response bodies.
         print(f"Operation failed ({type(error).__name__}); document contents were not logged.", file=sys.stderr)
         return 1
+
+
+def _api_key(repo, name="SWISSAI_RESEARCH_API_KEY"):
+    """Read one literal credential; never execute shell code from an environment file."""
+    value = os.environ.get(name)
+    path = repo / ".env"
+    if value or not path.is_file():
+        return value
+    require_private(repo, [path])
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = shlex.split(line, comments=True)
+        if fields[:1] == ["export"]:
+            fields = fields[1:]
+        if len(fields) == 1 and fields[0].startswith(name + "="):
+            value = fields[0].split("=", 1)[1]
+    return value

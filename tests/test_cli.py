@@ -18,6 +18,22 @@ from ai_scientist.documents import load_approved
 
 
 class CliTests(unittest.TestCase):
+    def test_live_model_listing_uses_catalogue_and_numbers_only_reviewed_chat_models(self):
+        def handler(request):
+            self.assertEqual((request.method, request.url.path), ("GET", "/v1/models"))
+            self.assertNotIn("authorization", request.headers)
+            return httpx.Response(200, json={"data": [
+                {"id": "SwissAI-Research/swiss-ai/Apertus-v1.5-8B-dspark-e10-k3", "status": "ready"},
+                {"id": "RCP-AIaaS/openai/whisper-large-v3", "status": "ready"}]})
+        output = io.StringIO()
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with mock.patch("httpx.get", side_effect=client.get), redirect_stdout(output):
+                code = main(["models", "--live"])
+        self.assertEqual(code, 0)
+        self.assertIn("1. apertus-v1.5-8b-dspark-e10-k3", output.getvalue())
+        self.assertIn("1 selected", output.getvalue())
+        self.assertNotIn("whisper-large-v3\t", output.getvalue())
+
     def test_local_prepare_approve_workflow_does_not_log_question_text(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
