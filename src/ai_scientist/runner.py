@@ -2,20 +2,24 @@
 
 from ai_scientist import PipelineError
 import asyncio
-from dataclasses import asdict, dataclass
+from contextlib import AsyncExitStack
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import time
 import uuid
+import math
+import re
 
 import httpx
 
 from .documents import load_approved
 from .models.registry import select_models
-from .models.common import UnsupportedInput
+from .models.common import UnsupportedInput, select_input
 from .results import RunStore
-from .storage import file_hash, fingerprint
+from .progress import logger
+from .storage import file_hash, fingerprint, read_json, require_private, write_json
 from .strategies import baseline
 from . import budgets
 
@@ -27,12 +31,17 @@ class RunOptions:
     concurrency: int = 3
     requests_per_minute: float = 10
     max_attempts: int = 3
+    request_timeout: float | None = 3600
+    remote_tokenizer: bool = False
+    provider_budget_fallback: bool = False
 
     def __post_init__(self):
         if not 1 <= self.concurrency <= 32 or not 0 < self.requests_per_minute <= 15:
             raise PipelineError("Concurrency must be 1..32 and the shared request rate must be >0 and <=15/minute.")
         if not 1 <= self.max_attempts <= 3:
             raise PipelineError("The maximum number of attempts must be 1..3.")
+        if self.request_timeout is not None and (not math.isfinite(self.request_timeout) or self.request_timeout <= 0):
+            raise PipelineError("Request timeout must be positive or None.")
 
 
 class _StartLimiter:
@@ -47,6 +56,115 @@ class _StartLimiter:
             if delay:
                 await self.sleep(delay)
             self.next_start = max(self.next_start, self.clock()) + self.interval
+
+
+class Execution:
+    """One client and global scheduler across any number of pipeline stages."""
+
+    def __init__(self, api_key, *, options=RunOptions(), transport=None, sleep=asyncio.sleep, clock=time.monotonic):
+        if not api_key or "\n" in api_key or "\r" in api_key:
+            raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
+        self.options, self.sleep, self.clock = options, sleep, clock
+        self.limiter = _StartLimiter(options.requests_per_minute, sleep, clock)
+        self.semaphore = asyncio.Semaphore(options.concurrency)
+        self.client = httpx.AsyncClient(base_url=BASE_URL, headers={"Authorization": f"Bearer {api_key}"},
+            transport=transport, follow_redirects=False, limits=httpx.Limits(max_connections=options.concurrency),
+            timeout=httpx.Timeout(options.request_timeout, connect=30, write=120, pool=30))
+
+    async def __aenter__(self):
+        await self.client.__aenter__()
+        return self
+
+    async def __aexit__(self, *args):
+        return await self.client.__aexit__(*args)
+
+    async def post(self, payload, started, endpoint="chat/completions"):
+        async with self.semaphore:
+            await self.limiter.wait()
+            started()
+            return await self.client.post(endpoint, json=payload)
+
+    async def catalogue(self, keys):
+        from .models.catalogue import selection
+        for attempt in range(1, self.options.max_attempts + 1):
+            response = None
+            try:
+                async with self.semaphore:
+                    await self.limiter.wait()
+                    response = await self.client.get("models")
+                if response.status_code == 200:
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        raise PipelineError("Invalid JSON from the model catalogue.") from None
+                    return selection(data, keys)
+                if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
+                    break
+            except httpx.RequestError:
+                pass
+            if attempt < self.options.max_attempts:
+                await self.sleep(_retry_delay(response, attempt))
+        raise PipelineError("Model catalogue discovery failed; no inference was started.")
+
+    async def budget(self, model, paper, payload, repo, run_id):
+        """Use the deployed chat renderer rather than guessing local asset compatibility."""
+        identity = fingerprint({"base_url": BASE_URL, "model": model.MODEL.model_id, "payload": payload})
+        target = repo / "results" / (run_id + "-preflight") / (identity + ".json")
+        require_private(repo, [target])
+        if target.exists():
+            saved = read_json(target)
+            digest = saved.pop("fingerprint")
+            if fingerprint(saved) != digest or saved.get("identity") != identity:
+                raise PipelineError("Remote-tokenizer checkpoint changed.")
+        else:
+            saved = {"identity": identity, "attempts": []}
+        fields = {"model", "messages", "tools", "chat_template", "chat_template_kwargs", "reasoning_effort"}
+        token_request = {key: value for key, value in payload.items() if key in fields}
+        while not saved["attempts"] or (saved["attempts"][-1]["retry"] and len(saved["attempts"]) < self.options.max_attempts):
+            response = None
+            entry = {"retry": False, "status_code": None}
+            try:
+                response = await self.post(token_request, lambda: None, "tokenize")
+                entry.update(status_code=response.status_code, body=response.text)
+                entry["retry"] = response.status_code in {408, 425, 429, 500, 502, 503, 504}
+            except httpx.RequestError:
+                entry.update(retry=True, transport_error=True)
+            saved["attempts"].append(entry)
+            write_json(target, {**saved, "fingerprint": fingerprint(saved)})
+            if entry["retry"] and len(saved["attempts"]) < self.options.max_attempts:
+                await self.sleep(_retry_delay(response, len(saved["attempts"])))
+        last = saved["attempts"][-1]
+        if last["status_code"] != 200:
+            unavailable = (last["status_code"] in {405, 501}
+                or (last["status_code"] == 404 and model.MODEL.model_id.startswith("RCP-AIaaS/"))
+                or (last["status_code"] == 400 and "no parser registered" in last.get("body", "") and "/tokenize" in last.get("body", "")))
+            if self.options.provider_budget_fallback and unavailable and model.MODEL.context_tokens:
+                maximum = min(model.MODEL.context_tokens, model.MODEL.published_output_tokens or model.MODEL.context_tokens)
+                return {"budget_policy": "provider_enforced", "input_tokens": None,
+                        "context_tokens": model.MODEL.context_tokens, "max_output_tokens": maximum,
+                        "source": "; ".join(model.MODEL.references),
+                        "adaptations": ["tokenize_unavailable_provider_budget"],
+                        "verification": "Published ceiling requested; deployment validates the complete input and output request. Exact preflight unavailable.",
+                        "remote_tokenizer_fingerprint": fingerprint(saved)}
+            error = budgets.BudgetError(f"tokenize_http_{last['status_code']}" if last["status_code"] else "tokenize_transport_error")
+            error.provider_message = last.get("body", "")
+            raise error
+        try:
+            import json
+            reply = json.loads(last["body"])
+            count, context = reply["count"], reply["max_model_len"]
+            if (type(count) is not int or count < 0 or type(context) is not int or context <= 0
+                    or not isinstance(reply["tokens"], list) or len(reply["tokens"]) != count):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise budgets.BudgetError("invalid_remote_tokenizer_response") from None
+        settings = {"verified": True, "context_tokens": context, "max_output_tokens": context,
+                    "source": BASE_URL + "tokenize: exact chat count and deployed max_model_len; "
+                              "output bounded by remaining context and the adapter's published output ceiling. "
+                              "https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/utils/api_utils.py"}
+        plan = budgets.plan_budget(model, paper, payload, settings, lambda *args: count)
+        plan["remote_tokenizer_fingerprint"] = fingerprint(saved)
+        return plan
 
 
 def _answer(data):
@@ -84,38 +202,119 @@ def _retry_delay(response, attempt):
     return float(2 ** (attempt - 1))
 
 
-async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, transport=None,
+def _image_rejected(message):
+    value = message.lower()
+    return (any(word in value for word in ("image", "vision", "multimodal"))
+            and any(word in value for word in ("not support", "unsupported", "too many", "at most", "exceed", "limit")))
+
+
+def _context_counts(message):
+    context = re.search(r"maximum context length(?: is|:)\s*([0-9]+)", message, re.I)
+    inputs = re.search(r"([0-9]+) in (?:the )?(?:messages|prompt)|(?:prompt contains|input length[: (]+)\s*([0-9]+)", message, re.I)
+    if context and inputs:
+        return int(context[1]), int(next(value for value in inputs.groups() if value is not None))
+    return None
+
+
+def _parameter_adaptation(payload, message):
+    """Only evidence from explicit provider errors may alter generation settings."""
+    updated = dict(payload)
+    counts = _context_counts(message)
+    if counts:
+        available = counts[0] - counts[1]
+        if 0 < available < payload.get("max_tokens", 0):
+            updated["max_tokens"] = available
+            return updated, "provider_context_ceiling"
+    match = re.search(r"max_tokens\s*=\s*[0-9]+\s+cannot be greater than\s+max_model_len\s*=\s*([0-9]+)", message, re.I)
+    if match and 0 < int(match[1]) < payload.get("max_tokens", 0):
+        updated["max_tokens"] = int(match[1])
+        return updated, "provider_model_context_ceiling"
+    match = re.search(r"(?:max_tokens|max_completion_tokens).{0,100}?(?:less than or equal to|at most|maximum(?: is| of)?|<=)\s*([0-9]+)", message, re.I)
+    if match and 0 < int(match[1]) < payload.get("max_tokens", 0):
+        updated["max_tokens"] = int(match[1])
+        return updated, "provider_output_ceiling"
+    for name in ("temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "reasoning_effort", "chat_template_kwargs"):
+        if name in updated and re.search(r"(?:unsupported|unknown|unrecognized|not supported).{0,60}\b" + name + r"\b|\b" + name + r"\b.{0,60}(?:unsupported|not supported)", message, re.I):
+            del updated[name]
+            return updated, "unsupported_parameter_" + name
+    return None, None
+
+
+async def run(inputs, model_keys, **kwargs):
+    """Legacy explicitly approved question-only entry point."""
+    repo = Path(kwargs["repo"]).resolve()
+    papers = [(Path(path), load_approved(Path(path), repo)) for path in inputs]
+    return await run_prepared(papers, model_keys, **kwargs)
+
+
+async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=None, transport=None,
               options=RunOptions(), resume=False, strategy=baseline, sleep=asyncio.sleep, clock=time.monotonic,
-              deployment_limits=None, input_counter=None):
-    if not api_key or "\n" in api_key or "\r" in api_key:
+              deployment_limits=None, input_counter=None, execution=None):
+    """Execute explicit prepared artifacts; role-scoped callers control their inputs."""
+    if execution is None and (not api_key or "\n" in api_key or "\r" in api_key):
         raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
+    if execution is not None:
+        options, sleep, clock = execution.options, execution.sleep, execution.clock
     repo = Path(repo).resolve()
     if resume and not run_id:
         raise PipelineError("Resume requires the original run ID.")
+    run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id):
+        raise PipelineError("Run IDs must use letters, numbers, hyphens, or underscores.")
+    if (options.remote_tokenizer or model_keys == ["all"]) and execution is None:
+        async with Execution(api_key, options=options, transport=transport, sleep=sleep, clock=clock) as shared:
+            return await run_prepared(papers, model_keys, repo=repo, run_id=run_id, resume=resume,
+                strategy=strategy, deployment_limits=deployment_limits, input_counter=input_counter, execution=shared)
+    catalogue = None
+    if model_keys == ["all"]:
+        if resume:
+            path = repo / "results" / run_id / "config.json"
+            require_private(repo, [path])
+            catalogue = read_json(path).get("catalogue")
+            if not catalogue:
+                raise PipelineError("This historical run has no catalogue snapshot; use its original named cohort and code.")
+        else:
+            catalogue = await execution.catalogue(model_keys)
+        model_keys = catalogue["selected"]
     models = sorted(select_models(model_keys), key=lambda model: model.MODEL.key)
-    papers = [(Path(path), load_approved(Path(path), repo)) for path in inputs]
+    papers = list(papers)
     if not papers:
         raise PipelineError("Select at least one approved paper.")
-    plans, payloads = {}, {}
-    for _, paper in papers:
+    plans, payloads, deliveries = {}, {}, {}
+    for path, paper in papers:
         for model in models:
             key = (paper.fingerprint, model.MODEL.key)
-            try:
-                payload = strategy.build_request(model, paper)
-                plan = budgets.plan_budget(model, paper, payload, (deployment_limits or {}).get(model.MODEL.key), input_counter)
-                payload["max_tokens"] = plan["max_output_tokens"]
-                payloads[key], plans[key] = payload, plan
-            except UnsupportedInput as error:
-                plans[key] = {"blocked": getattr(error, "category", "unsupported_input"),
-                              "limits_fingerprint": fingerprint((deployment_limits or {}).get(model.MODEL.key))}
+            paper_id = fingerprint(str(path.absolute().relative_to(repo)))[:24]
+            logger.info("Model preflight started | role=%s paper=%s model=%s", strategy.NAME, paper_id, model.MODEL.key)
+            delivered = select_input(model.MODEL, paper)
+            adaptations = []
+            for _ in range(2):
+                try:
+                    payload = strategy.build_request(model, delivered)
+                    plan = (await execution.budget(model, delivered, payload, repo, run_id) if options.remote_tokenizer
+                            else budgets.plan_budget(model, delivered, payload, (deployment_limits or {}).get(model.MODEL.key), input_counter))
+                    payload["max_tokens"] = plan["max_output_tokens"]
+                    payloads[key], plans[key] = payload, {**plan, "adaptations": adaptations + plan.get("adaptations", [])}
+                    break
+                except UnsupportedInput as error:
+                    if delivered.mode == "images" and delivered.markdown.strip() and _image_rejected(getattr(error, "provider_message", "")):
+                        delivered = replace(delivered, mode="markdown")
+                        adaptations.append("images_rejected_text_fallback")
+                        continue
+                    plans[key] = {"blocked": getattr(error, "category", "unsupported_input"),
+                                  "limits_fingerprint": fingerprint((deployment_limits or {}).get(model.MODEL.key))}
+                    break
+            deliveries[key] = delivered
+            logger.info("Model preflight completed | role=%s paper=%s model=%s status=%s mode=%s", strategy.NAME,
+                        paper_id, model.MODEL.key, "unsupported_input" if "blocked" in plans[key] else "ready", delivered.mode)
     config = {
         "schema_version": 1, "strategy": strategy.NAME, "prompt": strategy.PROMPT,
-        "base_url": BASE_URL, "registry_date": "2026-10-17",
+        "base_url": BASE_URL, "registry_date": "2026-10-31",
         "documents": [{"document_id": paper.document_id, "fingerprint": paper.fingerprint,
                        "source_path": str(path.absolute().relative_to(repo)), "input_mode": paper.mode} for path, paper in papers],
         "models": [asdict(model.MODEL) for model in models],
         "execution": asdict(options),
-        "budget_policy": "verified-deployment-v1",
+        "budget_policy": "remote-or-provider-enforced-v1" if options.provider_budget_fallback else "verified-deployment-v1",
         "budgets": [{"paper_fingerprint": key[0], "model_key": key[1], **value} for key, value in sorted(plans.items())],
         "code": {
             "runner": file_hash(Path(__file__)), "strategy": file_hash(Path(strategy.__file__)),
@@ -124,6 +323,8 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
             "adapters": {model.MODEL.key: file_hash(Path(model.__file__)) for model in models},
         },
     }
+    if catalogue is not None:
+        config["catalogue"] = catalogue
     def job_identity(paper, model):
         return fingerprint({"paper": paper.fingerprint, "model": asdict(model.MODEL),
                             "strategy": strategy.NAME, "prompt": strategy.PROMPT,
@@ -131,9 +332,10 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
     store = RunStore(repo, run_id, config, resume=resume)
     try:
-        limiter = _StartLimiter(options.requests_per_minute, sleep, clock)
-        semaphore = asyncio.Semaphore(options.concurrency)
-        async with httpx.AsyncClient(base_url=BASE_URL, headers={"Authorization": f"Bearer {api_key}"}, transport=transport, follow_redirects=False, limits=httpx.Limits(max_connections=options.concurrency), timeout=httpx.Timeout(900, connect=30, write=120, pool=30)) as client:
+        async with AsyncExitStack() as stack:
+            if execution is None:
+                execution = await stack.enter_async_context(Execution(api_key, options=options, transport=transport,
+                                                                      sleep=sleep, clock=clock))
             async def execute(path, paper, model):
                 job_id = job_identity(paper, model)
                 started_at, start = datetime.now(timezone.utc).isoformat(), clock()
@@ -141,28 +343,47 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
                     "run_id": run_id, "job_id": job_id, "document_id": paper.document_id,
                     "source_path": str(path.absolute().relative_to(repo)),
                     "model_key": model.MODEL.key, "model_id": model.MODEL.model_id, "strategy": strategy.NAME,
-                    "input_mode": paper.mode, "status": "unsupported_input", "answer_markdown": "",
+                    "input_mode": deliveries[(paper.fingerprint, model.MODEL.key)].mode, "status": "unsupported_input", "answer_markdown": "",
                     "started_at": started_at, "elapsed_seconds": 0,
                     "prompt_tokens": None, "completion_tokens": None,
                     "finish_reason": "", "attempt_count": 0, "error_category": "unsupported_input",
                 }
                 key = (paper.fingerprint, model.MODEL.key)
+                adaptations = list(plans[key].get("adaptations", []))
+                state = {"requested_input_mode": select_input(model.MODEL, paper).mode,
+                         "effective_input_mode": record["input_mode"], "adaptations": adaptations,
+                         "effective_settings": {}, "budget": plans[key]}
                 if "blocked" in plans[key]:
                     record["error_category"] = plans[key]["blocked"]
-                    return record
-                payload = payloads[key]
+                    return record, state
+                payload = dict(payloads[key])
                 previous = store.started.get(job_id, 0)
+                if previous:
+                    prior = store.directory / "attempts" / job_id / f"{previous}.metadata.json"
+                    if prior.exists():
+                        metadata = read_json(prior)
+                        payload = metadata.get("next_request_payload", metadata.get("request_payload", payload))
+                        record["input_mode"] = metadata.get("next_input_mode", record["input_mode"])
+                    for prior in sorted((store.directory / "attempts" / job_id).glob("*.metadata.json")):
+                        change = read_json(prior).get("adaptation")
+                        if change:
+                            adaptations.append(change)
                 if previous >= options.max_attempts:
                     record.update(status="error", error_category="retry_budget_exhausted", attempt_count=previous)
                 for attempt in range(previous + 1, options.max_attempts + 1):
                     response, retry = None, False
-                    entry = {"number": attempt, "started_at": datetime.now(timezone.utc).isoformat(), "status_code": None}
+                    entry = {"number": attempt, "started_at": datetime.now(timezone.utc).isoformat(), "status_code": None,
+                             "request_payload": dict(payload), "input_mode": record["input_mode"]}
                     attempt_start = clock()
+                    sent = []
+                    def request_started():
+                        sent.append(clock())
+                        store.event({"event": "request_started", "job_id": job_id, "attempt": attempt})
+                        logger.info("Model request started | role=%s paper=%s model=%s attempt=%s/%s",
+                                    strategy.NAME, fingerprint(str(path.absolute().relative_to(repo)))[:24],
+                                    model.MODEL.key, attempt, options.max_attempts)
                     try:
-                        async with semaphore:
-                            await limiter.wait()
-                            store.event({"event": "request_started", "job_id": job_id, "attempt": attempt})
-                            response = await client.post("chat/completions", json=payload)
+                        response = await execution.post(payload, request_started)
                         entry.update(status_code=response.status_code, body=response.content, request_id=response.headers.get("x-request-id"))
                         if response.is_success:
                             try:
@@ -172,18 +393,58 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
                         else:
                             record.update(status="error", error_category=f"http_{response.status_code}")
                             retry = response.status_code in {408, 425, 429, 500, 502, 503, 504}
+                            counts = _context_counts(response.text) if response.status_code in {400, 413, 422} else None
+                            if counts and counts[1] >= counts[0]:
+                                record["error_category"] = "context_limit"
+                            if response.status_code in {400, 413, 422} and attempt < options.max_attempts:
+                                updated, reason = _parameter_adaptation(payload, response.text)
+                                if (updated is None and record["input_mode"] == "images" and paper.markdown.strip()
+                                        and _image_rejected(response.text)):
+                                    delivered = replace(paper, mode="markdown")
+                                    updated = strategy.build_request(model, delivered)
+                                    try:
+                                        plan = (await execution.budget(model, delivered, updated, repo, run_id) if options.remote_tokenizer
+                                            else budgets.plan_budget(model, delivered, updated, (deployment_limits or {}).get(model.MODEL.key), input_counter))
+                                        updated["max_tokens"] = plan["max_output_tokens"]
+                                        state["budget"] = plan
+                                        record["input_mode"] = "markdown"
+                                        reason = "images_rejected_text_fallback"
+                                    except UnsupportedInput:
+                                        updated = None
+                                if updated is not None:
+                                    payload = updated
+                                    state["budget"]["max_output_tokens"] = updated["max_tokens"]
+                                    if reason == "provider_context_ceiling":
+                                        context = int(re.search(r"maximum context length(?: is|:)\s*([0-9]+)", response.text, re.I)[1])
+                                        state["budget"].update(context_tokens=context, input_tokens=context-updated["max_tokens"],
+                                                               input_count_source="provider_validation_error")
+                                    elif reason == "provider_model_context_ceiling":
+                                        state["budget"]["context_tokens"] = updated["max_tokens"]
+                                    adaptations.append(reason)
+                                    entry.update(adaptation=reason, next_request_payload=payload, next_input_mode=record["input_mode"])
+                                    retry = True
                     except httpx.RequestError as error:
                         record.update(status="error", error_category="transport_error")
                         entry["transport_error"] = type(error).__name__
                         retry = True
                     entry["elapsed_seconds"] = clock() - attempt_start
+                    entry["request_latency_seconds"] = clock() - sent[0] if sent else None
+                    state["request_latency_seconds"] = entry["request_latency_seconds"]
                     store.save_attempt(job_id, attempt, entry)
                     record["attempt_count"] = attempt
                     if not retry or attempt == options.max_attempts:
                         break
-                    await sleep(_retry_delay(response, attempt))
+                    delay = _retry_delay(response, attempt)
+                    logger.info("Model retry scheduled | role=%s paper=%s model=%s attempt=%s/%s reason=%s fallback=%s wait=%.1fs",
+                                strategy.NAME, fingerprint(str(path.absolute().relative_to(repo)))[:24], model.MODEL.key,
+                                attempt + 1, options.max_attempts, record["error_category"], entry.get("adaptation", "none"), delay)
+                    await sleep(delay)
                 record["elapsed_seconds"] = clock() - start
-                return record
+                state.update(effective_input_mode=record["input_mode"],
+                             effective_settings={key: value for key, value in payload.items() if key != "messages"})
+                if state["budget"].get("input_tokens") is None and record["prompt_tokens"] is not None:
+                    state["budget"].update(input_tokens=record["prompt_tokens"], input_count_source="provider_reported_usage")
+                return record, state
 
             jobs = {}
             for path, paper in papers:
@@ -191,11 +452,22 @@ async def run(inputs, model_keys, *, repo: Path, run_id=None, api_key=None, tran
                     job_id = job_identity(paper, model)
                     if job_id not in store.records:
                         jobs.setdefault(job_id, (path, paper, model))
+                    else:
+                        logger.info("Model reused | role=%s paper=%s model=%s status=%s", strategy.NAME,
+                                    fingerprint(str(path.absolute().relative_to(repo)))[:24], model.MODEL.key,
+                                    store.records[job_id]["status"])
             tasks = [asyncio.create_task(execute(*job)) for job in jobs.values()]
             try:
                 for future in asyncio.as_completed(tasks):
-                    record = await future
+                    record, state = await future
+                    state_path = store.directory / "states" / (record["job_id"] + ".json")
+                    require_private(repo, [state_path])
+                    write_json(state_path, state)
                     store.save(record)
+                    logger.info("Model completed | role=%s paper=%s model=%s status=%s mode=%s attempts=%s elapsed=%.1fs error_category=%s",
+                                strategy.NAME, fingerprint(record["source_path"])[:24], record["model_key"],
+                                record["status"], record["input_mode"], record["attempt_count"], record["elapsed_seconds"],
+                                record["error_category"] or "none")
             finally:
                 for task in tasks:
                     task.cancel()
