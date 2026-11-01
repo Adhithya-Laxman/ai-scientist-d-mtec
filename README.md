@@ -2,19 +2,259 @@
 
 Whole-paper, questions-only baselines for ETH Data Science Lab Project 22.
 One runner executes every model; separate model modules provide settings and
-request formats. An offline bridge exports anonymous submissions, accepts
-human-entered criterion marks, and reuses the supervisor's local compiler.
-Rubrics are human-authored and never sent to any model.
+request formats. The unattended pipeline prepares references, freezes supplied
+or Qwen-generated rubrics, solves questions, grades answers, and reuses the
+supervisor's offline validator and compiler. Solver models receive questions only.
 
 See [the system diagram](docs/SYSTEM_DESIGN.md) and
 [published model limits](docs/MODEL_LIMITS.md).
+
+## One paper, then the hardcoded batch
+
+`scripts/run_papers.py` uses the explicit local whitelist in
+`data/pipeline/hardcoded/tree-605b7493.json`. Its 29 proposed pairs were written
+from the user-supplied filename tree; document contents and actual source-file
+existence were not inspected during development. The whitelist is gitignored.
+The script does not discover files or guess new matches.
+
+From the project root, run entry 1 through preparation, rubric freezing, solving,
+automatic grading, toolkit export and reporting:
+
+```bash
+.venv/bin/python scripts/run_papers.py --run-id paper-001 --paper 1 --models all --run
+```
+
+After that pilot, run all whitelisted pairs with available, permitted sources:
+
+```bash
+.venv/bin/python scripts/run_papers.py --run-id paired-001 --models all --run
+```
+
+For six additional papers, select whitelist entries 2–7 in a new run. This example
+allows six concurrent model requests and a 600-second read timeout per attempt:
+
+```bash
+.venv/bin/python scripts/run_papers.py --run-id batch-six-001 \
+  --papers 2 3 4 5 6 7 --models all \
+  --concurrency 6 --request-timeout 600 --run
+```
+
+Stop with **Ctrl+C**, wait for the shell prompt, and repeat the same command with
+`--resume` to continue:
+
+```bash
+.venv/bin/python scripts/run_papers.py --run-id batch-six-001 \
+  --papers 2 3 4 5 6 7 --models all \
+  --concurrency 6 --request-timeout 600 --run --resume
+```
+
+For five papers omit `7` from both commands. Numbers refer to the original
+whitelist; unavailable/disallowed or duplicate pairs are skipped, so check the
+printed selected count. Completed preparation, model responses, recovery batches
+and grades are reused; an interrupted request without a saved response must be
+retried and counts toward the existing attempt limit. Keep the same paper numbers,
+model selection and execution settings on resume. Use a new run ID for a different
+paper set; expanding an existing frozen run is not supported.
+
+Omitting the new execution flags preserves the original pipeline defaults, so
+existing one-paper commands keep working. `--concurrency` controls in-flight model
+requests, not simultaneous papers or recovery/grading loops. The global start
+rate remains ten requests per minute. The read timeout is not a total wall-clock
+deadline. The single-paper skip helper below is not a batch skip command.
+
+Results are `results/pipelines/<run-id>/report.html` and `scores.csv`. Repeat the
+same command with `--resume` after interruption. Each run freezes its selected
+paths in `data/pipeline/paper_sets/<run-id>/papers.json`; later edits to the source
+whitelist do not alter that selection. Use a new run ID to change its scope.
+
+Progress appears live in the terminal and is saved to
+`results/pipelines/<run-id>/progress.log`. It shows step starts/completions,
+paper numbers and opaque IDs, model preflight and request attempts, retries,
+grading, reused work, and final complete/partial/failed counts. Timestamps use
+Europe/Zurich time. Resume appends to the log. Messages contain operational
+metadata only, without document text, answers, grading rules, keys or provider
+response bodies. Model completion is logged after its result is saved.
+
+To follow a running job from another terminal:
+
+```bash
+tail -f results/pipelines/paper-001/progress.log
+```
+
+To skip one stalled solver in a single-paper run, first interrupt the running
+pipeline with **Ctrl+C** and wait for the shell prompt. Then record the skip and
+resume with exactly the original run ID, models and options:
+
+```bash
+.venv/bin/python scripts/skip_pending_model.py --run-id qpaper-001 --model apertus-v1.5-70b-fixed
+.venv/bin/python scripts/run_papers.py --run-id qpaper-001 --paper 1 --models all --run --resume
+```
+
+The helper refuses active runs and finished baselines, preserves existing model
+answers and configurations, and records `skipped` / `operator_skipped` with an
+audit event. The skipped model stays ungraded in the final report; other saved
+answers are reused and the pipeline continues through recovery and grading.
+It does not change the frozen model selection or manufacture an API response.
+The helper lives outside the solver package, so adding it does not change the
+package code hashes checked by an existing run's resume guard.
+
+Omit `--run` for metadata-only selection: source paths, extensions, ignored status
+and file sizes are checked, without reading document contents or contacting a
+model. Missing/disallowed sources and duplicate assignments are skipped and
+recorded by whitelist entry number in the private `selection.json`. No valid
+pairs means no execution. Supplied rubrics can be attached via each entry's
+`rubrics` path or the explicit-pair `--rubric` option. Missing rubrics are generated
+by the existing pipeline. Its reference-match and question-only checks happen
+before solving; filename pairing is not proof of content correctness.
+
+`--models qwen3.8-27b` selects a faster single-model pilot. `--models all` uses the
+live reviewed cohort. Exit 0 means complete, 2 means partial outcomes preserved,
+and 1 means setup/selection was blocked. There are no approval prompts within the
+pipeline; inspect the completed report afterwards.
+
+## Unattended full cycle
+
+```bash
+ai-scientist pipeline all --run-id pilot-001 --models all --remote-tokenizer
+# Interrupted run: same command, same settings, plus --resume
+```
+
+No human approvals or marking prompts occur during this workflow. Qwen3.8-27B
+authors missing rubrics from the question paper and matching reference solutions,
+including difficulty-based marks, final-answer checks and method/explanation
+credit. It also judges semantic criteria. Supplied rubrics retain their rules and
+`RUBRICS PROVIDED` label; missing ones get `LLM GENERATED`. Every rubric freezes
+before any baseline starts. Optional human review happens after the final report.
+Choice labels tolerate enclosing brackets. A nonmatching choice with worked
+reasoning goes to the reference judge to establish its explicit selection;
+alphabetic/numeric option mappings are never guessed locally.
+
+The stages can also run independently with the same run ID/settings:
+
+```bash
+ai-scientist pipeline preprocess --run-id pilot-001 --models all --remote-tokenizer
+ai-scientist pipeline baseline --run-id pilot-001 --models all --remote-tokenizer --resume
+ai-scientist pipeline grade --run-id pilot-001 --models all --remote-tokenizer --resume
+```
+
+After a finished run records grading transport failures, retry grading in a new
+run while preserving its frozen guide, solver responses and successful grades:
+
+```bash
+ai-scientist pipeline grade --run-id pilot-grading-recovery --from-run pilot-001 \
+  --models all --remote-tokenizer
+```
+
+Use the same paper list and settings as the parent. Source/rule changes are
+rejected; new grading code is recorded with the parent config hash. Only failed
+grades call the judge again. The original run stays intact, and the report labels
+its parent. Normal `--resume` still requires identical code/configuration.
+
+The default scope is PDF/DOCX files under `data/organized/questions`, their
+matching `solutions`, and optional `rubrics`. Rubric/marking-guide filenames in
+the solutions tree are recognized too. Matching uses filename/course metadata;
+ambiguous pairs are proposed by Qwen and checked against the documents. Missing
+or unresolved references become reported failures. For a precise scope, pass
+`--papers-file data/my-papers.json`, a private array such as:
+
+```json
+[{"questions":"data/organized/questions/Invented/paper.pdf",
+  "solutions":"data/organized/solutions/Invented/answers.pdf",
+  "rubrics":"data/organized/rubrics/Invented/rubric.pdf"}]
+```
+
+Omit `rubrics` when none exists. Explicit selection never scans other dataset
+files. Preparation retains literal text and ordered images, transcribing scans
+with Qwen. Vision adapters receive images; other adapters receive text. A rejected
+visual request can fall back to literal text with an explicit omitted-visual flag.
+Image-dependent questions stay in the full-paper score maximum for every model.
+
+If a whole-paper request exceeds context or its answer is truncated, the pipeline
+maps question IDs to source pages and retries smaller batches (one question unit
+per call). Each batch retains shared instruction/formula pages and source pages
+for dependencies. It includes no reference answers or grading guide. Results use
+`question-batched-baseline-v1`, retain the original attempt and all batch settings,
+and merge answers by stable question ID. A visual unit that still exceeds context
+can fall back to literal text, with omitted visuals reported. A unit that still
+cannot fit is an explicit failure. No pages or questions are silently truncated.
+Compare batched and one-call profiles separately; total usage includes recovery.
+
+`--remote-tokenizer` first uses the deployment's `/v1/tokenize` count and context
+limit for each exact request, including images. It needs no downloaded tokenizer
+or limits JSON. Some provider routers expose only chat: a recognized unsupported
+tokenizer route falls back to a **provider-enforced budget**, requesting the
+published ceiling and letting the deployment validate the complete request.
+Provider-reported smaller context/output ceilings are retried and recorded.
+This fallback is explicitly labelled, never presented as verified exact preflight;
+input counts come from provider usage/validation when available. Unknown published
+ceilings remain blocked. Add `--strict-preflight` to require exact tokenization.
+Alternatively omit it and supply `--limits-file data/deployment_limits.all.json`
+for the existing verified local tokenizer/processor workflow. Unknown limits
+remain blocked. Outputs request the largest verified allowance; provider-reported
+lower ceilings and unsupported settings are handled with recorded bounded retries.
+No overall call/token cap is imposed. One client shares concurrency 3 and 10
+request starts/minute across preprocessing, tokenization, solving and judging.
+
+Credentials come from `SWISSAI_RESEARCH_API_KEY` or a gitignored local `.env`;
+the pipeline reads a literal assignment without executing the file. Use approved
+endpoints/materials. Papers, references, credentials, model responses and reports
+stay local and gitignored. Coding assistants must not inspect real data.
+
+Outputs are in `results/pipelines/<run-id>/`: `report.md`, `scores.csv`, stage
+status, frozen guides, normalized answers, criterion grades and per-paper toolkit
+CSV/XLSX. Raw requests/responses, attempts, exact budgets and final settings remain
+in the linked `results/pipe-*` runs. Failed jobs have blank scores, rather than
+fabricated zeros. Genuine unanswered questions receive zero against the full
+maximum. Truncated answers remain marked incomplete. Check both score and coverage.
+
+`report.html` is an offline interactive comparison: sortable leaderboard, score
+bars, score-versus-request-latency scatter, course/paper/rubric filters, CSV
+download, and expandable effective settings/fallbacks. It fetches no remote
+resources. Completion tokens per request second include prefill/transfer;
+time-to-first-token and pure decoding speed are not measured by our nonstreaming
+runner. For batch recovery, request time and usage sum the whole-paper attempt and
+the batch calls. API failures remain visible in the same report.
+
+To include [Artificial Analysis](https://artificialanalysis.ai/) reference metrics,
+set `ARTIFICIAL_ANALYSYS_KEY` (the configured local name) or
+`ARTIFICIAL_ANALYSIS_API_KEY` in the ignored `.env` or environment. Only the
+[documented free metadata API](https://artificialanalysis.ai/api-reference) is used:
+one cached GET per run, no Pro endpoints, no exam/result uploads. The source/date
+and model IDs are saved in `artificial_analysis.json`. Reference model-family
+reasoning variants are listed individually, with ranges rather than assuming a
+provider-default preset equals an AA-tested preset. AA index, hosting speed and
+prices stay separate from our exam grades and Swiss AI timings. Unmatched models
+and reference API failures are labelled; local benchmark reporting still works.
+
+Run the synthetic toolkit example through the same live pipeline:
+
+```bash
+.venv/bin/python scripts/test_sample.py --run-id sample-001 --models all
+# Test rubric generation as well:
+.venv/bin/python scripts/test_sample.py --run-id sample-generated-001 --models qwen3.8-27b --without-provided-rubric
+```
+
+This helper creates a clean question-only derivative from the toolkit's public
+synthetic source, uses its synthetic completed submission as the reference, and
+selects only those files. `RawExams/Exam001.pdf` itself already contains answers.
+Sample execution is a real API smoke test, not an automated unit test or an exam
+accuracy benchmark. The unattended pipeline queries the gateway's `/v1/models`
+before a new run. `--models all` selects available reviewed chat adapters and
+freezes their exact IDs and safe deployment metadata in `config.json`. Resume
+and grading recovery reuse that snapshot without refreshing the cohort. The
+report lists excluded IDs and reasons; API listing alone does not prove inference
+compatibility. Use `ai-scientist models --live` for a numbered current listing.
+The registry also preserves retired profiles for historical comparisons.
+Exit 0 means all requested jobs completed, 2 means
+partial/failed outcomes were preserved, and 1 means setup/execution was blocked.
 
 ## Setup
 
 Python 3.11+ on Linux/macOS. LibreOffice (`soffice` or `libreoffice`) is needed
 only when a DOCX cannot be faithfully represented as simple Markdown.
 Chrome or Chromium is needed for local answer-PDF rendering. No model weights,
-GPU, remote PDF conversion service, or model-based grader are needed.
+GPU or remote PDF conversion service is needed. Model-based authoring/judging is
+used by the unattended pipeline.
 The current workspace already has a project-local `.venv`. For a fresh checkout:
 
 ```bash
@@ -26,7 +266,7 @@ python -m pip install -e '.[test]'
 Use `source .venv/bin/activate` before the commands below, or invoke
 `.venv/bin/ai-scientist` directly. `python -m ai_scientist` is equivalent.
 
-## Interactive full cycle for one paper
+## Legacy interactive full cycle for one paper
 
 From the project checkout:
 
@@ -87,7 +327,7 @@ Question maps stay in `data/classifications/`; your type policies and marking
 specification stay in `data/marking/<session-id>/`. Classifier responses are
 separate runs ending `-types` and are excluded from the wizard's answer-scoring
 batch. The classifier receives only approved questions and fixed type names:
-**no model ever receives your rubric, rules or answer keys**. Types can be
+**this legacy workflow sends no rubric, rules or answer keys to a model**. Types can be
 wrong or incomplete, so your inventory approval is required. Source files are
 not read automatically before the preparation stage is approved.
 
@@ -153,7 +393,7 @@ The entire selected batch must be prepared and approved before any request is
 sent. The console shows operational status and result counts, never answers.
 
 Before real inference, provide verified deployment context/output limits and
-matching local tokenizer/processor assets. Create all 24 entries with:
+matching local tokenizer/processor assets. Create entries for all reviewed adapters with:
 
 ```bash
 ai-scientist setup --models all --output data/deployment_limits.all.json
@@ -207,10 +447,13 @@ published model cards alone do not verify the gateway's deployment settings.
 - Vision models receive ordered page images. Text-only or vision-unverified
   models record `unsupported_input` for visual papers without making a request.
   Raw PDF attachments are not assumed to work on this API.
-- The registry freezes 24 chat candidates from the public catalogue checked on
-  2026-10-17. It excludes non-chat models, temporary deployments, unresolved
-  aliases, and verified duplicate provider copies. Thinking variants remain
-  distinct configurations. No run discovers or substitutes models dynamically.
+- The registry contains reviewed chat adapters, including research deployment
+  variants added from the 2026-10-31 catalogue. New unattended runs query that
+  catalogue and freeze the selected cohort. Unresolved identities, non-chat
+  services and known provider copies stay excluded with a reason. Research
+  variants retain their exact deployment names; they are not silently treated
+  as replacements for older Apertus releases. The approved `run --models all`
+  command uses the same discovery policy and pins its snapshot in its run config.
 - Each model module records its exact provider-prefixed ID, public references,
   declared capabilities and sampling settings. The runner assigns output
   budgets after exact local chat-template counting. Where native
@@ -311,7 +554,7 @@ Once **you** author the marking specification, supply a private toolkit
 `docs/ADAPT_AN_EXAM.md` and `docs/FORMATS.md`. Keep
 `approved_for_scoring=false`. Offline compilation needs the config and manifest;
 its configured rubric PDF and prompt paths can remain absent. No rubric is
-created by this project or inferred from solutions. The compiler's ordinary
+created by this manual bridge or inferred from solutions. The compiler's ordinary
 filename pattern must accept `Exam000001` (or an equivalent configured pattern).
 
 ```bash
@@ -350,8 +593,8 @@ review flags through the toolkit, then publishes a fresh directory containing:
 
 Exports refuse overwrites and reject changed submission artifacts/settings or
 marking specifications. Choose new batch/template/output names after changes.
-The original solver `responses.csv` remains unchanged. Question-wise prompting,
-model grading, and human-authored deterministic marking are not implemented.
+The original solver `responses.csv` remains unchanged. This manual bridge does
+not perform automatic marking; the separate unattended `pipeline` does.
 
 ## Code and tests
 
@@ -364,8 +607,9 @@ The baseline strategy supplies `NAME`, `PROMPT`, and
 `build_request(model, prepared_paper)`. The Python runner accepts a strategy
 through this contract, recording it in configuration and CSV. More involved
 harness orchestration can extend the shared runner while retaining adapters,
-prepared inputs, and result contracts; retrieval, solver tools, question-wise
-execution and model grading are not in v1. The offline scoring bridge lives in
+prepared inputs, and result contracts. The unattended `pipeline` adds automatic
+grading and question-batch recovery; retrieval and solver tools remain future
+harness work. The legacy offline scoring bridge lives in
 `scoring.py`; local answer rendering lives in `submission_pdf.py`, and
 `budgets.py` owns context/output preflight.
 
