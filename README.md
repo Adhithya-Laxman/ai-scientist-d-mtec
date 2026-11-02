@@ -126,6 +126,16 @@ live reviewed cohort. Exit 0 means complete, 2 means partial outcomes preserved,
 and 1 means setup/selection was blocked. There are no approval prompts within the
 pipeline; inspect the completed report afterwards.
 
+## Harness comparison (LangGraph)
+
+After a baseline batch has finished, solve the same papers question by question
+with a calculator and a review step, grade them with the same frozen guides and
+judge, and compare with the baseline. See [docs/HARNESS.md](docs/HARNESS.md).
+
+```bash
+.venv/bin/python scripts/run_harness.py --run-id harness-001 --from-run paired-001 --first 10
+```
+
 ## Unattended full cycle
 
 ```bash
