@@ -25,6 +25,7 @@ dependencies = [
 test = ["reportlab>=4.4,<5"]
 toolkit = ["openai>=2,<4", "python-dotenv>=1.0.1,<2"]
 vision = ["transformers>=5.20.1,<6", "torch>=2.6,<3", "torchvision>=0.21,<1"]
+harness = ["langgraph>=1.2,<2"]
 
 [project.scripts]
 ai-scientist = "ai_scientist.cli:main"
