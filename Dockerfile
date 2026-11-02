@@ -19,9 +19,9 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     PYTHONUNBUFFERED=1
 WORKDIR /opt/app
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --extra test --extra toolkit --no-install-project
+RUN uv sync --locked --no-dev --extra test --extra toolkit --extra harness --no-install-project
 COPY src/ src/
-RUN uv sync --locked --no-dev --extra test --extra toolkit --no-editable \
+RUN uv sync --locked --no-dev --extra test --extra toolkit --extra harness --no-editable \
     && mkdir -p /workspace/ai-scientist-d-mtec \
     && chown scientist:scientist /workspace/ai-scientist-d-mtec
 
