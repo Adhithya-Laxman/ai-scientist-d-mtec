@@ -9,6 +9,11 @@ supervisor's offline validator and compiler. Solver models receive questions onl
 See [the system diagram](docs/SYSTEM_DESIGN.md) and
 [published model limits](docs/MODEL_LIMITS.md).
 
+For the private dataset and baseline handoff to a harness teammate, read
+[the harness benchmarking guide](docs/HARNESS_BENCHMARKING.md). It defines the
+export format, frozen-reference protocol and boundaries for coding assistants,
+solver runtimes and grading runtimes.
+
 ## New machine setup
 
 For Windows, follow the [Docker walkthrough](docs/WINDOWS_DOCKER.md). The same
