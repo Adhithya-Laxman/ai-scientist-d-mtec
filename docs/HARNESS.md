@@ -53,18 +53,27 @@ better/same/worse counts), `comparison.csv` (one row per paper and model),
 - **calculate**: the model writes ```` ```calc ```` blocks; `calculator.py` evaluates them
   (arithmetic, lists, comprehensions, `npv`, `irr`, annuity helpers). It walks the
   syntax tree itself and never uses `eval`/`exec`. At most 3 rounds per question.
+- **web search**: the model writes ```` ```search ```` blocks; `web_search.py` performs DuckDuckGo
+  searches (HTML/Lite without API keys), returning titles, URLs, publication/retrieval
+  dates, and relevant passages. Queries are cached deterministically by query fingerprint under
+  `data/cache/web_search/`. At most 2 rounds per question. Citations are preserved in `worked_solution`
+  and recorded in `harness_trace.json`.
 - **check** (or **format** without the check): returns the baseline's exact answer JSON
   for that question, with the usual schema-correction retries.
 - **merge**: per model, one record + state like `batching.recover_batches` (components
   link every call). If any question has no valid answer, the paper stays **ungraded**
   for that model (status `error`), the same policy as batch recovery. No zeros are made up.
 
-| `--strategy` | per question | calculator | check |
-|---|---|---|---|
-| `harness-v1` (default) | yes | yes | yes |
-| `harness-v1-nocalc` | yes | no | yes |
-| `harness-v1-nocheck` | yes | yes | no (format only) |
-| `harness-v1-splitonly` | yes | no | no (one structured call) |
+| `--strategy` | per question | calculator | web search | check |
+|---|---|---|---|---|
+| `harness-v1` (default) | yes | yes | no | yes |
+| `harness-v1-nocalc` | yes | no | no | yes |
+| `harness-v1-nocheck` | yes | yes | no | no (format only) |
+| `harness-v1-splitonly` | yes | no | no | no (one structured call) |
+| `harness-v2` | yes | yes | yes | yes |
+| `harness-v2-nocalc` | yes | no | yes | yes |
+| `harness-v2-nocheck` | yes | yes | yes | no (format only) |
+| `harness-v2-searchonly` | yes | no | yes | no (format only) |
 
 Run variants as separate run IDs from the same baseline run to see which step helps.
 

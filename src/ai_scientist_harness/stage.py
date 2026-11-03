@@ -22,6 +22,7 @@ from ai_scientist.runner import run_prepared
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 
 from .graph import run_jobs
+from .web_search import WebSearcher, run_search_blocks
 
 
 def _part(repo, run_id):
@@ -69,10 +70,12 @@ def _unit_paper(prepared, question, mapping, unit_id):
 class _Calls:
     """Model calls for one (model, question) job; records every component run."""
 
-    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper):
+    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper, searcher=None):
         self.pipeline, self.source, self.paper_dir, self.variant = pipeline, source, paper_dir, variant
         self.model, self.qid, self.paper = model, qid, paper
+        self.searcher = searcher
         self.parts, self.records, self.states, self.adaptations = [], [], [], []
+        self.search_logs = []
 
     async def _request(self, role, prompt):
         paper = self.paper
@@ -119,6 +122,13 @@ class _Calls:
                 error = "invalid_harness_answer"
         return {"answer": None, "error_category": error}
 
+    async def search(self, blocks):
+        if not self.searcher:
+            return "Web search is disabled in this configuration."
+        text = await run_search_blocks(blocks, self.searcher.search)
+        self.search_logs.append({"queries": blocks, "result": text})
+        return text
+
 
 async def solve_paper(pipeline, source, paper_dir, prepared, variant):
     """Run the harness for every pipeline model on one paper; returns a grade()-ready checkpoint."""
@@ -136,15 +146,20 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant):
     question = replace(question, fingerprint=fingerprint([question.fingerprint, question.markdown, prepared["guide_sha256"]]))
     ids = {q["id"] for q in guide["questions"]}
     mapping = await _question_map(pipeline, source, paper_dir, prepared, question, ids)
+
+    cache_dir = pipeline.repo / "data/cache/web_search"
+    searcher = WebSearcher(cache_dir=cache_dir) if variant.websearch else None
+
     jobs, calls = [], {}
     for model in pipeline.models:
         for unit in guide["questions"]:
             job = {"model": model, "qid": unit["id"], "qtype": unit["type"]}
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
-                                                _unit_paper(prepared, question, mapping, unit["id"]))
+                                                _unit_paper(prepared, question, mapping, unit["id"]),
+                                                searcher=searcher)
             jobs.append(job)
-    logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
-                variant.name, len(pipeline.models), len(guide["questions"]))
+    logger.info("Harness started | paper=%s variant=%s models=%s questions=%s websearch=%s", paper_dir.name,
+                variant.name, len(pipeline.models), len(guide["questions"]), variant.websearch)
     results = await run_jobs(jobs, lambda job: calls[(job["model"], job["qid"])], variant)
     return _merge(pipeline, paper_dir, variant, guide, results, calls, mapping is None)
 
@@ -186,6 +201,7 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             state = {**states[0], "components": components[model], "effective_input_mode": merged["input_mode"],
                      "visual_information_omitted": omitted,
                      "adaptations": list(dict.fromkeys(["langgraph_harness:" + variant.name]
+                                        + (["langgraph_harness:websearch"] if variant.websearch else [])
                                         + (["question_map_unavailable_full_paper_context"] if full_context else [])
                                         + [a for call in unit_calls for a in call.adaptations]
                                         + [a for s in states for a in s.get("adaptations", [])])),
@@ -202,7 +218,10 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
                 store.save(merged)
             trace["models"][model] = [{"question_id": item["qid"], "answered": bool(item["answer"]),
                                        "error_category": item["error_category"], "calc_rounds": item["calc_rounds"],
-                                       "calc_results": item["calc_results"], "steps": item["steps"],
+                                       "calc_results": item["calc_results"],
+                                       "search_rounds": item.get("search_rounds", 0),
+                                       "search_results": item.get("search_results", []),
+                                       "steps": item["steps"],
                                        "model_calls": len(call.records)} for item, call in zip(items, unit_calls)]
             logger.info("Harness model completed | paper=%s model=%s status=%s calls=%s", paper_dir.name,
                         model, merged["status"], len(records))
