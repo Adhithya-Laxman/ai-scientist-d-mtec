@@ -208,6 +208,48 @@ rejected; new grading code is recorded with the parent config hash. Only failed
 grades call the judge again. The original run stays intact, and the report labels
 its parent. Normal `--resume` still requires identical code/configuration.
 
+To recover **both failed and partial papers**, use the separate launcher. Its
+default is an operational preview: it reads only run metadata and status columns,
+without opening document contents, loading credentials, or making requests:
+
+```bash
+docker compose run --rm ai-scientist python scripts/retry_papers.py \
+  --from-run batch-six-001
+```
+
+Run just the missing work in a new snapshot:
+
+```bash
+docker compose run --rm ai-scientist python scripts/retry_papers.py \
+  --from-run batch-six-001 --run-id batch-six-retry-001 \
+  --concurrency 3 --requests-per-minute 4 --request-timeout 600 --run
+```
+
+Append `--resume` to that exact command after stopping it. The parent must be
+finished or stopped; its lock prevents recovery from racing an active parent.
+Other independent runs can continue. No image rebuild is needed with Compose's
+source mounts. On native Linux, replace the Docker prefix with `.venv/bin/python`.
+
+Failed preprocessing is retried before solving. Successful preparation and frozen
+rubrics are retained. Only unsuccessful solver models are resubmitted; a successful
+solver with a failed grade goes straight to grading. Completed answers and grades
+are reused, including completely finished papers in the consolidated report.
+Intentional `operator_skipped` jobs stay skipped. Original run files are never
+edited. Source/rule/toolkit changes are rejected, and resume requires the same
+parent, recovery script, core code and execution settings. Each retry snapshot
+makes one fresh bounded attempt cycle; resuming it does not reset exhausted model
+attempts. Use a new recovery ID (and its latest snapshot as `--from-run`) for a
+later retry of remaining failures.
+
+The new directory `results/pipelines/batch-six-retry-001/` contains the combined
+`scores.csv`, `report.html`, `report.md`, `status.json`, progress log and frozen
+recovery provenance. Existing Artificial Analysis references are reused without
+another API call. A persistent tokenizer/capability error or malformed model
+output may remain partial; retries do not invent support or scores. Exit code 2
+means failures/partials remain; 1 means the operation was blocked, and 130 means
+interrupted. Grading errors recorded only as `PipelineError` in older runs cannot
+be diagnosed more precisely from the metrics report alone.
+
 The default scope is PDF/DOCX files under `data/organized/questions`, their
 matching `solutions`, and optional `rubrics`. Rubric/marking-guide filenames in
 the solutions tree are recognized too. Matching uses filename/course metadata;
@@ -272,6 +314,15 @@ resources. Completion tokens per request second include prefill/transfer;
 time-to-first-token and pure decoding speed are not measured by our nonstreaming
 runner. For batch recovery, request time and usage sum the whole-paper attempt and
 the batch calls. API failures remain visible in the same report.
+
+A paper is `partial` when at least one solver is not `success` or at least one
+answer is not `graded`. Expand the affected model with **Inspect** in `report.html`
+for its statuses, fallback and error category. `scores.csv` contains those same
+operational fields. `status.json` distinguishes paper-level preprocessing errors;
+`progress.log` shows request/retry timing and provider error categories. Some
+grading/schema failures currently retain only the generic `PipelineError` class,
+so the exact validation reason cannot always be reconstructed from the report.
+Reports update after each paper's grading stage; they are not per-model live views.
 
 To include [Artificial Analysis](https://artificialanalysis.ai/) reference metrics,
 set `ARTIFICIAL_ANALYSYS_KEY` (the configured local name) or

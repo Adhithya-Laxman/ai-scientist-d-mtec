@@ -30,7 +30,7 @@ const fmt=(v,d=1)=>v===null||v===undefined?'—':Number(v).toLocaleString(undefi
 const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
 const parse=(text,fallback)=>{try{return JSON.parse(text);}catch{return fallback;}};
-$('run').textContent='Run '+report.run_id+(report.parent_run?' · Grading recovery from '+report.parent_run.run_id+'; frozen solver answers and completed grades reused.':'');
+$('run').textContent='Run '+report.run_id+(report.parent_run?(report.parent_run.mode==='failed-and-partial'?' · Failed-job recovery from '+report.parent_run.run_id+'; successful answers and grades reused; failed jobs retried.':' · Grading recovery from '+report.parent_run.run_id+'; frozen solver answers and completed grades reused.'):'');
 if(report.catalogue){const c=report.catalogue,details=el('details'),summary=el('summary','Model catalogue: '+c.selected.length+' selected / '+c.entries.length+' listed · '+c.retrieved_at),pre=el('pre',JSON.stringify({endpoint:c.endpoint,selected:c.selected,excluded:c.excluded,unavailable_adapters:c.unavailable_adapters},null,2));pre.style.whiteSpace='pre-wrap';details.append(summary,pre);$('run').after(details);}
 for(const [id,key] of [['course','course'],['paper','paper_id'],['rubric','rubric_source']]){
  [...new Set(all.map(r=>r[key]).filter(Boolean))].sort().forEach(value=>{const o=el('option',value);o.value=value;$(id).append(o);});

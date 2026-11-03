@@ -19,6 +19,7 @@ from reportlab.pdfgen import canvas
 from ai_scientist.pipeline import execute_pipeline
 from ai_scientist.cli import main
 from ai_scientist.runner import Execution
+from ai_scientist.storage import fingerprint
 from test_autograding import guide, TOOLKIT
 
 
@@ -355,6 +356,181 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         calls = len(self.calls)
         await self.run_pipeline(resume=True)
         self.assertEqual(len(self.calls), calls)
+
+    async def test_retry_script_resolves_only_failed_models_and_preserves_frozen_grades(self):
+        original = self.handler
+        def outage(request):
+            if request.method == "POST":
+                body = json.loads(request.content)
+                text = json.dumps(body["messages"])
+                if "[TASK:baseline]" in text and body["model"].endswith("/Qwen3-8B"):
+                    return httpx.Response(503, json={"error": {"message": "Invented outage"}})
+            return original(request)
+        self.handler = outage
+        parent = await self.run_pipeline()
+        reference = {"status": "available", "retrieved_at": "2026-01-01T00:00:00+00:00", "models": {},
+                     "raw": {"data": []}, "account_tier": "free"}
+        (parent / "artificial_analysis.json").write_text(json.dumps({**reference,
+            "fingerprint": fingerprint(reference)}))
+        preserved = {p: p.read_bytes() for p in (self.repo / "results").rglob("*") if p.is_file()}
+        self.handler = original
+        self.calls.clear()
+        from scripts.retry_papers import retry_pipeline
+        async def sleep(delay):
+            pass
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            recovered = await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100)
+        baseline = [c for c in self.calls if "[TASK:baseline]" in json.dumps(c["messages"])]
+        self.assertEqual([c["model"] for c in baseline], ["SwissAI-Research/Qwen/Qwen3-8B"])
+        self.assertFalse(any("[TASK:rubric]" in json.dumps(c["messages"]) for c in self.calls))
+        with (recovered / "scores.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([(r["solver_status"], r["grading_status"]) for r in rows],
+                         [("success", "graded"), ("success", "graded")])
+        for path, content in preserved.items():
+            self.assertEqual(path.read_bytes(), content, str(path.relative_to(self.repo)))
+        original_guide = next(parent.glob("papers/*/rubric/grading.json")).read_bytes()
+        self.assertEqual(next(recovered.glob("papers/*/rubric/grading.json")).read_bytes(), original_guide)
+        self.assertEqual((recovered / "artificial_analysis.json").read_bytes(), (parent / "artificial_analysis.json").read_bytes())
+        before = len(self.calls)
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100, resume=True)
+        self.assertEqual(len(self.calls), before)
+        next(recovered.glob("papers/*/retry_completed.json")).write_text('{"status":"solver_retry_finished"}')
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100, resume=True)
+        self.assertEqual(len(self.calls), before)
+        self.assertEqual(json.loads((recovered / "status.json").read_text())["papers"][0]["status"], "failed")
+
+    async def test_retry_script_restarts_failed_preprocessing_without_resending_completed_papers(self):
+        self.pdf("questions", "second.pdf", "SECOND_SYNTHETIC_SOURCE. Q1. Select B. Q2. Explain.")
+        self.pdf("solutions", "second_solutions.pdf", "REFERENCE_SECRET: Q1 B; Q2 invented explanation.")
+        original = self.handler
+        def outage(request):
+            if request.method == "POST":
+                text = json.dumps(json.loads(request.content)["messages"])
+                if "[TASK:rubric]" in text and "SECOND_SYNTHETIC_SOURCE" in text:
+                    return httpx.Response(503, json={"error": {"message": "Invented outage"}})
+            return original(request)
+        self.handler = outage
+        parent = await self.run_pipeline()
+        outcomes = json.loads((parent / "status.json").read_text())["papers"]
+        self.assertEqual(sorted(s["status"] for s in outcomes), ["complete", "failed"])
+        self.handler = original
+        self.calls.clear()
+        from scripts.retry_papers import retry_pipeline
+        async def sleep(delay):
+            pass
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            recovered = await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100)
+        rubric_calls = [c for c in self.calls if "[TASK:rubric]" in json.dumps(c["messages"])]
+        self.assertEqual(len(rubric_calls), 1)
+        self.assertIn("SECOND_SYNTHETIC_SOURCE", json.dumps(rubric_calls[0]))
+        self.assertEqual(sum("[TASK:baseline]" in json.dumps(c["messages"]) for c in self.calls), 2)
+        outcomes = json.loads((recovered / "status.json").read_text())["papers"]
+        self.assertEqual([s["status"] for s in outcomes], ["complete", "complete"])
+        html = (recovered / "report.html").read_text()
+        embedded = html.split('<script id="report-data" type="application/json">', 1)[1].split('</script>', 1)[0]
+        self.assertEqual(json.loads(embedded)["parent_run"]["mode"], "failed-and-partial")
+        self.assertIn("Failed-job recovery from ", html)
+
+    async def test_retry_script_retries_grading_only_when_the_solver_already_succeeded(self):
+        original = self.handler
+        failures = []
+        def outage(request):
+            if request.method == "POST" and "[TASK:judge]" in request.content.decode() and len(failures) < 3:
+                failures.append(1)
+                return httpx.Response(503, json={"error": {"message": "Invented outage"}})
+            response = original(request)
+            if request.method == "POST" and "[TASK:baseline]" in request.content.decode():
+                body = json.loads(request.content)
+                if body["model"].endswith("/Qwen3-8B"):
+                    value = response.json()
+                    answer = json.loads(value["choices"][0]["message"]["content"])
+                    answer["answers"][1]["worked_solution"] += " A second invented explanation."
+                    value["choices"][0]["message"]["content"] = json.dumps(answer)
+                    response = httpx.Response(200, json=value)
+            return response
+        self.handler = outage
+        parent = await self.run_pipeline()
+        with (parent / "scores.csv").open(newline="") as stream:
+            self.assertEqual(sum(r["grading_status"] == "ungraded" for r in csv.DictReader(stream)), 1)
+        self.handler = original
+        self.calls.clear()
+        from scripts.retry_papers import retry_pipeline
+        async def sleep(delay):
+            pass
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            recovered = await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("[TASK:judge]", json.dumps(self.calls[0]["messages"]))
+        with (recovered / "scores.csv").open(newline="") as stream:
+            self.assertEqual([r["grading_status"] for r in csv.DictReader(stream)], ["graded", "graded"])
+
+    async def test_retry_script_resumes_interrupted_solver_work_and_rejects_changed_sources(self):
+        original = self.handler
+        def outage(request):
+            if request.method == "POST" and "[TASK:baseline]" in request.content.decode():
+                if json.loads(request.content)["model"].endswith("/Qwen3-8B"):
+                    return httpx.Response(503, json={"error": {"message": "Invented outage"}})
+            return original(request)
+        self.handler = outage
+        await self.run_pipeline()
+        from scripts.retry_papers import retry_pipeline
+        from ai_scientist import PipelineError
+        async def sleep(delay):
+            pass
+        def interrupted(request):
+            if request.method == "POST" and "[TASK:baseline]" in request.content.decode():
+                raise asyncio.CancelledError()
+            return original(request)
+        async with Execution("invented-key", transport=httpx.MockTransport(interrupted), sleep=sleep) as execution:
+            with self.assertRaises(asyncio.CancelledError):
+                await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                    execution=execution, input_counter=lambda *args: 100)
+        self.handler = original
+        self.calls.clear()
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            recovered = await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100, resume=True)
+        self.assertEqual(sum("[TASK:baseline]" in json.dumps(c["messages"]) for c in self.calls), 1)
+        self.assertEqual(json.loads((recovered / "status.json").read_text())["papers"][0]["status"], "complete")
+        before = len(self.calls)
+        (self.repo / "data/organized/questions/Invented Course/paper.pdf").write_bytes(b"Changed synthetic source.")
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            with self.assertRaisesRegex(PipelineError, "unchanged source documents"):
+                await retry_pipeline(self.repo, "synthetic", "invalid-retry", toolkit=TOOLKIT,
+                    execution=execution, input_counter=lambda *args: 100)
+        self.assertEqual(len(self.calls), before)
+        self.assertFalse((self.repo / "results/pipelines/invalid-retry").exists())
+
+    async def test_retry_script_blocks_active_parent_and_rejects_changed_grading_rules(self):
+        import fcntl
+        from ai_scientist import PipelineError
+        from scripts.retry_papers import retry_pipeline
+        parent = await self.run_pipeline()
+        before = len(self.calls)
+        async def sleep(delay):
+            pass
+        async with Execution("invented-key", transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            with (parent / ".lock").open("r+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(PipelineError, "parent pipeline is still running"):
+                    await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                        execution=execution, input_counter=lambda *args: 100)
+            self.assertFalse((self.repo / "results/pipelines/retry").exists())
+            next(parent.glob("papers/*/rubric/grading.json")).write_text("Changed synthetic rules.")
+            recovered = await retry_pipeline(self.repo, "synthetic", "retry", toolkit=TOOLKIT,
+                execution=execution, input_counter=lambda *args: 100)
+        self.assertEqual(len(self.calls), before)
+        status = json.loads((recovered / "status.json").read_text())["papers"][0]
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("Frozen grading artifacts changed", status["operational_message"])
 
     async def test_grading_recovery_reuses_frozen_answers_and_completed_grades_without_resolving(self):
         original = self.handler
