@@ -29,8 +29,8 @@ Get access to the private project repository first. In PowerShell, from a normal
 local development folder outside OneDrive:
 
 ```powershell
-git clone https://github.com/Adhithya-Laxman/ai-scientist-d-mtec.git ai-scientist-d-mtec
-git clone --branch openai-compatible-endpoints https://gitlab.ethz.ch/adevos/command_line_scoring.git command_line_scoring
+git clone -c core.autocrlf=false https://github.com/Adhithya-Laxman/ai-scientist-d-mtec.git ai-scientist-d-mtec
+git clone -c core.autocrlf=false --branch openai-compatible-endpoints https://gitlab.ethz.ch/adevos/command_line_scoring.git command_line_scoring
 cd ai-scientist-d-mtec
 ```
 
@@ -47,6 +47,13 @@ database is needed. The toolkit checkout is mounted read-only. The tested toolki
 revision is `be82e05` on `openai-compatible-endpoints`; later revisions require
 retesting. If you already cloned it, switch that checkout to the named branch
 after preserving any local work.
+
+Keep `-c core.autocrlf=false` in these clone commands. Windows Git can otherwise
+convert the supplied prompt and the toolkit's ASCII-compatible PDF fixtures to
+CRLF. The demo compares prompt bytes and embeds the rubric PDF's hash, so those
+changes can produce both PDF cross-reference warnings and `Prompt exists; use
+--overwrite or a fresh project`, even with a new output directory. Running inside
+Linux containers does not reverse changes already made by Windows Git.
 
 Sign in with your own GitHub account if Git asks. A repository-not-found error for
 the private project usually means repository access or Git authentication is
@@ -78,6 +85,22 @@ This uses the toolkit's invented example, without API calls. Open
 `results/toolkit-demo-001/ai_grades.xlsx` or `ai_grades.csv` on the host afterward.
 The demo refuses to overwrite an existing output directory; use a new suffix for
 another run. It demonstrates validation and compilation, not model inference.
+
+If you already cloned the toolkit with line-ending conversion enabled and see
+that combination of errors, preserve the old checkout and clone it again. From
+the parent development folder, in PowerShell:
+
+```powershell
+Rename-Item command_line_scoring command_line_scoring-backup
+git clone -c core.autocrlf=false --branch openai-compatible-endpoints https://gitlab.ethz.ch/adevos/command_line_scoring.git command_line_scoring
+cd ai-scientist-d-mtec
+docker compose run --rm ai-scientist python /workspace/command_line_scoring/run_demo.py --output-dir results/toolkit-demo-004
+```
+
+Choose unused backup and output names. This preserves any local toolkit changes
+in the backup and leaves earlier demo outputs intact. Changing Git configuration
+alone does not repair files already converted on checkout. No image rebuild is
+needed because Compose mounts the toolkit at runtime.
 
 ## 5. Run the synthetic test suite
 
