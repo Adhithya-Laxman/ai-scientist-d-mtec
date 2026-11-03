@@ -30,6 +30,35 @@ host `.venv` and active runs alone.
 
 ## One paper, then the hardcoded batch
 
+To run every still-unassigned pair in the existing whitelist through the full
+cycle, use one command from this checkout (the Docker image must already exist):
+
+```bash
+docker compose run --rm ai-scientist python scripts/run_papers.py \
+  --run-id all-unstarted-001 --unstarted --models all \
+  --concurrency 3 --requests-per-minute 4 --request-timeout 600 --run
+```
+
+`--unstarted` reads only the source-path metadata in prior
+`results/pipelines/*/config.json` files before selecting. It excludes every question
+already assigned to a launched unattended pipeline, including queued or failed
+papers. A selection-only preview without a pipeline launch does not count as
+started. Standalone legacy solver/wizard runs are outside this history check.
+Invalid/unreadable history blocks execution instead of guessing. The selected
+papers remain frozen: repeat the same command with `--resume` after interruption;
+resume does not reselect based on later history. Omit `--run` for a metadata-only
+preview. If all listed papers are already assigned, it exits successfully without
+starting a pipeline. Missing/disallowed or duplicate sources retain their usual
+skip reasons. This uses the paired whitelist; it does not discover new pairs.
+
+Four starts per minute leaves room alongside an existing run configured for ten;
+the rate limiter is per process. Start only one new `--unstarted` selection at a
+time: simultaneous launches are not atomically reserved across different run IDs.
+Run recovery separately for previously failed papers. The wrapper and options
+also work with `.venv/bin/python scripts/run_papers.py` on Linux. Keep the same
+environment and options for resume. Compose mounts the edited script, so this
+wrapper change needs no image rebuild and does not change core pipeline hashes.
+
 `scripts/run_papers.py` uses the explicit local whitelist in
 `data/pipeline/hardcoded/tree-605b7493.json`. Its 29 proposed pairs were written
 from the user-supplied filename tree; document contents and actual source-file

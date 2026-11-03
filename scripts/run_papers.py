@@ -14,6 +14,36 @@ from ai_scientist.scoring import _identifier
 from ai_scientist.storage import fingerprint, read_json, require_private, write_json
 
 
+def scheduled_questions(repo):
+    """Read launch metadata only; queued and failed papers remain assigned."""
+    questions, count = set(), 0
+    # shortcut: simultaneous new batch selectors are not an atomic reservation; start one at a time.
+    for config in sorted((repo / "results/pipelines").glob("*/config.json")):
+        require_private(repo, [config])
+        try:
+            saved = read_json(config)
+        except (ValueError, OSError):
+            raise PipelineError("Cannot select unstarted papers: prior pipeline metadata is unreadable.") from None
+        if (not isinstance(saved, dict) or saved.get("schema_version") != 1
+                or not isinstance(saved.get("sources"), dict) or not saved["sources"]
+                or any(not isinstance(path, str) or not isinstance(digest, str)
+                       for path, digest in saved["sources"].items())):
+            raise PipelineError("Cannot select unstarted papers: prior pipeline metadata is invalid.")
+        count += 1
+        has_questions = False
+        for relative in saved["sources"]:
+            path = Path(relative)
+            resolved = (repo / path).resolve()
+            if path.is_absolute() or not resolved.is_relative_to(repo):
+                raise PipelineError("Cannot select unstarted papers: prior source paths are invalid.")
+            if resolved.is_relative_to(repo / "data/organized/questions"):
+                questions.add(resolved)
+                has_questions = True
+        if not has_questions:
+            raise PipelineError("Cannot select unstarted papers: prior pipeline metadata has no question sources.")
+    return questions, count
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
@@ -25,16 +55,19 @@ def main(argv=None):
     papers = parser.add_mutually_exclusive_group()
     papers.add_argument("--paper", type=int, help="one-based entry number; omit to select the full hardcoded list")
     papers.add_argument("--papers", nargs="+", type=int, help="explicit one-based entry numbers, e.g. 1 2 3 4 5 6")
+    papers.add_argument("--unstarted", action="store_true", help="select whitelisted papers absent from prior launched pipeline batches")
     parser.add_argument("--run", action="store_true", help="execute preprocessing, solving, grading and reporting; default is selection only")
     parser.add_argument("--models", nargs="+", default=["all"])
     parser.add_argument("--resume", action="store_true", help="resume the same frozen selection and pipeline; requires --run")
     parser.add_argument("--concurrency", type=int, help="maximum in-flight model requests; default 3")
+    parser.add_argument("--requests-per-minute", type=float, help="request starts per minute for this process; default 10, maximum 15")
     parser.add_argument("--request-timeout", type=float, help="read timeout in seconds per attempt; default 3600; 0 disables it")
     args = parser.parse_args(argv)
     try:
         repo = args.repo.resolve()
         _identifier(args.run_id)
-        options = {key: getattr(args, key) for key in ("concurrency", "request_timeout") if getattr(args, key) is not None}
+        options = {key: getattr(args, key) for key in ("concurrency", "requests_per_minute", "request_timeout")
+                   if getattr(args, key) is not None}
         RunOptions(**{key: None if key == "request_timeout" and value == 0 else value for key, value in options.items()})
         if bool(args.question) != bool(args.solution) or args.rubric and not args.question:
             raise PipelineError("Supply both --question and --solution.")
@@ -48,6 +81,8 @@ def main(argv=None):
             if len(set(args.papers)) != len(args.papers) or any(number < 1 for number in args.papers):
                 raise PipelineError("Select distinct positive paper numbers.")
             request["papers"] = args.papers
+        if args.unstarted:
+            request["unstarted"] = True
         directory = repo / "data/pipeline/paper_sets" / args.run_id
         manifest = directory / "papers.json"
         report = directory / "selection.json"
@@ -61,7 +96,7 @@ def main(argv=None):
             if args.resume:
                 raise PipelineError("There is no frozen selection to resume.")
             if args.question:
-                if args.paper is not None or args.papers is not None:
+                if args.paper is not None or args.papers is not None or args.unstarted:
                     raise PipelineError("Use paper numbers with the hardcoded list, or supply explicit paths.")
                 selected = [(1, {role: repo / path for role, path in (("questions", args.question),
                             ("solutions", args.solution), ("rubrics", args.rubric)) if path is not None})]
@@ -84,8 +119,14 @@ def main(argv=None):
                             for number in numbers]
                 selection = {"matching": "hardcoded_manifest", "source_manifest": str(source.relative_to(repo)),
                              "skipped": [], "unused_references": []}
+            scheduled = set()
+            if args.unstarted:
+                scheduled, selection["history_runs_checked"] = scheduled_questions(repo)
             available = []
             for index, entry in selected:
+                if entry["questions"].resolve() in scheduled:
+                    selection["skipped"].append({"index": index, "reason": "already_scheduled"})
+                    continue
                 try:
                     valid = {role: str(document_source(path, repo, role).relative_to(repo))
                              for role, path in entry.items()}
@@ -106,9 +147,16 @@ def main(argv=None):
             write_json(manifest, entries)
             write_json(report, selection)
         print(f"Selected {len(entries)} question–solution pair(s); skipped {len(selection['skipped'])} question candidate(s).")
+        if args.unstarted:
+            excluded = sum(row["reason"] == "already_scheduled" for row in selection["skipped"])
+            print(f"Previously scheduled papers excluded: {excluded}; prior pipeline runs checked: {selection['history_runs_checked']}.")
         print(f"Private paper list: {manifest.relative_to(repo)}")
         print(f"Private selection report: {report.relative_to(repo)}")
         if not entries:
+            if args.unstarted and selection["skipped"] and all(
+                    row["reason"] == "already_scheduled" for row in selection["skipped"]):
+                print("No unstarted papers remain; no pipeline was started.")
+                return 0
             raise PipelineError("No runnable question–solution pairs were selected.")
         if not args.run:
             print("No document contents read; no network requests made. Add --run to execute.")

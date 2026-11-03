@@ -32,6 +32,124 @@ class RunPapersTests(unittest.TestCase):
             code = main(["--repo", str(self.repo), "--run-id", "invented", *map(str, args)])
         return code, output.getvalue()
 
+    def test_unstarted_excludes_launched_batches_but_keeps_selection_only_papers(self):
+        configured = []
+        for number in range(1, 5):
+            question = self.document("questions", f"Invented/Paper {number}.pdf")
+            solution = self.document("solutions", f"Invented/Reference {number}.pdf")
+            configured.append({"questions": str(question.relative_to(self.repo)),
+                               "solutions": str(solution.relative_to(self.repo))})
+        source = self.repo / "data/pipeline/hardcoded/tree-605b7493.json"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps(configured))
+        self.assertEqual(self.command("--run-id", "preview", "--paper", "3")[0], 0)
+        history = self.repo / "results/pipelines/already-launched/config.json"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({"schema_version": 1, "sources": {
+            configured[0]["questions"]: "0" * 64, configured[0]["solutions"]: "1" * 64,
+            configured[1]["questions"]: "2" * 64}}))
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("Selection must not read documents")):
+            code, output = self.command("--unstarted")
+        self.assertEqual(code, 0, output)
+        directory = self.repo / "data/pipeline/paper_sets/invented"
+        self.assertEqual(json.loads((directory / "papers.json").read_text()), configured[2:])
+        selection = json.loads((directory / "selection.json").read_text())
+        self.assertEqual(selection["skipped"], [
+            {"index": 1, "reason": "already_scheduled"}, {"index": 2, "reason": "already_scheduled"}])
+        self.assertEqual(selection["history_runs_checked"], 1)
+        self.assertTrue(selection["request"]["unstarted"])
+        self.assertNotIn("INTENTIONALLY_NOT_A_PDF", output)
+
+    def test_unstarted_full_cycle_forwards_rate_and_resumes_the_same_frozen_batch(self):
+        configured = []
+        for number in range(1, 4):
+            question = self.document("questions", f"Invented/Paper {number}.pdf")
+            solution = self.document("solutions", f"Invented/Reference {number}.pdf")
+            configured.append({"questions": str(question.relative_to(self.repo)),
+                               "solutions": str(solution.relative_to(self.repo))})
+        source = self.repo / "data/pipeline/hardcoded/tree-605b7493.json"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps(configured))
+        history = self.repo / "results/pipelines/previous/config.json"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({"schema_version": 1, "sources": {configured[0]["questions"]: "0" * 64}}))
+        original_run, calls = subprocess.run, []
+        def external(command, **kwargs):
+            if command[0] == "git":
+                return original_run(command, **kwargs)
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 130 if len(calls) == 1 else 0)
+        args = ("--unstarted", "--models", "all", "--requests-per-minute", "4",
+                "--concurrency", "3", "--request-timeout", "600", "--run")
+        with patch("subprocess.run", side_effect=external):
+            code, output = self.command(*args)
+            self.assertEqual(code, 130, output)
+            source.unlink()
+            history.write_text("BROKEN_AFTER_SELECTION: resume must not rescan history")
+            code, output = self.command(*args, "--resume")
+        self.assertEqual(code, 0, output)
+        manifest = self.repo / "data/pipeline/paper_sets/invented/papers.json"
+        self.assertEqual(json.loads(manifest.read_text()), configured[1:])
+        self.assertEqual(len(calls), 2)
+        for command in calls:
+            self.assertEqual(command[5:7], ["pipeline", "all"])
+            self.assertEqual(float(command[command.index("--requests-per-minute") + 1]), 4)
+            self.assertEqual(float(command[command.index("--request-timeout") + 1]), 600)
+            self.assertEqual(command[command.index("--concurrency") + 1], "3")
+            self.assertIn("--remote-tokenizer", command)
+        self.assertNotIn("--resume", calls[0])
+        self.assertIn("--resume", calls[1])
+
+    def test_unstarted_empty_queue_is_a_successful_noop_without_launching_a_pipeline(self):
+        question = self.document("questions", "Invented/Already scheduled.pdf")
+        solution = self.document("solutions", "Invented/Reference.pdf")
+        source = self.repo / "data/pipeline/hardcoded/tree-605b7493.json"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps([{"questions": str(question.relative_to(self.repo)),
+                                       "solutions": str(solution.relative_to(self.repo))}]))
+        history = self.repo / "results/pipelines/previous/config.json"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({"schema_version": 1, "sources": {
+            str(question.relative_to(self.repo)): "0" * 64}}))
+        original_run = subprocess.run
+        def external(command, **kwargs):
+            if command[0] == "git":
+                return original_run(command, **kwargs)
+            self.fail("An empty queue must not launch a pipeline")
+        with patch("subprocess.run", side_effect=external):
+            code, output = self.command("--unstarted", "--run")
+            self.assertEqual(code, 0, output)
+            self.assertIn("No unstarted papers remain", output)
+            code, output = self.command("--unstarted", "--run", "--resume")
+            self.assertEqual(code, 0, output)
+
+    def test_unstarted_invalid_history_blocks_before_creating_a_selection_or_starting_requests(self):
+        question = self.document("questions", "Invented/Paper.pdf")
+        solution = self.document("solutions", "Invented/Reference.pdf")
+        source = self.repo / "data/pipeline/hardcoded/tree-605b7493.json"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps([{"questions": str(question.relative_to(self.repo)),
+                                       "solutions": str(solution.relative_to(self.repo))}]))
+        history = self.repo / "results/pipelines/previous/config.json"
+        history.parent.mkdir(parents=True)
+        invalid = ["PRIVATE_INVALID_JSON", {"schema_version": 1, "sources": []},
+                   {"schema_version": 2, "sources": {str(question.relative_to(self.repo)): "0" * 64}},
+                   {"schema_version": 1, "sources": {"../outside.pdf": "0" * 64}},
+                   {"schema_version": 1, "sources": {str(solution.relative_to(self.repo)): "0" * 64}}]
+        original_run = subprocess.run
+        def external(command, **kwargs):
+            if command[0] == "git":
+                return original_run(command, **kwargs)
+            self.fail("Uncertain history must not start a pipeline")
+        for index, value in enumerate(invalid):
+            with self.subTest(index=index), patch("subprocess.run", side_effect=external):
+                history.write_text(value if isinstance(value, str) else json.dumps(value))
+                run_id = f"bad-history-{index}"
+                code, output = self.command("--run-id", run_id, "--unstarted", "--run")
+                self.assertEqual(code, 1, output)
+                self.assertFalse((self.repo / "data/pipeline/paper_sets" / run_id).exists())
+                self.assertNotIn("PRIVATE_INVALID_JSON", output)
+
     def test_one_explicit_pair_creates_a_private_manifest_without_parsing_documents(self):
         question = self.document("questions", "Invented Course/Paper 1.pdf")
         solution = self.document("solutions", "Invented Course/Worked answers.pdf")
@@ -99,7 +217,8 @@ class RunPapersTests(unittest.TestCase):
         self.assertEqual(json.loads((directory / "selection.json").read_text())["skipped"],
                          [{"index": 3, "reason": "source_unavailable_or_disallowed"}])
         invalid = [("--papers", "0"), ("--papers", "4", "4"), ("--papers", "5"),
-                   ("--concurrency", "33"), ("--request-timeout", "-1")]
+                   ("--concurrency", "33"), ("--request-timeout", "-1"),
+                   ("--requests-per-minute", "0"), ("--requests-per-minute", "16")]
         for number, args in enumerate(invalid):
             with self.subTest(args=args):
                 run_id = f"invalid-{number}"
@@ -172,6 +291,7 @@ class RunPapersTests(unittest.TestCase):
         self.assertIn("--remote-tokenizer", command)
         self.assertNotIn("--concurrency", command, "Omitted settings must preserve the original CLI defaults on old runs")
         self.assertNotIn("--request-timeout", command)
+        self.assertNotIn("--requests-per-minute", command)
         self.assertEqual(command[command.index("--models") + 1], "qwen3.8-27b")
         self.assertEqual(Path(options["cwd"]), self.repo)
         manifest = Path(command[command.index("--papers-file") + 1])
