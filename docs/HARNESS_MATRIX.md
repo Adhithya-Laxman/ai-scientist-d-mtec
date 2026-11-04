@@ -171,3 +171,50 @@ across payloads within an execution. Each payload retains a separate preflight
 checkpoint. Supported endpoints still tokenize each changed payload; strict
 preflight never uses this fallback. HTTP 429/413 and transient errors are not
 cached as model capabilities.
+
+## Continue after a budget repair
+
+Use a fresh matrix ID with `--recover-from <previous-matrix-id>` to retain
+successful matching solve calls across a budget-code repair. This validates the
+same baseline configuration, sources, references, model cohort, combinations,
+module settings and execution settings. Old files stay unchanged; the new run
+records the old configuration/code hashes and reused call artifact hashes.
+Each reused request must match the exact question packet, prompt, model and
+input candidate. Old text-only fallbacks are not substituted for a different
+full image candidate. Failed/incomplete calls run anew. Ordinary `--resume`
+still requires identical code/configuration; it never ignores source hashes.
+
+When `/tokenize` is explicitly unavailable, use the largest published/evidenced
+output allowance and let admission validation supply a correction if needed.
+Cache deployment output/context ceilings per endpoint/model and each constraint
+`output <= context - validation_input` for the exact full request identity.
+All observed constraints apply; a later reply never erases an earlier layer's
+restriction. Changed prompts, images or tool settings require their own evidence.
+Successful `usage.prompt_tokens` is kept for metrics only: in the observed
+service it disagreed with admission counts for identical requests. No discarded
+one-token inference probes are made. A successful first request is the actual
+solver answer. New inputs can still require a first admission calibration; known
+same-input constraints and deployment caps are reused. No question text or image
+is truncated to make the output allowance fit. Frozen per-run plans retain
+original proof hashes for strict resume even as newer constraints are learned.
+
+Example (same four conditions/settings as the interrupted experiment):
+
+```bash
+AI_SCIENTIST_GPU_IMAGE=ai-scientist-d-mtec:harness-budget-fixed \
+  docker --context default compose -p ai-scientist-d-mtec \
+  -f compose.yaml -f compose.rag.yaml -f compose.gpu.yaml \
+  run --rm --no-deps -T ai-scientist \
+  python -m ai_scientist_harness.matrix_cli \
+  --run-id paper1-four-budget-fixed-20261104-001 \
+  --recover-from paper1-four-optimized-20261104-001 \
+  --from-runs qpaper-001 --papers 1 --models all \
+  --combinations calc+web+rag calc web rag \
+  --api-key-count 2 --requests-per-minute-per-user 15 \
+  --concurrency 30 --request-timeout 600
+```
+
+Reports retain total solver usage for reused and new components. Live execution
+request counters count new starts only; do not treat carried-over tokens or
+latencies as newly incurred work. Reused cold/warm preparation is likewise not
+part of a cold-start benchmark.

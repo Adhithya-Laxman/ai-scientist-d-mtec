@@ -249,3 +249,31 @@ the host and in the final native container. Combined-tool and temporary-search
 cache regressions, shared cooldown scheduling and batched retrieval tests passed.
 The final container also exercises all eight synthetic solve/grade conditions
 and completed resume independently of the four-condition live experiment.
+
+## Budget repair from measured execution
+
+A timing-only snapshot after 16.35 minutes recorded at least 487 HTTP starts,
+29.79/minute under the 30/minute combined quota. Of these, 128 generation
+attempts were HTTP400 and 103 were tokenization requests. Therefore useful
+successful-generation throughput was lower than scheduler utilization; the
+snapshot does not support a claim that half of quota capacity was idle.
+Numeric error extraction subsequently classified 151 rejected requests: 121
+exceeded context when input and requested output were combined, and 30 exceeded
+a deployed maximum. None of the 121 reporting exact input counts had input alone
+larger than context. Model-by-model counts vary as the run progresses.
+
+Further numeric-only extraction showed successful usage counts and admission
+counts disagree for identical requests. The published Swiss gateway forwarding
+code does not establish which upstream layer causes that difference. A proposed
+one-token usage probe was therefore rejected before live deployment: usage is
+not reliable admission-count evidence here.
+
+The implemented policy preserves maximum output. It caches evidenced deployment
+ceilings and admission constraints per exact full request; it retains each
+layer's allowed output and takes the tightest applicable constraint. Successful
+usage remains metrics only. A new input may need one first calibration rejection,
+but known same-input failures and deployment ceilings are not rediscovered.
+Frozen plans validate their original response hashes. Explicit fresh-ID recovery
+validates unchanged sources/configuration, reuses matching successful calls
+read-only, and records old artifact hashes. Actual speed improvement remains a
+live-run outcome.
