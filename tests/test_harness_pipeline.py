@@ -185,6 +185,76 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         with (directory / name).open(newline="") as stream:
             return list(csv.DictReader(stream))
 
+    async def test_matrix_solves_and_grades_eight_independent_conditions_and_resumes_without_calls(self):
+        from ai_scientist_harness.matrix import execute_matrix
+
+        await self.baseline()
+        lecture = self.repo / 'data/organized/context/Invented Course/lecture.md'
+        lecture.parent.mkdir(parents=True)
+        lecture.write_text('Select among options and explain the choice using a relevant definition.')
+        class Encoder:
+            descriptor = {'model': 'invented-gpu', 'revision': 'one'}
+        web_requests = []
+        def web(request):
+            web_requests.append(request)
+            self.assertNotIn('authorization', request.headers)
+            return httpx.Response(200, text='<a class="result__a" href="https://example.org/definition">Definition</a>'
+                '<div class="result__snippet">A public invented definition.</div>')
+        def vector(request):
+            if request.method == 'GET' and '/points/' in request.url.path:
+                return httpx.Response(404)
+            if request.url.path.endswith('/query'):
+                return httpx.Response(200, json={'result': {'points': []}})
+            return httpx.Response(200, json={'result': True})
+        def api(request):
+            if request.url.path.endswith('/embeddings'):
+                return httpx.Response(200, json={'data': [{'index': i, 'embedding': [1., 0.]}
+                    for i in range(len(json.loads(request.content)['input']))]})
+            if request.url.path.endswith('/rerank'):
+                return httpx.Response(200, json={'results': [{'index': i, 'relevance_score': 1.}
+                    for i in range(len(json.loads(request.content)['documents']))]})
+            body = json.loads(request.content) if request.method == 'POST' else {}
+            text = str(body.get('messages', [{}])[0].get('content', ''))
+            if '[TASK:harness-solve]' in text and '```search' in text and '<<<SEARCH_RESULTS' not in text:
+                return httpx.Response(200, json={'choices': [{'message': {'content': '```search\npublic choice definition\n```'},
+                    'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 20}})
+            return self.handler(request)
+        async with self.execution(api) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(vector)) as vectors:
+            directory, states = await execute_matrix(self.repo, 'matrix', ['base'], execution=execution,
+                toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'], visual_encoder=Encoder(), vectors=vectors,
+                web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100)
+        expected = ['calc+web+rag', 'calc', 'web', 'rag', 'calc+web', 'calc+rag', 'web+rag', 'none']
+        self.assertEqual([state['combination'] for state in states], expected)
+        self.assertEqual([state['status'] for state in states], ['complete'] * 8)
+        rows = self.scores(directory, 'matrix.csv')
+        self.assertEqual([row['combination'] for row in rows], expected)
+        self.assertEqual({row['grading_status'] for row in rows}, {'graded'})
+        self.assertEqual({float(row['baseline_score_percent']) for row in rows}, {65.0})
+        self.assertEqual({float(row['delta_points']) for row in rows}, {0.0})
+        self.assertEqual(len({state['run_id'] for state in states}), 8)
+        self.assertTrue(web_requests)
+        self.assertTrue((directory / 'report.html').is_file())
+        self.assertTrue((directory / 'tree.json').is_file())
+        before = len(self.roles), len(web_requests)
+        def silent(request):
+            self.fail('A completed matrix resume must not send inference or search requests.')
+        async with self.execution(silent) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(vector)) as vectors:
+            _, resumed = await execute_matrix(self.repo, 'matrix', ['base'], execution=execution,
+                toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'], visual_encoder=Encoder(), vectors=vectors,
+                web_transport=httpx.MockTransport(silent), input_counter=lambda *args: 100, resume=True)
+        self.assertEqual(resumed, states)
+        self.assertEqual(before, (len(self.roles), len(web_requests)))
+        lecture.write_text('Changed course definition must invalidate the experiment.')
+        async with self.execution(silent) as execution:
+            with self.assertRaisesRegex(PipelineError, 'Resume'):
+                await execute_matrix(self.repo, 'matrix', ['base'], execution=execution, toolkit=self.toolkit,
+                    papers=[1], models=['qwen3.8-27b'], visual_encoder=Encoder(), resume=True,
+                    input_counter=lambda *args: 100)
+        for text in self.harness_texts:
+            self.assertNotIn('REFERENCE_SECRET', text)
+
     async def test_harness_reuses_frozen_guides_and_compares_with_the_baseline(self):
         await self.baseline()
         baseline_rubric = self.roles.count("TASK:rubric")
@@ -222,6 +292,44 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
             return self.handler(request)
         await self.harness(handler=silent, first=1, resume=True)
         self.assertEqual(len(self.roles), before)
+
+    async def test_web_tool_blocks_verbatim_question_queries_before_external_requests(self):
+        await self.baseline()
+        requests = []
+        def web(request):
+            requests.append(request)
+            return httpx.Response(200, text='No results')
+        def api(request):
+            body = json.loads(request.content) if request.method == 'POST' else {}
+            text = str(body.get('messages', [{}])[0].get('content', ''))
+            if '[TASK:harness-solve]' in text:
+                reply = ('Draft final answer: done' if '<<<SEARCH_RESULTS' in text else
+                         '```search\nQ1. Select A or B. Q2. Explain your choice.\n```')
+                return httpx.Response(200, json={'choices': [{'message': {'content': reply}, 'finish_reason': 'stop'}],
+                    'usage': {'prompt_tokens': 50, 'completion_tokens': 50}})
+            return self.handler(request)
+        async with self.execution(api) as execution:
+            directory, status, _ = await run_harness(self.repo, 'private-query', 'base', 'harness-web-only',
+                execution=execution, toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'],
+                input_counter=lambda *args: 100,
+                module_resources={'web-search-v1': {'transport': httpx.MockTransport(web)}})
+        self.assertEqual([s['status'] for s in status.values()], ['complete'])
+        self.assertEqual(requests, [])
+        self.assertIn('web_query_blocked_verbatim_input', self.scores(directory)[0]['fallbacks'])
+
+    async def test_matrix_resume_rejects_changed_completed_scores(self):
+        from ai_scientist_harness.matrix import execute_matrix
+        await self.baseline()
+        async with self.execution() as execution:
+            _, states = await execute_matrix(self.repo, 'immutable-matrix', ['base'], execution=execution,
+                toolkit=self.toolkit, combinations=['none'], models=['qwen3.8-27b'], input_counter=lambda *args: 100)
+        scores = self.repo / 'results/pipelines' / states[0]['run_id'] / 'scores.csv'
+        scores.write_bytes(scores.read_bytes() + b'\n')
+        async with self.execution() as execution:
+            with self.assertRaisesRegex(PipelineError, 'checkpoint'):
+                await execute_matrix(self.repo, 'immutable-matrix', ['base'], execution=execution,
+                    toolkit=self.toolkit, combinations=['none'], models=['qwen3.8-27b'],
+                    input_counter=lambda *args: 100, resume=True)
 
     async def test_failed_question_leaves_that_model_ungraded_instead_of_zero(self):
         await self.baseline()
@@ -557,6 +665,23 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         paper = next((directory / "papers").iterdir())
         trace = json.loads((paper / "harness_trace.json").read_text())
         self.assertEqual(trace["models"]["qwen3.8-27b"][0]["modules"][0]["final_attached_images"], 0)
+        from dataclasses import replace
+        accepted.clear()
+        def tokenizer(request):
+            if request.url.path.endswith('/tokenize'):
+                body = json.loads(request.content)
+                content = body['messages'][0]['content']
+                images = sum(p['type'] == 'image_url' for p in content) if isinstance(content, list) else 0
+                if images > 1 and 'TASK:harness' in str(content):
+                    return httpx.Response(413)
+                return httpx.Response(200, json={'count': 100, 'tokens': [1] * 100, 'max_model_len': 32768})
+            return handler(request)
+        async with self.execution(tokenizer) as execution:
+            execution.options = replace(execution.options, remote_tokenizer=True)
+            _, statuses, _ = await run_harness(self.repo, 'tokenizer-size-cap', 'base', 'harness-v1-splitonly',
+                execution=execution, toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'], modules_file=plan)
+        self.assertEqual([s['status'] for s in statuses.values()], ['complete'])
+        self.assertEqual(set(accepted), {1})
 
     async def test_registered_modules_compose_in_plan_order_with_distinct_search_identities(self):
         from dataclasses import replace

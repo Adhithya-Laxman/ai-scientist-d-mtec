@@ -1,0 +1,144 @@
+# Calculator, web and course-RAG experiments
+
+The integrated runner searches all eight leaves of the three-module decision
+tree. This is exhaustive subset evaluation: each condition produces its own
+answers and is graded separately. It does not choose a new answer using the
+grading key, tune on reported scores, or reuse an answer from another condition.
+
+```mermaid
+flowchart LR
+  P[Frozen baseline papers and grading] --> C{Calculator enabled?}
+  C --> W0{Web enabled?}
+  C --> W1{Web enabled?}
+  W0 --> R0{Course RAG enabled?}
+  W0 --> R1{Course RAG enabled?}
+  W1 --> R2{Course RAG enabled?}
+  W1 --> R3{Course RAG enabled?}
+  R0 --> E[8 independent solve-and-grade leaves]
+  R1 --> E
+  R2 --> E
+  R3 --> E
+  E --> O[Local paired comparison, execution tree and reference metrics]
+```
+
+The module identities are `calculator-v1`, `web-search-v1` and `course-rag-v2`.
+RAG uses the versioned context-module registry. Calculator and web search remain
+bounded solver tools. Course preparation, model adapters, shared API client,
+per-user quotas, response storage and grading are reused from the existing code.
+
+The fixed protocol varies only calculator, web and retrieved course context.
+There is no model review or revision loop in matrix conditions. A condition
+without solver tools uses one structured call per question; calculator/web
+conditions use a draft, bounded tool rounds, and a format step. Tool-related
+extra calls are included in latency and usage. The calculator branch's explicit
+checks/revision variants remain available as separate experiments.
+
+`none` is the independent question-wise control. The original whole-paper
+baseline is also retained, so improvements against that parent can include a
+change in request granularity. Do not attribute those differences only to RAG.
+
+## Commands
+
+Run from the integration checkout with its dependencies, or build its GPU image.
+`--repo` may point to the original repository holding ignored data, credentials
+and results. No dataset is copied or committed into the integration worktree.
+
+```bash
+PYTHONPATH=src /path/to/environment/bin/python scripts/run_harness_matrix.py \
+  --repo /path/to/private-repository \
+  --run-id <new-experiment> --from-runs <baseline-run> \
+  --papers 1 --models all --api-key-count 2 --combinations all
+```
+
+The default key count is one. Two independent authorized users allow 30 request
+starts per minute total, not per second. All new runs coordinate through the
+same ignored per-key quota files. The CLI accepts any positive number of
+numbered user keys without a fixed count ceiling; concurrency is a separate
+in-flight bound.
+
+For Docker, use the native Engine's GPU profile. Mount the original private
+repository into the container when running from a separate worktree; the
+container's installed package supplies the integration code:
+
+```bash
+export AI_SCIENTIST_GPU_IMAGE=ai-scientist-d-mtec:harness-integration
+docker --context default compose -f compose.yaml -f compose.rag.yaml -f compose.gpu.yaml build ai-scientist
+docker --context default compose -f compose.yaml -f compose.rag.yaml -f compose.gpu.yaml up -d qdrant
+docker --context default compose -f compose.yaml -f compose.rag.yaml -f compose.gpu.yaml run --rm -T \
+  -v /path/to/private-repository:/workspace/ai-scientist-d-mtec \
+  ai-scientist python -m ai_scientist_harness.matrix_cli \
+  --run-id <new-experiment> --from-runs <baseline-run> \
+  --papers 1 --models all --api-key-count 2 --combinations all
+```
+
+The module entry point is included in the built image even when the mounted
+repository predates the convenience script. The Python package is pinned in the
+image; use a separate image tag when building integration code alongside an
+existing run.
+
+The GPU vector-store volume belongs to the Compose project. To reuse the native
+vector store from the original checkout, add `-p ai-scientist-d-mtec` consistently
+to the integration Compose commands and use the same original repository bind.
+Only start the `qdrant` service; do not recreate unrelated running services.
+
+Select only specific conditions with `--combinations calc+web+rag rag none`.
+Explicit selections retain their supplied order. `all` uses:
+
+1. `calc+web+rag`
+2. `calc`
+3. `web`
+4. `rag`
+5. `calc+web`
+6. `calc+rag`
+7. `web+rag`
+8. `none`
+
+Provide multiple parent IDs after `--from-runs` to cover separate baseline
+cohorts. Every condition processes all selected parent/paper jobs before moving
+to the next condition. Omitting `--papers` selects all papers in each parent.
+`--models all` preserves each parent's frozen cohort rather than rediscovering
+the current endpoint catalogue.
+
+Repeat the same command with `--resume` after interruption. Complete conditions
+are reused without network calls. Source documents, frozen preparation, course
+selection, toolkit, code, cases, models and settings are checked before reuse.
+Do not edit a configuration to bypass these checks. Terminal provider/schema
+failures retain their original attempt records; resume is not an unlimited retry
+mechanism. Use a new experiment or the appropriate recovery workflow for them.
+
+## Results
+
+All outputs remain private and gitignored:
+
+- `results/matrices/<id>/matrix.csv`: condition, parent, paper/model, exam score,
+  parent score, percentage-point change, grading coverage, latency, token usage,
+  actual input mode, omitted visuals, fallbacks and effective settings.
+- `report.html`: offline comparison with model/course filters, metric selection,
+  same-pair comparison enabled by default, and separate Artificial Analysis
+  reference snapshots inherited from the parent runs. No experiment data is sent
+  to Artificial Analysis and no pro API is used.
+- `tree.json`: binary module decisions and independent leaf run/status metadata.
+- `status.json`, `config.json`, `progress.log`: checkpoints, frozen protocol and
+  content-free progress. Exceptions in one case are recorded and later cases
+  continue. Failed/ungraded answers are not converted into invented zero scores.
+- Separate child directories under `results/pipelines/`: complete API responses,
+  tool/retrieval traces and detailed solve/grade timings for each leaf.
+
+The comparison reports its paired sample size and ungraded coverage. Scores on
+papers used to choose a configuration are exploratory; freeze the selected
+configuration and evaluate it on held-out papers before claiming generalization.
+
+Course slides are indexed once per source/encoder version. Query/evidence caches
+are shared; answers and grades are condition-specific. Missing course vectors
+may be prepared ad hoc on CUDA. The calculator and web branches were merged
+explicitly; the `harness-v1` branch was not merged. Legacy calculator-check IDs
+retain their meaning; web-specific variants use `harness-web*` to avoid the
+branches' conflicting `harness-v2` names.
+
+Web search sends model-selected generic concept queries to DuckDuckGo, through a
+client that carries no Swiss AI credentials. A local verbatim-overlap filter
+blocks quoted question/course material and records the blocked-query fallback.
+This is a conservative text heuristic, not a proof that paraphrases contain no
+private information. Search snippets remain untrusted solver inputs; solutions
+and rubrics are never supplied to the search tool. Local calculator expressions
+run through the existing restricted evaluator.

@@ -1,4 +1,7 @@
-# LangGraph harness v1
+# Modular LangGraph harnesses
+
+Use the [experiment matrix](HARNESS_MATRIX.md) for the integrated calculator,
+web and course-RAG combinations, independent answers, paired reports and resume.
 
 Optional [course RAG](COURSE_RAG.md) adds the independently identified
 `course-rag-v2` hybrid module (or legacy BM25 `course-rag-v1`) through
@@ -75,10 +78,10 @@ better/same/worse counts), `comparison.csv` (one row per paper and model),
 | `harness-v1-nocalc` | yes | no | no | yes |
 | `harness-v1-nocheck` | yes | yes | no | no (format only) |
 | `harness-v1-splitonly` | yes | no | no | no (one structured call) |
-| `harness-v2` | yes | yes | yes | yes |
-| `harness-v2-nocalc` | yes | no | yes | yes |
-| `harness-v2-nocheck` | yes | yes | yes | no (format only) |
-| `harness-v2-searchonly` | yes | no | yes | no (format only) |
+| `harness-web` | yes | yes | yes | yes |
+| `harness-web-nocalc` | yes | no | yes | yes |
+| `harness-web-nocheck` | yes | yes | yes | no (format only) |
+| `harness-web-only` | yes | no | yes | no (format only) |
 
 Run variants as separate run IDs from the same baseline run to see which step helps.
 
@@ -96,7 +99,7 @@ flowchart LR
 
 | `--strategy` | calculator | final step | explicit checks | revisions |
 |---|---|---|---|---|
-| `harness-v2` (default) | yes | model review | yes | up to 2 |
+| `harness-v2` | yes | model review | yes | up to 2 |
 | `harness-v2-format` | yes | faithful format | yes | up to 2 |
 | `harness-v2-nocalc` | no | model review | yes | up to 2 |
 | `harness-v2-norevise` | yes | model review | recorded only | 0 |

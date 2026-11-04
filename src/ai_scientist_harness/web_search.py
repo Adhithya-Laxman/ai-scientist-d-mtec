@@ -152,9 +152,10 @@ def format_result(result: Dict[str, str], retrieved_date: str) -> str:
 class WebSearcher:
     """Bounded, cached web searcher using DuckDuckGo."""
 
-    def __init__(self, cache_dir: Optional[Path] = None, client: Optional[httpx.AsyncClient] = None):
+    def __init__(self, cache_dir: Optional[Path] = None, client: Optional[httpx.AsyncClient] = None, *, transport=None):
         self.cache_dir = Path(cache_dir).resolve() if cache_dir else None
         self.client = client
+        self.transport = transport
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -196,7 +197,7 @@ class WebSearcher:
             if self.client:
                 html = await _fetch(self.client)
             else:
-                async with httpx.AsyncClient(follow_redirects=True) as client:
+                async with httpx.AsyncClient(follow_redirects=True, transport=self.transport) as client:
                     html = await _fetch(client)
 
             parsed = parse_duckduckgo_html(html)
@@ -239,4 +240,3 @@ async def run_search_blocks(blocks: List[str], search_fn: Callable) -> str:
             formatted = "\n".join(format_result(r, r.get("retrieved_date", today)) for r in results[:MAX_RESULTS_PER_QUERY])
             sections.append(f'Search query: "{query}"\n{formatted}')
     return "\n\n".join(sections)
-

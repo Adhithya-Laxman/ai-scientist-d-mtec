@@ -10,6 +10,7 @@ record + state in the same form as ``batching.recover_batches``, so the existing
 
 from dataclasses import replace
 import json
+import re
 from time import perf_counter
 
 from ai_scientist import PipelineError
@@ -150,7 +151,7 @@ class _Calls:
             self.parts.append(part)
             self.records.append(record)
             self.states.append(state)
-            if record["error_category"] not in {"context_limit", "image_limit"}:
+            if record["error_category"] not in {"context_limit", "image_limit", "tokenize_http_413", "http_413"}:
                 if self.modules:
                     self.paper = paper
                     for trace in self.module_traces:
@@ -193,8 +194,21 @@ class _Calls:
     async def search(self, blocks):
         if not self.searcher:
             return "Web search is disabled in this configuration."
-        text = await run_search_blocks(blocks, self.searcher.search)
-        self.search_logs.append({"queries": blocks, "result": text})
+        source = ' '.join(re.findall(r'\w+', self.paper.markdown.casefold()))
+        allowed = []
+        for query in blocks:
+            words = re.findall(r'\w+', query.casefold())
+            width = min(6, len(words))
+            quoted = width >= 4 and any(' '.join(words[i:i + width]) in source
+                                        for i in range(len(words) - width + 1))
+            if quoted:
+                self.adaptations.append('web_query_blocked_verbatim_input')
+            else:
+                allowed.append(query)
+        text = await run_search_blocks(allowed, self.searcher.search)
+        if len(allowed) < len(blocks):
+            text += '\nSearch blocked: query quotes supplied material. Use generic public concepts without private wording.'
+        self.search_logs.append({"queries": allowed, "blocked": len(blocks) - len(allowed), "result": text})
         return text
 
 
@@ -231,7 +245,9 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
             await module.prepare(preparation_jobs, pipeline.execution, **(module_resources or {}).get(module.id, {}))
 
     cache_dir = pipeline.repo / "data/cache/web_search"
-    searcher = WebSearcher(cache_dir=cache_dir) if variant.websearch else None
+    require_private(pipeline.repo, [cache_dir])
+    transport = (module_resources or {}).get('web-search-v1', {}).get('transport')
+    searcher = WebSearcher(cache_dir=cache_dir, transport=transport) if variant.websearch else None
 
     jobs, calls = [], {}
     for model in pipeline.models:
