@@ -236,13 +236,18 @@ class Execution:
                 self._tokenizer_capabilities[model.MODEL.model_id] = proof or {
                     'path': str(target.relative_to(repo)), 'sha256': file_hash(target),
                     'base_url': BASE_URL, 'model_id': model.MODEL.model_id}
-                maximum = min(model.MODEL.context_tokens, model.MODEL.published_output_tokens or model.MODEL.context_tokens)
-                return {"budget_policy": "provider_enforced", "input_tokens": None,
-                        "context_tokens": model.MODEL.context_tokens, "max_output_tokens": maximum,
-                        "source": "; ".join(model.MODEL.references),
-                        "adaptations": ["tokenize_unavailable_provider_budget"],
-                        "verification": "Published ceiling requested; deployment validates the complete input and output request. Exact preflight unavailable.",
-                        "remote_tokenizer_fingerprint": fingerprint(saved)}
+                from .provider_budget import plan, validate_plan
+                plan_path = target.parent / 'provider_plans' / target.name
+                require_private(repo, [plan_path])
+                if plan_path.exists():
+                    cached = read_json(plan_path)
+                    if cached.pop('fingerprint') != fingerprint(cached):
+                        raise PipelineError('Provider count plan changed.')
+                    validate_plan(repo, cached, payload)
+                    return cached
+                result = await plan(self, model, payload, repo)
+                write_json(plan_path, {**result, 'fingerprint': fingerprint(result)})
+                return result
             error = budgets.BudgetError(f"tokenize_http_{last['status_code']}" if last["status_code"] else "tokenize_transport_error")
             error.provider_message = last.get("body", "")
             raise error
@@ -546,6 +551,16 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                     entry["request_latency_seconds"] = clock() - sent[0] if sent else None
                     state["request_latency_seconds"] = entry["request_latency_seconds"]
                     store.save_attempt(job_id, attempt, entry)
+                    from .provider_budget import remember
+                    response_path = store.directory / 'attempts' / job_id / f'{attempt}.response.json'
+                    if response is not None and response.status_code in {400, 413, 422}:
+                        counts = _context_counts(response.text)
+                        cap = re.search(r'max_model_len\s*=\s*([0-9]+)', response.text, re.I)
+                        remember(repo, BASE_URL, entry['request_payload'], response_path,
+                                 context=counts[0] if counts else (int(cap[1]) if cap else None),
+                                 output=(int(cap[1]) if cap else entry.get('next_request_payload', {}).get('max_tokens')
+                                         if entry.get('adaptation') == 'provider_output_ceiling' else None),
+                                 count=counts[1] if counts else None)
                     record["attempt_count"] = attempt
                     if not retry or attempt == options.max_attempts:
                         break
