@@ -31,6 +31,7 @@ def main(argv=None):
     parser.add_argument('--qdrant-url', default=os.environ.get('QDRANT_URL', 'http://qdrant:6333'))
     parser.add_argument('--toolkit', type=Path, default=Path('../command_line_scoring'))
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--recover-from', help='Previous matrix: reuse matching successful calls in a fresh budget-repair run')
     args = parser.parse_args(argv)
     try:
         repo = args.repo.resolve()
@@ -51,7 +52,7 @@ def main(argv=None):
             async with Execution(keys[0], api_keys=keys[1:], options=RunOptions(**options), rate_limit_dir=limits) as execution:
                 return await execute_matrix(repo, args.run_id, args.from_runs, execution=execution, toolkit=toolkit,
                     combinations=combinations, papers=args.papers, models=args.models,
-                    resume=args.resume, qdrant_url=args.qdrant_url)
+                    resume=args.resume, qdrant_url=args.qdrant_url, recover_from=args.recover_from)
         directory, states = asyncio.run(run())
         counts = Counter(state['status'] for state in states)
         print(f"Matrix finished | complete={counts['complete']} partial={counts['partial']} failed={counts['failed']}")

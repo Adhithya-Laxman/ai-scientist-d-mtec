@@ -40,7 +40,7 @@ def select_combinations(values):
 
 async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combinations=None,
                          papers=None, models=None, resume=False, visual_encoder=None, vectors=None,
-                         qdrant_url='http://qdrant:6333', web_transport=None, input_counter=None):
+                         qdrant_url='http://qdrant:6333', web_transport=None, input_counter=None, recover_from=None):
     """Exhaustive three-feature search; every leaf has independent answers and fixed grading."""
     repo = Path(repo).resolve()
     _identifier(run_id)
@@ -112,6 +112,24 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
         'protocol': 'question-wise-independent-v1-no-review-no-revisions', 'qdrant_url': qdrant_url,
         'sources': source_hashes, 'frozen_preparation': frozen_guides, 'toolkit': toolkit_hashes,
         'course_sources': course_sources, 'visual_encoder': visual_encoder.descriptor if course_sources else None}
+    recovery_jobs = {}
+    if recover_from:
+        _identifier(recover_from)
+        if recover_from == run_id:
+            raise PipelineError('Use a fresh matrix ID for budget recovery.')
+        prior_path = repo / 'results/matrices' / recover_from / 'config.json'
+        require_private(repo, [prior_path])
+        prior = read_json(prior_path)
+        current = {k:v for k,v in configuration.items() if k != 'code'}
+        if {k:v for k,v in prior.items() if k not in {'code','recovery'}} != current:
+            raise PipelineError('Budget recovery requires unchanged parents, cohort, cases, sources and settings.')
+        configuration['recovery'] = {'run_id': recover_from, 'config_sha256': file_hash(prior_path), 'code': prior['code']}
+        for combination in selected:
+            for job in jobs:
+                key = (combination, job['parent'], job['paper_id'])
+                old_child = 'matrix-' + fingerprint([recover_from, key])[:48]
+                if (repo / 'results/pipelines' / old_child / 'config.json').exists():
+                    recovery_jobs[key] = old_child
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.lock').open('a+b') as lock, progress_log(directory / 'progress.log'):
         try:
@@ -201,7 +219,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                         _, status, _ = await run_harness(repo, child, job['parent'], strategy, execution=execution,
                             toolkit=toolkit, papers=[job['number']], models=models,
                             resume=(repo / 'results/pipelines' / child).exists(), modules_file=plan,
-                            module_resources=resources, input_counter=input_counter)
+                            module_resources=resources, input_counter=input_counter, recover_from=recovery_jobs.get(key))
                         outcome = next(iter(status.values()))
                         state = {**job, 'combination': combination, 'run_id': child,
                                  'status': outcome['status'], 'error_category': outcome['error_category'],

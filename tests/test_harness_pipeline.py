@@ -237,6 +237,15 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(web_requests)
         self.assertTrue((directory / 'report.html').is_file())
         self.assertTrue((directory / 'tree.json').is_file())
+        old_solver_calls = len(self.harness_texts)
+        async with self.execution(api) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(vector)) as vectors:
+            recovered, recovery_states = await execute_matrix(self.repo, 'matrix-recovery', ['base'], execution=execution,
+                toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'], visual_encoder=Encoder(), vectors=vectors,
+                web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100, recover_from='matrix')
+        self.assertEqual([s['status'] for s in recovery_states], ['complete'] * 8)
+        self.assertEqual(len(self.harness_texts), old_solver_calls)
+        self.assertEqual(json.loads((recovered / 'config.json').read_text())['recovery']['run_id'], 'matrix')
         before = len(self.roles), len(web_requests)
         def silent(request):
             self.fail('A completed matrix resume must not send inference or search requests.')
@@ -255,6 +264,19 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                     input_counter=lambda *args: 100)
         for text in self.harness_texts:
             self.assertNotIn('REFERENCE_SECRET', text)
+
+    async def test_recovery_reuses_matching_successful_calls_without_changing_old_run(self):
+        from ai_scientist.storage import file_hash
+        await self.baseline()
+        old,_,_=await self.harness('before-budget-fix',solve_only=True)
+        hashes={str(p.relative_to(self.repo)):file_hash(p) for p in (self.repo/'results').rglob('*') if p.is_file()}
+        before=len(self.harness_texts)
+        directory,status,_=await self.harness('after-budget-fix',recover_from='before-budget-fix')
+        self.assertEqual(len(self.harness_texts),before)
+        self.assertEqual([v['status'] for v in status.values()],['complete'])
+        self.assertEqual({r['grading_status'] for r in self.scores(directory)},{'graded'})
+        self.assertTrue(json.loads((directory/'config.json').read_text())['recovery'])
+        for name,digest in hashes.items():self.assertEqual(file_hash(self.repo/name),digest)
 
     async def test_independent_model_grades_overlap_and_preserve_row_order(self):
         await self.baseline()

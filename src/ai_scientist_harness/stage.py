@@ -141,13 +141,26 @@ class _Calls:
             run_id = "pipe-" + fingerprint({"pipeline": self.pipeline.directory.name, "paper": self.paper_dir.name,
                                             "harness": self.variant.name, "role": role, "model": self.model,
                                             "input": paper.fingerprint, "prompt": prompt})[:64]
-            await run_prepared([(self.source, paper)], [self.model], repo=self.pipeline.repo, run_id=run_id,
-                resume=(self.pipeline.repo / "results" / run_id).exists(), execution=self.pipeline.execution,
-                deployment_limits=self.pipeline.limits, input_counter=self.pipeline.counter,
-                strategy=_strategy(role, prompt), preserve_images=bool(self.modules))
-            part = _part(self.pipeline.repo, run_id)
-            record = next(self.pipeline.records(part))
-            state = self.pipeline.state(part, record)
+            recovery = getattr(self.pipeline, 'recovery', None)
+            reused = None
+            if recovery:
+                old_id = 'pipe-' + fingerprint({'pipeline': recovery.parent, 'paper': self.paper_dir.name,
+                    'harness': self.variant.name, 'role': role, 'model': self.model,
+                    'input': paper.fingerprint, 'prompt': prompt})[:64]
+                reused = recovery.fetch(old_id, self.source, paper, self.model, role, prompt)
+            if reused:
+                record, state = reused
+                part = _part(self.pipeline.repo, old_id)
+                self.adaptations.append('reused_verified_pre_repair_call')
+                logger.info('Harness call reused | model=%s role=%s', self.model, role)
+            else:
+                await run_prepared([(self.source, paper)], [self.model], repo=self.pipeline.repo, run_id=run_id,
+                    resume=(self.pipeline.repo / "results" / run_id).exists(), execution=self.pipeline.execution,
+                    deployment_limits=self.pipeline.limits, input_counter=self.pipeline.counter,
+                    strategy=_strategy(role, prompt), preserve_images=bool(self.modules))
+                part = _part(self.pipeline.repo, run_id)
+                record = next(self.pipeline.records(part))
+                state = self.pipeline.state(part, record)
             self.parts.append(part)
             self.records.append(record)
             self.states.append(state)

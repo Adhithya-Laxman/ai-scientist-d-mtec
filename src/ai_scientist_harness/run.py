@@ -134,7 +134,7 @@ def compare(directory, parent_rows, rows, variant):
 
 
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
-                      models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False):
+                      models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -185,6 +185,14 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     if parent_config.get("catalogue") is not None:
         config["catalogue"] = parent_config["catalogue"]
     directory = repo / "results/pipelines" / run_id
+    recovery = None
+    if recover_from:
+        _identifier(recover_from)
+        if recover_from == run_id:
+            raise PipelineError('Use a fresh recovery run ID.')
+        from .recovery import RecoveryCalls
+        recovery = RecoveryCalls(repo, recover_from, directory, config)
+        config['recovery'] = recovery.descriptor
     require_private(repo, [directory / name for name in ("config.json", ".lock", "scores.csv", "comparison.csv",
                                                         "comparison.md", "report.md", "report.html", "status.json", "progress.log")])
     if directory.exists() and not resume:
@@ -208,6 +216,7 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                     run_id, from_run, variant.name, len(chosen), len(selected_models), resume)
         pipeline = Pipeline(repo, directory, selected_models, toolkit, execution, parent_config["limits"], input_counter,
                             parent_config["author"], parent_config["judge"], parent_config["schema_attempts"])
+        pipeline.recovery = recovery
         statuses, scores, timings = {}, {}, []
         for position, (number, source) in enumerate(zip(numbers, chosen), 1):
             paper_id = fingerprint(str(source.relative_to(repo)))[:24]
