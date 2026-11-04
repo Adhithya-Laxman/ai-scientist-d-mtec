@@ -272,3 +272,9 @@ Bundled font sources (retrieved 2026-11-04):
 - [Poppins regular, Latin WOFF2](https://fonts.gstatic.com/s/poppins/v24/pxiEyp8kv8JHgFVrJJfecg.woff2)
 - [Poppins semibold, Latin WOFF2](https://fonts.gstatic.com/s/poppins/v24/pxiByp8kv8JHgFVrLEj6Z1xlFQ.woff2)
 - [Poppins license](https://github.com/google/fonts/blob/main/ofl/poppins/OFL.txt)
+
+Elapsed time, chart axes and the recent-throughput/ETA calculation count awake
+time only. The observer subtracts suspend/hibernate intervals confirmed by the
+local system journal; it never guesses sleep from quiet API logs. If the journal
+cannot be read, awake timing and ETA are marked unavailable. Historical raw
+request timings and the running benchmark remain unchanged.

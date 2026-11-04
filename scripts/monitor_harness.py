@@ -65,6 +65,28 @@ def _question_activity(directory, config, run_id, active):
     return item[0],{'question':item[1],'stage':item[2],'status':status},terminal is None,(journal if journal.exists() else path).stat().st_mtime
 
 
+def _sleep_intervals(started, ended):
+    try:
+        result=subprocess.run(['journalctl','--boot','--unit=systemd-suspend.service',
+            '--unit=systemd-hibernate.service','--unit=systemd-hybrid-sleep.service',
+            '--unit=systemd-suspend-then-hibernate.service','--since',f'@{int(started)}',
+            '--until',f'@{int(ended)+1}','--output=json','--no-pager'],
+            capture_output=True,text=True,check=True,timeout=10)
+        if result.stderr.strip():return None
+        periods=[];sleep_start=None
+        for line in result.stdout.splitlines():
+            event=json.loads(line);message=event.get('MESSAGE','')
+            stamp=int(event['__REALTIME_TIMESTAMP'])/1_000_000
+            if message.startswith('Performing sleep operation '):
+                if sleep_start is None:sleep_start=max(started,stamp)
+            elif message.startswith('System returned from sleep operation ') and sleep_start is not None:
+                periods.append((sleep_start,min(ended,stamp)));sleep_start=None
+        if sleep_start is not None:periods.append((sleep_start,ended))
+        return periods
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        return None
+
+
 def snapshot(repo, run_id, container, questions):
     began=time.monotonic();now=datetime.now(timezone.utc)
     def docker(*args):
@@ -72,7 +94,15 @@ def snapshot(repo, run_id, container, questions):
         return result
     state=json.loads(docker('inspect',container).stdout)[0]['State']
     started=datetime.fromisoformat(state['StartedAt'].replace('Z','+00:00')).timestamp()
-    elapsed=max(1,now.timestamp()-started)
+    ended=now.timestamp()
+    finished=state.get('FinishedAt','')
+    if state['Status']!='running' and finished and not finished.startswith('0001-'):
+        ended=min(ended,datetime.fromisoformat(finished.replace('Z','+00:00')).timestamp())
+    sleeps=_sleep_intervals(started,ended)
+    def awake_at(stamp):
+        stamp=max(started,min(ended,stamp))
+        return max(0,stamp-started-sum(max(0,min(stamp,b)-a) for a,b in (sleeps or [])))
+    elapsed=max(1,awake_at(ended))
     logs=docker('logs',container)
     lines=list(dict.fromkeys((logs.stdout+'\n'+logs.stderr).splitlines()))
     matrix=repo/'results/matrices'/run_id
@@ -137,25 +167,26 @@ def snapshot(repo, run_id, container, questions):
             if queued<started or latency is None:continue
             role=_read(path.parents[2]/'config.json').get('strategy','').rsplit(':',1)[-1]
             timeline.append({'model':value.get('request_payload',{}).get('model','unknown'),'step':role,'question':question_labels.get(str(path.parents[2]),''),
-                'queued':queued-started,'sent':queued-started+duration-latency,'ended':queued-started+duration,
+                'queued':awake_at(queued),'sent':awake_at(queued)+duration-latency,'ended':awake_at(queued)+duration,
                 'status':value.get('status_code')})
         except (OSError,ValueError,KeyError,TypeError):continue  # Atomic files may still be appearing.
     for row in by_model.values():
         row['active_questions'].sort(key=lambda q:tuple(int(n) for n in q['question'][1:].split('.')))
     timeline.sort(key=lambda r:r['sent'])
-    recent=sum(now.timestamp()-t<=600 for t,_ in successes)
+    recent=sum(0<=elapsed-awake_at(t)<=600 for t,_ in successes if t<=ended)
     window=min(600,elapsed);rate=recent*60/window
     done=sum(s=='complete' for s in cases.values())
     # Protocol call floor is an ETA proxy, never a question-completion percentage.
     minimum=sum(questions*len(models)*(1 if c in {'rag','none'} else 2) for c in combinations if cases.get(c)!='complete')*len(config['jobs'])
     spent=sum(cases.get(c)!='complete' for _,c in successes)+reused
     remaining=max(0,minimum-spent)
-    eta=[round(remaining/rate*1.15),round(remaining/rate*2)] if rate>0 and elapsed>=300 and done<len(combinations) else None
+    eta=[round(remaining/rate*1.15),round(remaining/rate*2)] if sleeps is not None and rate>0 and elapsed>=300 and done<len(combinations) else None
     return {'generated_at':now.isoformat(),'container':container,'container_status':state['Status'],'run_id':run_id,
-        'elapsed_seconds':elapsed,'active_case':active,'combinations':combinations,'cases':cases,'completed_cases':done,
+        'elapsed_seconds':elapsed if sleeps is not None else None,'suspended_seconds':sum(b-a for a,b in sleeps) if sleeps is not None else None,
+        'awake_timing_status':'journal_verified' if sleeps is not None else 'unavailable','active_case':active,'combinations':combinations,'cases':cases,'completed_cases':done,
         'model_count':len(models),'questions_per_paper_assumption':questions,'calls':dict(calls),'reused_calls':reused,
         'retry_reasons':dict(retry),'cooldowns':sum('API cooldown scheduled' in line for line in lines),
-        'generation_starts':[(t-started) for t in starts],'success_per_minute_10min':round(rate,2),
+        'generation_starts':[awake_at(t) for t in starts],'success_per_minute_10min':round(rate,2),
         'total_rate_limit':config['users']*config['execution']['requests_per_minute'],
         'eta_minutes':eta,'models':list(by_model.values()),'timeline':timeline,'events':events[-25:],
         'collection_seconds':round(time.monotonic()-began,3)}
@@ -178,8 +209,8 @@ try{document.documentElement.dataset.theme=localStorage.getItem('harness-monitor
 <div class="cards" id="cards"></div><p class="call-note">Call counts describe API activity, not completed questions. ETA is a low-confidence estimate until a full configuration finishes.</p>
 <section class="section"><div class="section-heading"><h2>Independent configurations</h2></div><div class="pills" id="cases"></div><p class="call-note">Each question follows its own dependencies. Independent model/question branches overlap.</p></section>
 <section class="section"><div class="section-heading"><h2>Model activity</h2><span class="status-tag">Readable question IDs · no question text</span></div><p class="section-description">Several questions may be active per model. Queued calls and replies are distinguished; a finished call does not mean a finished question. Preparation before a call is recorded is not visible here.</p><div class="panel model-panel"><table class="model-table"><thead><tr><th>Model</th><th>Active questions</th><th>Latest question activity</th><th>Reused calls</th><th>New starts</th><th>New successful calls</th><th>Latest state</th><th>Latest grading</th></tr></thead><tbody id="models"></tbody></table></div></section>
-<section class="section"><div class="section-heading"><h2>Recent request Gantt</h2><label class="filter" for="window">Time window <select id="window"><option value="300">Last 5 minutes</option><option value="900">Last 15 minutes</option><option value="3600">Last hour</option><option value="0">Total</option></select></label></div><div class="legend"><span><i class="dot" style="background:var(--queue)"></i>Queued · concurrency / key pacing</span><span><i class="dot" style="background:var(--success)"></i>Provider HTTP 200</span><span><i class="dot" style="background:var(--error)"></i>HTTP error</span></div><p class="axes"><strong>X: minutes since this container started.</strong> &nbsp; <strong>Y: model / question / stage</strong> — one row per completed request attempt.</p><p class="section-description">Newest 60 completed request attempts only. Queue time does not imply unused quota. Hover a bar for timing details.</p><div class="panel chart-panel" id="gantt"></div></section>
-<section class="section"><div class="section-heading"><h2>New generation starts per minute</h2></div><div class="legend"><span><i class="dot" style="background:var(--blue)"></i>New generation starts</span><span><i class="legend-line"></i>Shared HTTP ceiling · all request types</span></div><p class="axes"><strong>X: minutes since this container started.</strong> &nbsp; <strong>Y: new generation requests started per minute.</strong></p><div class="panel chart-panel" id="rate"></div><p class="call-note">Generation only: tokenizer and other HTTP requests also consume the shared quota. This chart does not measure total quota utilization.</p></section>
+<section class="section"><div class="section-heading"><h2>Recent request Gantt</h2><label class="filter" for="window">Time window <select id="window"><option value="300">Last 5 minutes</option><option value="900">Last 15 minutes</option><option value="3600">Last hour</option><option value="0">Total</option></select></label></div><div class="legend"><span><i class="dot" style="background:var(--queue)"></i>Queued · concurrency / key pacing</span><span><i class="dot" style="background:var(--success)"></i>Provider HTTP 200</span><span><i class="dot" style="background:var(--error)"></i>HTTP error</span></div><p class="axes"><strong>X: awake minutes since this container started.</strong> &nbsp; <strong>Y: model / question / stage</strong> — one row per completed request attempt.</p><p class="section-description">Newest 60 completed request attempts only. Queue time does not imply unused quota. Hover a bar for timing details.</p><div class="panel chart-panel" id="gantt"></div></section>
+<section class="section"><div class="section-heading"><h2>New generation starts per minute</h2></div><div class="legend"><span><i class="dot" style="background:var(--blue)"></i>New generation starts</span><span><i class="legend-line"></i>Shared HTTP ceiling · all request types</span></div><p class="axes"><strong>X: awake minutes since this container started.</strong> &nbsp; <strong>Y: new generation requests started per minute.</strong></p><div class="panel chart-panel" id="rate"></div><p class="call-note">Generation only: tokenizer and other HTTP requests also consume the shared quota. This chart does not measure total quota utilization.</p></section>
 <section class="section"><div class="section-heading"><h2>Retries &amp; cooldowns</h2></div><div class="pills" id="retries"></div></section>
 <section class="section"><div class="section-heading"><h2>Recent operational events</h2></div><div class="panel"><table class="event-table"><thead><tr><th>Time · Zurich</th><th>Configuration</th><th>Model</th><th>Event</th><th>State</th></tr></thead><tbody id="events"></tbody></table></div></section>
 <footer class="footer"><p id="foot"></p><p class="privacy-note">Local operational metadata only. No questions, answers, grading content, course text, credentials or raw responses are published.</p></footer>
@@ -192,25 +223,26 @@ $('subtitle').textContent=d.run_id;
 $('run-status').className='status-tag '+(d.container_status==='running'?'running':'');$('run-status').innerHTML='<i class="status-dot"></i>'+esc(d.container_status);
 $('refresh-status').textContent='Updated '+when(d.generated_at)+' Zurich · snapshots every 15s · display refresh 10s';
 if(d.container_status==='running'&&Date.now()-Date.parse(d.generated_at)>60000)$('stale').style.display='block';
+const timingAvailable=d.awake_timing_status!=='unavailable';
 const eta=d.eta_minutes?d.eta_minutes.map(m=>(m/60).toFixed(1)).join('–')+' h':'Not enough evidence yet';
-const cards=[['Active elapsed',mins(d.elapsed_seconds)],['Configurations complete',d.completed_cases+' / '+d.combinations.length],['Graded models · active case',d.models.filter(m=>m.grading==='graded').length+' / '+d.model_count],['Provisional ETA · low confidence',d.completed_cases===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['New successes / min',d.success_per_minute_10min],['Shared HTTP starts / min',d.total_rate_limit]];
+const cards=[['Awake elapsed',timingAvailable?mins(d.elapsed_seconds):'Unavailable'],['Configurations complete',d.completed_cases+' / '+d.combinations.length],['Graded models · active case',d.models.filter(m=>m.grading==='graded').length+' / '+d.model_count],['Provisional ETA · low confidence',d.completed_cases===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['New successes / min',d.success_per_minute_10min],['Shared HTTP starts / min',d.total_rate_limit]];
 $('cards').innerHTML=cards.map(([k,v],i)=>'<div class="card '+(i===3?'eta':'')+'"><div class="card-label">'+esc(k)+'</div><div class="number">'+esc(v)+'</div></div>').join('');
 $('cases').innerHTML=d.combinations.map(c=>{const state=d.cases[c]||'queued';return '<div class="pill '+esc(state)+' '+(c===d.active_case?'active':'')+'"><strong>'+esc(c)+'</strong><span class="case-state">'+esc(state)+'</span></div>';}).join('');
 $('models').innerHTML=d.models.map(m=>'<tr><td class="model-name">'+esc(m.model)+'</td><td class="questions-cell">'+((m.active_questions||[]).map(q=>'<div class="question-chip"><span class="question-id">'+esc(q.question)+'</span><span class="question-detail">'+esc(q.stage)+'<br>'+esc(q.status)+'</span></div>').join('')||'<span class="question-detail">No recorded active call</span>')+'</td><td class="latest-cell">'+(m.latest_question?'<strong>'+esc(m.latest_question.question)+'</strong> · '+esc(m.latest_question.stage)+'<br>'+esc(m.latest_question.status):'—')+'</td>'+[m.reused,m.started,m.success,m.last_status,m.grading].map(v=>'<td class="numeric">'+esc(v)+'</td>').join('')+'</tr>').join('');
 $('retries').innerHTML=Object.entries(d.retry_reasons).map(([k,v])=>'<div class="pill"><strong>'+esc(k)+'</strong><span>'+esc(v)+'</span></div>').join('')+'<div class="pill"><strong>429 cooldowns</strong><span>'+esc(d.cooldowns)+'</span></div>';
 $('events').innerHTML=d.events.slice().reverse().map(e=>'<tr>'+[when(e.time*1000),e.case,e.model||'—',e.event,e.status].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')||'<tr><td colspan="5" class="empty">No operational events recorded yet.</td></tr>';
 try{const saved=localStorage.getItem('harness-monitor-window');$('window').value=['300','900','3600','0'].includes(saved)?saved:'300';}catch(e){$('window').value='300';}
-function gantt(){const span=Number($('window').value),lo=span?Math.max(0,d.elapsed_seconds-span):0,hi=d.elapsed_seconds;
-const rows=d.timeline.filter(r=>r.ended>=lo),left=330,width=1020,x=t=>left+width*(Math.max(lo,Math.min(hi,t))-lo)/Math.max(1,hi-lo);if(!rows.length){$('gantt').innerHTML='<p class="empty">No completed attempts in this window. Queued or in-flight calls appear in Model activity.</p>';return;}let s='<svg role="img" aria-label="Request timing by model, question and stage; horizontal axis is elapsed minutes" viewBox="0 0 1400 '+(60+rows.length*27)+'">';
+function gantt(){if(!timingAvailable){$('gantt').innerHTML='<p class="empty">Verified awake timing is unavailable.</p>';return;}const span=Number($('window').value),lo=span?Math.max(0,d.elapsed_seconds-span):0,hi=d.elapsed_seconds;
+const rows=d.timeline.filter(r=>r.ended>=lo),left=330,width=1020,x=t=>left+width*(Math.max(lo,Math.min(hi,t))-lo)/Math.max(1,hi-lo);if(!rows.length){$('gantt').innerHTML='<p class="empty">No completed attempts in this window. Queued or in-flight calls appear in Model activity.</p>';return;}let s='<svg role="img" aria-label="Request timing by model, question and stage; horizontal axis is awake elapsed minutes" viewBox="0 0 1400 '+(60+rows.length*27)+'">';
 for(let i=0;i<=5;i++){const t=lo+(hi-lo)*i/5,xx=x(t);s+='<path class="chart-grid" d="M'+xx+' 20V'+(rows.length*27+35)+'"/><text x="'+xx+'" y="16" font-size="12">'+(t/60).toFixed(1)+'m</text>';}
 rows.forEach((r,i)=>{let y=35+i*27;const label=r.model.split('/').pop().slice(0,24)+' · '+(r.question||'')+' · '+r.step;const tip=esc(r.model+' | '+(r.question||'')+' | '+r.step+' | queue '+(r.sent-r.queued).toFixed(2)+'s | provider '+(r.ended-r.sent).toFixed(2)+'s | HTTP '+r.status);
 s+='<text class="row-label" x="0" y="'+(y+13)+'" font-size="12">'+esc(label)+'</text>';for(const [a,b,c]of[[r.queued,r.sent,'queue-bar'],[r.sent,r.ended,r.status===200?'success-bar':'error-bar']])s+='<rect x="'+x(a)+'" y="'+y+'" width="'+Math.max(1,x(b)-x(a))+'" height="17" class="'+c+'"><title>'+tip+'</title></rect>';});
 $('gantt').innerHTML=s+'</svg>';}gantt();$('window').onchange=()=>{try{localStorage.setItem('harness-monitor-window',$('window').value);}catch(e){}gantt();};
-let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]=(bins[k]||0)+1;}const lastMinute=Math.floor(d.elapsed_seconds/60),firstMinute=Math.max(0,lastMinute-29),keys=Array.from({length:lastMinute-firstMinute+1},(_,i)=>firstMinute+i),step=1100/keys.length,maxCount=Math.max(d.total_rate_limit,...Object.values(bins),1);let s='<svg role="img" aria-label="New generation requests started per elapsed minute, with shared HTTP rate ceiling" viewBox="0 0 1200 180">';
+let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]=(bins[k]||0)+1;}const lastMinute=Math.floor(d.elapsed_seconds/60),firstMinute=Math.max(0,lastMinute-29),keys=Array.from({length:lastMinute-firstMinute+1},(_,i)=>firstMinute+i),step=1100/keys.length,maxCount=Math.max(d.total_rate_limit,...Object.values(bins),1);let s='<svg role="img" aria-label="New generation requests started per awake minute, with shared HTTP rate ceiling" viewBox="0 0 1200 180">';
 for(let i=0;i<=2;i++){const count=maxCount*i/2,y=135-110*i/2;s+='<text x="3" y="'+(y+4)+'" font-size="12">'+count.toFixed(0)+'</text>';}
 const ceiling=135-110*d.total_rate_limit/maxCount;s+='<path class="ceiling-line" d="M35 '+ceiling+'H1170"><title>Shared ceiling: '+d.total_rate_limit+' HTTP starts/min, including tokenization and other calls</title></path>';
-keys.forEach((k,i)=>{const h=110*Math.min(1,(bins[k]||0)/maxCount),x=40+i*step;s+='<rect x="'+x+'" y="'+(135-h)+'" width="'+Math.max(3,step-4)+'" height="'+h+'" class="generation-bar"><title>Minute '+k+': '+(bins[k]||0)+' generation starts</title></rect><text x="'+x+'" y="155" font-size="12">'+k+'</text>';});$('rate').innerHTML=keys.length?s+'</svg>':'<p class="empty">No new generation starts recorded yet.</p>';
-$('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. ETA is low confidence: a protocol-call proxy using the last 10 minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for tool rounds, retries and grading. It is not a measured completion percentage.';
+keys.forEach((k,i)=>{const h=110*Math.min(1,(bins[k]||0)/maxCount),x=40+i*step;s+='<rect x="'+x+'" y="'+(135-h)+'" width="'+Math.max(3,step-4)+'" height="'+h+'" class="generation-bar"><title>Minute '+k+': '+(bins[k]||0)+' generation starts</title></rect><text x="'+x+'" y="155" font-size="12">'+k+'</text>';});$('rate').innerHTML=timingAvailable?s+'</svg>':'<p class="empty">Verified awake timing is unavailable.</p>';
+$('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. System suspend time is excluded from elapsed time, chart axes and throughput. ETA is low confidence: a protocol-call proxy using the last 10 minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for tool rounds, retries and grading. It is not a measured completion percentage.';
 </script></main></body></html>'''
 
 

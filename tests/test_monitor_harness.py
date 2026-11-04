@@ -1,6 +1,7 @@
 """The local monitor publishes operational metadata, never private payloads."""
 import json
 from pathlib import Path
+from datetime import datetime
 import subprocess
 import tempfile
 import unittest
@@ -47,19 +48,31 @@ class HarnessMonitorTests(unittest.TestCase):
                 '2026-11-04T11:00:07+01:00 | Model completed | role=matrix-calc:solve-0 paper=opaque model=model-a status=success error_category=none',
                 '2026-11-04T11:00:07+01:00 | Model completed | role=matrix-calc:solve-0 paper=opaque model=model-a status=success error_category=none',
                 'unknown event SECRET_KEY'])
-            real=subprocess.run; docker_logs_calls=[]; container_status=['running']
+            real=subprocess.run; docker_logs_calls=[]; container_status=['running']; journal_available=[True]
             def process(cmd,**kwargs):
+                if cmd[0]=='journalctl':
+                    if not journal_available[0]:raise subprocess.CalledProcessError(1,cmd,stderr='SECRET_KEY')
+                    entries=[{'__REALTIME_TIMESTAMP':str(int(datetime.fromisoformat(t).timestamp()*1000000)),'MESSAGE':message}
+                        for t,message in [('2026-11-04T10:05:00+00:00',"Performing sleep operation 'suspend'..."),
+                                          ('2026-11-04T10:15:00+00:00',"System returned from sleep operation 'suspend'.")]]
+                    return subprocess.CompletedProcess(cmd,0,'\n'.join(json.dumps(e) for e in entries),'')
                 if cmd[0]!='docker':return real(cmd,**kwargs)
                 if 'inspect' in cmd:
                     value=[{'State':{'Status':container_status[0],'StartedAt':'2026-11-04T10:00:00Z','Error':'SECRET_KEY'}}]
                     return subprocess.CompletedProcess(cmd,0,json.dumps(value),'')
                 docker_logs_calls.append(1)
                 return subprocess.CompletedProcess(cmd,0,'',log)
-            with patch('subprocess.run',side_effect=process):
+            with patch('subprocess.run',side_effect=process),patch('scripts.monitor_harness.datetime') as clock:
+                clock.now.return_value=datetime.fromisoformat('2026-11-04T10:20:00+00:00')
+                clock.fromisoformat.side_effect=datetime.fromisoformat
                 self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
             self.assertEqual(len(docker_logs_calls),1,'Read the container log once per snapshot.')
             out=repo/'results/diagnostics/invented-monitor'
             data=json.loads((out/'snapshot.json').read_text())
+            self.assertEqual(data['elapsed_seconds'],600)
+            self.assertEqual(data['suspended_seconds'],600)
+            self.assertEqual(data['success_per_minute_10min'],0.1)
+            self.assertEqual(data['generation_starts'],[5])
             self.assertEqual(data['calls']['success'],1)
             self.assertEqual(data['reused_calls'],1)
             self.assertEqual(data['total_rate_limit'],30)
@@ -83,7 +96,7 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual((out/'poppins-latin-semibold.woff2').read_bytes()[:4],b'wOF2')
             self.assertIn('SIL OPEN FONT LICENSE',(out/'Poppins-OFL.txt').read_text())
             self.assertIn('http-equiv="refresh" content="10"',page)
-            self.assertIn('X: minutes since this container started',page)
+            self.assertIn('X: awake minutes since this container started',page)
             self.assertIn('Y: model / question / stage',page)
             self.assertIn('Y: new generation requests started per minute',page)
             for forbidden in ('SECRET_QUESTION','SECRET_ANSWER','SECRET_KEY','PRIVATE_COURSE_NAME','private_source','messages','Total_Assets','a17a1494e-6c74-7840-b74c-d76dce2e74d6'):
@@ -97,6 +110,13 @@ class HarnessMonitorTests(unittest.TestCase):
             sleep.assert_called_once()
             self.assertEqual(json.loads((out/'snapshot.json').read_text())['container_status'],'exited')
             self.assertEqual({p.name for p in out.iterdir()},{'snapshot.json','index.html','poppins-latin.woff2','poppins-latin-semibold.woff2','Poppins-OFL.txt'})
+            journal_available[0]=False
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
+            unavailable=json.loads((out/'snapshot.json').read_text())
+            self.assertEqual(unavailable['awake_timing_status'],'unavailable')
+            self.assertIsNone(unavailable['elapsed_seconds'])
+            self.assertIsNone(unavailable['eta_minutes'])
 
     def test_dashboard_theme_persists_and_rate_chart_keeps_empty_minutes(self):
         from scripts.monitor_harness import PAGE
@@ -144,6 +164,8 @@ page.nodes.window.value='0';page.nodes.window.onchange();assert.match(page.nodes
 page=render();assert.equal(page.nodes.window.value,'0');
 page=render(true);page.nodes['theme-toggle'].onclick();
 assert.equal(page.document.documentElement.dataset.theme,'dark');
+input.sample.awake_timing_status='unavailable';input.sample.elapsed_seconds=null;
+page=render();assert.match(page.nodes.cards.innerHTML,/Unavailable/);assert.match(page.nodes.gantt.innerHTML,/unavailable/);
 console.log('Synthetic theme persistence, blocked storage, zero-minute chart: passed');
 """
         result=subprocess.run(['node','-e',check],input=json.dumps({'scripts':scripts,'sample':sample}),
