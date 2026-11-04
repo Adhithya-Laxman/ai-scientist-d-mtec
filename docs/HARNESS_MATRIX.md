@@ -225,7 +225,7 @@ The host-side watcher is independent of the solver container. It performs no
 inference, never opens response-body files, and publishes only whitelisted
 operational counts and timing metadata. It lowers its CPU priority, reads the
 container log once per snapshot, and decodes at most the newest 60 attempt
-metadata files for the Gantt. The five-minute interval requires no credentials
+metadata files for the Gantt. The 15-second sampling interval requires no credentials
 or extra API quota. `--once` produces a single snapshot instead.
 
 ```bash
@@ -235,9 +235,13 @@ ionice -c 3 .venv/bin/python scripts/monitor_harness.py \
 ```
 
 Open `results/diagnostics/<run-id>-monitor/index.html`. It reloads locally every
-five minutes. The snapshot timestamp and collection duration are visible; stale
+10 seconds; snapshots are sampled every 15 seconds (normally under 30 seconds
+end-to-end while the machine is awake). The snapshot timestamp and collection duration are visible; stale
 snapshots are flagged. If Docker becomes unavailable, the last good page is
-preserved. The watcher exits after publishing the container's terminal state.
+preserved. Each successful refresh atomically replaces the same `snapshot.json`
+and `index.html`; it creates no timestamped snapshot versions. Chart axis labels
+identify elapsed minutes, model/question/stage rows and generation starts/minute.
+The watcher exits after publishing the container's terminal state.
 Stopping the watcher does not stop the solver. The dashboard currently targets
 one paper; `--questions` defaults to 20 and affects only the provisional ETA.
 The model table lists readable active question labels (for example Q2 or Q16.1),

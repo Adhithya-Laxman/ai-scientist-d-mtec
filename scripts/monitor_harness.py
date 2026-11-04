@@ -33,7 +33,7 @@ def _question_activity(directory, config, run_id, active):
     if cache_key not in _COMPONENTS:
         value=_read(path);role=value.get('strategy','');variant,_,step=role.rpartition(':')
         item=None
-        if variant=='matrix-'+active.replace('+','-') and value.get('models') and value.get('documents'):
+        if variant.split('+',1)[0]=='matrix-'+active.replace('+','-') and value.get('models') and value.get('documents'):
             model=value['models'][0]['key'];packet=value['documents'][0]['fingerprint']
             for job in config['jobs']:
                 child='matrix-'+fingerprint([run_id,(active,job['parent'],job['paper_id'])])[:48]
@@ -161,7 +161,7 @@ def snapshot(repo, run_id, container, questions):
         'collection_seconds':round(time.monotonic()-began,3)}
 
 
-PAGE='''<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="300">
+PAGE='''<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="10">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Paper-1 live harness monitor</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{font:15px system-ui;margin:0;background:#0d1421;color:#e5edf8}
@@ -180,16 +180,16 @@ svg{width:100%;min-width:900px}select{padding:7px;background:#172337;color:inher
 <p>Each question follows its own dependencies. Independent model/question branches overlap. API call counts are not completed question counts.</p>
 <h2>Recent request Gantt <select id="window"><option value="600">Last 10 minutes</option><option value="1800">Last 30 minutes</option><option value="0">Whole elapsed interval</option></select></h2>
 <div class="legend"><span><i class="dot" style="background:#687c96"></i>Queued: concurrency/key pacing</span><span><i class="dot" style="background:#48c7b0"></i>Provider HTTP 200</span><span><i class="dot" style="background:#ed8179"></i>HTTP error</span></div>
-<p>Newest 60 completed request attempts only. Gray queue time does not imply unused quota. Hover a bar for timing details.</p><div class="panel" id="gantt"></div>
-<h2>New generation starts per minute</h2><div class="panel" id="rate"></div><p>Generation only: tokenizer and other HTTP requests also consume the shared quota. This chart does not measure total quota utilization.</p>
+<p><strong>X: minutes since this container started.</strong> <strong>Y: model / question / stage</strong> — one row per completed request attempt.</p><p>Newest 60 completed request attempts only. Gray queue time does not imply unused quota. Hover a bar for timing details.</p><div class="panel" id="gantt"></div>
+<h2>New generation starts per minute</h2><p><strong>X: minutes since this container started.</strong> <strong>Y: new generation requests started per minute.</strong> Blue bars count generation calls; the dashed line marks the shared HTTP ceiling, which also includes other request types.</p><div class="panel" id="rate"></div><p>Generation only: tokenizer and other HTTP requests also consume the shared quota. This chart does not measure total quota utilization.</p>
 <h2>Model activity</h2><p>Question labels come from fixed task headers only. Several questions may be active per model. Queued calls and replies are distinguished; a finished call does not mean a finished question. Preparation before a call is recorded is not visible here.</p><div class="panel"><table><thead><tr><th>Model</th><th>Active questions</th><th>Latest question activity</th><th>Reused calls</th><th>New starts</th><th>New successful calls</th><th>Latest state</th><th>Latest grading</th></tr></thead><tbody id="models"></tbody></table></div>
 <h2>Retries</h2><div class="pills" id="retries"></div><h2>Recent operational events</h2><div class="panel"><table><tbody id="events"></tbody></table></div>
 <p id="foot"></p><p>Local operational metadata only. No questions, answers, grading content, course text, credentials or raw responses are published.</p>
 <script id="data" type="application/json">__DATA__</script><script>
 const d=JSON.parse(document.getElementById('data').textContent),$=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const when=t=>new Date(t).toLocaleString('en-GB',{timeZone:'Europe/Zurich'}),mins=s=>Math.floor(s/60)+'m '+Math.floor(s%60)+'s';
-$('subtitle').textContent=d.run_id+' · '+d.container_status+' · snapshot '+when(d.generated_at)+' Zurich · auto-refresh every 5 minutes';
-if(d.container_status==='running'&&Date.now()-Date.parse(d.generated_at)>660000)$('stale').style.display='block';
+$('subtitle').textContent=d.run_id+' · '+d.container_status+' · snapshot '+when(d.generated_at)+' Zurich · display refresh 10s · snapshots every 15s';
+if(d.container_status==='running'&&Date.now()-Date.parse(d.generated_at)>60000)$('stale').style.display='block';
 const eta=d.eta_minutes?d.eta_minutes.map(m=>(m/60).toFixed(1)).join('–')+' h':'Not enough evidence yet';
 const cards=[['Active elapsed',mins(d.elapsed_seconds)],['Cases complete',d.completed_cases+' / '+d.combinations.length],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['Graded models (active case)',d.models.filter(m=>m.grading==='graded').length+' / '+d.model_count],['New successes / min',d.success_per_minute_10min],['Shared HTTP limit',d.total_rate_limit+' / min'],['Provisional ETA',d.completed_cases===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta]];
 $('cards').innerHTML=cards.map(([k,v])=>'<div class="card">'+esc(k)+'<div class="number">'+esc(v)+'</div></div>').join('');
@@ -203,8 +203,10 @@ for(let i=0;i<=5;i++){const t=lo+(hi-lo)*i/5,xx=x(t);s+='<path d="M'+xx+' 20V'+(
 rows.forEach((r,i)=>{let y=35+i*27;const label=r.model.split('/').pop().slice(0,33)+' · '+(r.question||'')+' · '+r.step;const tip=esc(r.model+' | '+(r.question||'')+' | '+r.step+' | queue '+(r.sent-r.queued).toFixed(2)+'s | provider '+(r.ended-r.sent).toFixed(2)+'s | HTTP '+r.status);
 s+='<text x="0" y="'+(y+13)+'" fill="#cbd8e8" font-size="12">'+esc(label)+'</text>';for(const [a,b,c]of[[r.queued,r.sent,'#687c96'],[r.sent,r.ended,r.status===200?'#48c7b0':'#ed8179']])s+='<rect x="'+x(a)+'" y="'+y+'" width="'+Math.max(1,x(b)-x(a))+'" height="17" fill="'+c+'"><title>'+tip+'</title></rect>';});
 $('gantt').innerHTML=s+'</svg>';}gantt();$('window').onchange=gantt;
-let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]=(bins[k]||0)+1;}const keys=Object.keys(bins).map(Number).slice(-30),step=keys.length?1100/keys.length:30;let s='<svg viewBox="0 0 1200 180">';
-keys.forEach((k,i)=>{const h=110*Math.min(1,bins[k]/Math.max(d.total_rate_limit,bins[k])),x=40+i*step;s+='<rect x="'+x+'" y="'+(135-h)+'" width="'+Math.max(3,step-4)+'" height="'+h+'" fill="#7fa7e3"><title>Minute '+k+': '+bins[k]+' generation starts</title></rect><text x="'+x+'" y="155" fill="#a9bbd1" font-size="12">'+k+'</text>';});$('rate').innerHTML=s+'</svg>';
+let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]=(bins[k]||0)+1;}const keys=Object.keys(bins).map(Number).sort((a,b)=>a-b).slice(-30),step=keys.length?1100/keys.length:30,maxCount=Math.max(d.total_rate_limit,...Object.values(bins),1);let s='<svg viewBox="0 0 1200 180">';
+for(let i=0;i<=2;i++){const count=maxCount*i/2,y=135-110*i/2;s+='<text x="3" y="'+(y+4)+'" fill="#a9bbd1" font-size="12">'+count.toFixed(0)+'</text>';}
+const ceiling=135-110*d.total_rate_limit/maxCount;s+='<path d="M35 '+ceiling+'H1170" stroke="#ffcc85" stroke-dasharray="5 5"><title>Shared ceiling: '+d.total_rate_limit+' HTTP starts/min, including tokenization and other calls</title></path>';
+keys.forEach((k,i)=>{const h=110*Math.min(1,bins[k]/maxCount),x=40+i*step;s+='<rect x="'+x+'" y="'+(135-h)+'" width="'+Math.max(3,step-4)+'" height="'+h+'" fill="#7fa7e3"><title>Minute '+k+': '+bins[k]+' generation starts</title></rect><text x="'+x+'" y="155" fill="#a9bbd1" font-size="12">'+k+'</text>';});$('rate').innerHTML=s+'</svg>';
 $('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. ETA is low confidence: a protocol-call proxy using the last 10 minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for tool rounds, retries and grading. It is not a measured completion percentage.';
 </script></main></html>'''
 
@@ -215,7 +217,7 @@ def main(argv=None):
     parser.add_argument('--run-id',required=True)
     parser.add_argument('--container',required=True)
     parser.add_argument('--questions',type=int,default=20,help='Question units per paper, used only for provisional ETA')
-    parser.add_argument('--once',action='store_true',help='Write one snapshot instead of watching every five minutes')
+    parser.add_argument('--once',action='store_true',help='Write one snapshot instead of watching every 15 seconds')
     args=parser.parse_args(argv)
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}',args.run_id) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]+',args.container) or args.questions<=0:
         parser.error('Use valid run/container identifiers and a positive question count.')
@@ -234,6 +236,6 @@ def main(argv=None):
         except (OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
             print(f'Monitor snapshot failed | category={type(error).__name__}; previous snapshot preserved.',file=sys.stderr,flush=True)
             if args.once:return 1
-        time.sleep(300)
+        time.sleep(15)
 
 if __name__=='__main__':raise SystemExit(main())

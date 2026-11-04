@@ -25,13 +25,14 @@ class HarnessMonitorTests(unittest.TestCase):
             (component/'attempts/job/1.response.json').write_text('SECRET_ANSWER_NEVER_READ')
             from ai_scientist.storage import fingerprint
             def call(qid, step, events):
-                role='matrix-calc:'+step
+                variant='matrix-calc+course-rag-v2'
+                role=variant+':'+step
                 header='Transfer the draft solution for question ' if step=='format' else 'Solve ONLY question '
                 prompt='[TASK:harness-solve]\n'+header+qid+' (type: numeric) of the supplied question paper pages,\nSECRET_QUESTION'
                 cfg={'strategy':role,'prompt':prompt,'models':[{'key':'model-a'}],
                      'documents':[{'fingerprint':'packet'}]}
                 child='matrix-'+fingerprint(['invented',('calc','base','opaque')])[:48]
-                name='pipe-'+fingerprint({'pipeline':child,'paper':'opaque','harness':'matrix-calc',
+                name='pipe-'+fingerprint({'pipeline':child,'paper':'opaque','harness':variant,
                     'role':role,'model':'model-a','input':'packet','prompt':prompt})[:64]
                 folder=repo/'results'/name;folder.mkdir()
                 (folder/'config.json').write_text(json.dumps(cfg))
@@ -46,11 +47,11 @@ class HarnessMonitorTests(unittest.TestCase):
                 '2026-11-04T11:00:07+01:00 | Model completed | role=matrix-calc:solve-0 paper=opaque model=model-a status=success error_category=none',
                 '2026-11-04T11:00:07+01:00 | Model completed | role=matrix-calc:solve-0 paper=opaque model=model-a status=success error_category=none',
                 'unknown event SECRET_KEY'])
-            real=subprocess.run; docker_logs_calls=[]
+            real=subprocess.run; docker_logs_calls=[]; container_status=['running']
             def process(cmd,**kwargs):
                 if cmd[0]!='docker':return real(cmd,**kwargs)
                 if 'inspect' in cmd:
-                    value=[{'State':{'Status':'running','StartedAt':'2026-11-04T10:00:00Z','Error':'SECRET_KEY'}}]
+                    value=[{'State':{'Status':container_status[0],'StartedAt':'2026-11-04T10:00:00Z','Error':'SECRET_KEY'}}]
                     return subprocess.CompletedProcess(cmd,0,json.dumps(value),'')
                 docker_logs_calls.append(1)
                 return subprocess.CompletedProcess(cmd,0,'',log)
@@ -71,10 +72,21 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual(row['latest_question']['question'],'Q3')
             page=(out/'index.html').read_text()
             self.assertIn('Active questions',page)
-            self.assertIn('http-equiv="refresh"',page)
+            self.assertIn('http-equiv="refresh" content="10"',page)
+            self.assertIn('X: minutes since this container started',page)
+            self.assertIn('Y: model / question / stage',page)
+            self.assertIn('Y: new generation requests started per minute',page)
             for forbidden in ('SECRET_QUESTION','SECRET_ANSWER','SECRET_KEY','PRIVATE_COURSE_NAME','private_source','messages','Total_Assets','a17a1494e-6c74-7840-b74c-d76dce2e74d6'):
                 self.assertNotIn(forbidden,page)
                 self.assertNotIn(forbidden,(out/'snapshot.json').read_text())
+            def advance(seconds):
+                self.assertLessEqual(seconds,15)
+                container_status[0]='exited'
+            with patch('subprocess.run',side_effect=process),patch('os.nice'),patch('time.sleep',side_effect=advance) as sleep:
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented']),0)
+            sleep.assert_called_once()
+            self.assertEqual(json.loads((out/'snapshot.json').read_text())['container_status'],'exited')
+            self.assertEqual({p.name for p in out.iterdir()},{'snapshot.json','index.html'})
 
     def test_docker_failure_preserves_the_previous_snapshot_and_hides_stderr(self):
         from scripts.monitor_harness import main
