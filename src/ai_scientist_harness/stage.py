@@ -10,6 +10,7 @@ record + state in the same form as ``batching.recover_batches``, so the existing
 
 from dataclasses import replace
 import json
+import asyncio
 import re
 from time import perf_counter
 
@@ -38,6 +39,13 @@ def _part(repo, run_id):
 async def _question_map(pipeline, source, paper_dir, prepared, question, ids):
     path = paper_dir / "question_map.json"
     count = len(prepared["page_texts"]["questions"])
+    recovery=getattr(pipeline,'recovery',None)
+    if not path.exists() and recovery:
+        saved=recovery.question_map(paper_dir.name)
+        if saved is not None:
+            _map(saved,ids,count)
+            _checkpoint(pipeline.repo,path,{k:v for k,v in saved.items() if k!='fingerprint'})
+            logger.info('Question map reused | paper=%s',paper_dir.name)
     if path.exists():
         return _map(_checkpoint(pipeline.repo, path), ids, count)
     try:
@@ -52,6 +60,15 @@ async def _question_map(pipeline, source, paper_dir, prepared, question, ids):
 
 
 async def _retrieval_queries(pipeline, source, question, ids):
+    locks=getattr(pipeline.execution,'_retrieval_query_locks',None)
+    if locks is None:
+        locks=pipeline.execution._retrieval_query_locks={}
+    key=fingerprint([question.fingerprint,sorted(ids)])
+    async with locks.setdefault(key,asyncio.Lock()):
+        return await _extract_retrieval_queries(pipeline,source,question,ids)
+
+
+async def _extract_retrieval_queries(pipeline, source, question, ids):
     """Extract target-question queries once from questions alone, never from the guide."""
     path = pipeline.repo / "data/rag/queries" / (fingerprint([question.fingerprint, sorted(ids), "literal-queries-v1"]) + ".json")
     require_private(pipeline.repo, [path])
@@ -144,12 +161,9 @@ class _Calls:
             recovery = getattr(self.pipeline, 'recovery', None)
             reused = None
             if recovery:
-                old_id = 'pipe-' + fingerprint({'pipeline': recovery.parent, 'paper': self.paper_dir.name,
-                    'harness': self.variant.name, 'role': role, 'model': self.model,
-                    'input': paper.fingerprint, 'prompt': prompt})[:64]
-                reused = recovery.fetch(old_id, self.source, paper, self.model, role, prompt)
+                reused = recovery.find(self.source,paper,self.model,role,prompt,self.paper_dir.name,self.variant.name)
             if reused:
-                record, state = reused
+                old_id, record, state = reused
                 part = _part(self.pipeline.repo, old_id)
                 self.adaptations.append('reused_verified_pre_repair_call')
                 logger.info('Harness call reused | model=%s role=%s', self.model, role)
@@ -225,7 +239,7 @@ class _Calls:
         return text
 
 
-async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None):
+async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None, on_model_ready=None):
     """Run the harness for every pipeline model on one paper; returns a grade()-ready checkpoint."""
     checkpoint = paper_dir / "harness.json"
     if checkpoint.exists():
@@ -273,10 +287,24 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))
     prepared_at = perf_counter()
-    results = await run_jobs(jobs, lambda job: calls[(job["model"], job["qid"])], variant,
-                             prepare_modules=bool(modules), max_concurrency=pipeline.execution.options.concurrency)
-    finished = perf_counter()
-    result = _merge(pipeline, paper_dir, variant, guide, results, calls, mapping is None)
+    received={model:[] for model in pipeline.models}
+    store=_aggregation(pipeline,paper_dir,variant,guide,calls)
+    async def completed_unit(item):
+        items=received[item['model']];items.append(item)
+        logger.info('Harness question unit completed | model=%s unit=%s status=%s',item['model'],
+                    fingerprint(item['qid'])[:12],'answered' if item['answer'] else 'unanswered')
+        if len(items)==len(ids) and on_model_ready is not None:
+            items.sort(key=lambda result:result['index'])
+            part=_merge(pipeline,paper_dir,variant,guide,items,calls,mapping is None,store=store,publish=False)
+            on_model_ready(item['model'],part)
+    try:
+        results = await run_jobs(jobs, lambda job: calls[(job["model"], job["qid"])], variant,
+                                 prepare_modules=bool(modules), max_concurrency=pipeline.execution.options.concurrency,
+                                 on_result=completed_unit)
+        finished = perf_counter()
+        result = _merge(pipeline, paper_dir, variant, guide, results, calls, mapping is None,store=store)
+    finally:
+        store.close()
     write_json(paper_dir / "harness_timing.json", {"retrieval_preparation_seconds": prepared_at - started,
         "solver_graph_seconds": finished - prepared_at, "models": len(pipeline.models), "questions": len(ids)})
     return result
@@ -298,19 +326,27 @@ def _final_record(item):
             "revisions": item.get("revisions", 0), "salvaged": item.get("salvaged", False)}
 
 
-def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
+def _aggregation(pipeline,paper_dir,variant,guide,calls):
+    run_id="pipe-"+fingerprint([pipeline.directory.name,paper_dir.name,variant.name,"harness-aggregation"])[:64]
+    config={"derived":"langgraph_harness","variant":variant.name,"paper":paper_dir.name,
+            "models":pipeline.models,"questions":[q['id'] for q in guide['questions']],
+            "guide":guide['fingerprint']}
+    descriptors=[module.descriptor for module in next(iter(calls.values())).modules]
+    if descriptors:config.update(modules=descriptors,module_plan_id=fingerprint(descriptors))
+    return RunStore(pipeline.repo,run_id,config,resume=(pipeline.repo/'results'/run_id).exists())
+
+
+def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context, *, store=None, publish=True):
     visual = {q["id"]: q["visual_dependency"] for q in guide["questions"]}
     by_model = {}
     for result in results:
         by_model.setdefault(result["model"], []).append(result)
     components = {model: [part for result in items for part in calls[(model, result["qid"])].parts]
                   for model, items in by_model.items()}
-    run_id = "pipe-" + fingerprint([pipeline.directory.name, paper_dir.name, variant.name, "harness-aggregation"])[:64]
-    config = {"derived": "langgraph_harness", "variant": variant.name, "paper": paper_dir.name, "components": components}
-    descriptors = [module.descriptor for module in next(iter(calls.values())).modules]
-    if descriptors:
-        config.update(modules=descriptors, module_plan_id=fingerprint(descriptors))
-    store = RunStore(pipeline.repo, run_id, config, resume=(pipeline.repo / "results" / run_id).exists())
+    owned=store is None
+    store=store or _aggregation(pipeline,paper_dir,variant,guide,calls)
+    run_id=store.run_id
+    descriptors=[module.descriptor for module in next(iter(calls.values())).modules]
     final = {"variant": variant.name, "models": {}}
     trace = {"variant": variant.name, "question_map": "full_paper_context" if full_context else "mapped_pages", "models": {}}
     try:
@@ -366,9 +402,13 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
                 state["effective_settings"].update(modules=descriptors, module_plan_id=fingerprint(descriptors))
             state_path = store.directory / "states" / (merged["job_id"] + ".json")
             require_private(pipeline.repo, [state_path])
-            write_json(state_path, state)
-            if merged["job_id"] not in store.records:
-                store.save(merged)
+            existing=store.records.get(merged['job_id'])
+            if existing is not None and fingerprint(existing)!=fingerprint(merged):
+                raise PipelineError('A completed model aggregate changed; preserved results were not overwritten.')
+            if state_path.exists() and fingerprint(read_json(state_path))!=fingerprint(state):
+                raise PipelineError('A completed model aggregate state changed; preserved results were not overwritten.')
+            if not state_path.exists():write_json(state_path,state)
+            if existing is None:store.save(merged)
             trace["models"][model] = [{"question_id": item["qid"], "answered": bool(item["answer"]),
                                        "error_category": item["error_category"], "calc_rounds": item["calc_rounds"],
                                        "calc_results": item["calc_results"], "steps": item["steps"],
@@ -387,7 +427,9 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             logger.info("Harness model completed | paper=%s model=%s status=%s calls=%s", paper_dir.name,
                         model, merged["status"], len(records))
     finally:
-        store.close()
+        if owned:store.close()
+    part={**_part(pipeline.repo,run_id),"submission_order":list(pipeline.models)}
+    if not publish:return part
     trace_path = paper_dir / "harness_trace.json"
     require_private(pipeline.repo, [trace_path])
     write_json(trace_path, trace)
@@ -395,4 +437,4 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
         final_path = paper_dir / "harness_final.json"
         require_private(pipeline.repo, [final_path])
         write_json(final_path, final)
-    return _checkpoint(pipeline.repo, paper_dir / "harness.json", _part(pipeline.repo, run_id))
+    return _checkpoint(pipeline.repo, paper_dir / "harness.json", part)

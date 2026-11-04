@@ -1,6 +1,7 @@
 """Synthetic course preparation and frozen retrieval through public interfaces."""
 
 import json
+import asyncio
 from pathlib import Path
 import subprocess
 import tempfile
@@ -238,6 +239,24 @@ class HybridRagTests(unittest.IsolatedAsyncioTestCase):
             again = HybridCourseRAG(self.repo, {"index": str(self.index.relative_to(self.repo))})
             await again.prepare([job], execution, vectors=vectors)
         self.assertEqual(len(self.requests), before)
+
+    async def test_concurrent_conditions_share_one_evidence_preparation(self):
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index
+        requests=[]
+        async def handler(request):
+            requests.append(request.url.path)
+            await asyncio.sleep(0)
+            return self.handler(request)
+        paper=PreparedPaper('invented','markdown','Invented question',(),'invented-paper',())
+        job={'course':'Invented','qid':'Q1','paper':paper,'query':'Invented query'}
+        async with Execution('invented',transport=httpx.MockTransport(handler),sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333',transport=httpx.MockTransport(handler)) as vectors:
+            await prepare_index(self.repo,self.sources,self.index,execution,vectors=vectors)
+            requests.clear()
+            modules=[HybridCourseRAG(self.repo,{'index':str(self.index.relative_to(self.repo))}) for _ in range(2)]
+            await asyncio.gather(*(m.prepare([job],execution,vectors=vectors) for m in modules))
+            self.assertEqual(requests.count('/v1/rerank'),1)
+            self.assertEqual(modules[0].evidence,modules[1].evidence)
 
     async def test_image_only_slide_is_embedded_once_and_retrievable_from_a_text_query(self):
         from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index

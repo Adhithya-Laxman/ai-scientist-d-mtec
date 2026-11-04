@@ -16,13 +16,87 @@ class RecoveryCalls:
         old=read_json(path)
         if {k:v for k,v in old.items() if k not in {'code','recovery'}} != {k:v for k,v in expected.items() if k not in {'code','recovery'}}:
             raise PipelineError('Recovery requires unchanged papers, references, models, modules and execution settings.')
-        self.old_code=old['code']
         self.expected_execution=expected['execution']
-        self.descriptor={'run_id':parent,'config_sha256':file_hash(path),'code':self.old_code}
+        self.descriptor={'run_id':parent,'config_sha256':file_hash(path),'code':old['code']}
+        self.origins=[]
+        seen=set()
+        while True:
+            if parent in seen:
+                raise PipelineError('Recovery ancestry contains a cycle.')
+            seen.add(parent)
+            self.origins.append((parent,old['code']))
+            link=old.get('recovery')
+            if not link:break
+            parent=link['run_id']
+            path=repo/'results/pipelines'/parent/'config.json'
+            require_private(repo,[path])
+            if file_hash(path)!=link['config_sha256']:
+                raise PipelineError('A recovery ancestor configuration changed.')
+            old=read_json(path)
+            if old['code']!=link['code'] or {k:v for k,v in old.items() if k not in {'code','recovery'}} != {k:v for k,v in expected.items() if k not in {'code','recovery'}}:
+                raise PipelineError('A recovery ancestor no longer matches the frozen experiment.')
         self.manifest=directory/'reused_calls.json'
         self.reused=read_json(self.manifest) if self.manifest.exists() else {}
 
-    def fetch(self, run_id, source, paper, model_key, role, prompt):
+    def find(self, source, paper, model_key, role, prompt, paper_id, variant):
+        for parent, code in self.origins:
+            run_id='pipe-'+fingerprint({'pipeline':parent,'paper':paper_id,'harness':variant,
+                'role':role,'model':model_key,'input':paper.fingerprint,'prompt':prompt})[:64]
+            result=self.fetch(run_id,source,paper,model_key,role,prompt,code)
+            if result:return run_id,*result
+        return None
+
+    def question_map(self, paper_id):
+        from ai_scientist.pipeline import _checkpoint
+        for parent,_ in self.origins:
+            path=self.repo/'results/pipelines'/parent/'papers'/paper_id/'question_map.json'
+            require_private(self.repo,[path])
+            if not path.exists():continue
+            value=_checkpoint(self.repo,path)
+            key='question-map:'+str(path.relative_to(self.repo))
+            hashes={str(path.relative_to(self.repo)):file_hash(path)}
+            if key in self.reused and self.reused[key]!=hashes:
+                raise PipelineError('A preserved recovery question map changed.')
+            self.reused[key]=hashes;write_json(self.manifest,self.reused)
+            return value
+        return None
+
+    def grade(self, paper_id, variant, model_key, record, guide, judge):
+        from ai_scientist.pipeline import _checkpoint
+        def answers(value):
+            return {k:v for k,v in value.items() if k not in {'run_id','job_id'}}
+        for parent, _ in self.origins:
+            pipeline=self.repo/'results/pipelines'/parent
+            config=read_json(pipeline/'config.json')
+            aggregate='pipe-'+fingerprint([parent,paper_id,variant,'harness-aggregation'])[:64]
+            candidate=self.repo/'results'/aggregate/'jobs'/(fingerprint([aggregate,model_key])+'.json')
+            aggregate_config=self.repo/'results'/aggregate/'config.json'
+            require_private(self.repo,[aggregate_config])
+            if not aggregate_config.exists() or not candidate.exists():continue
+            ordering=read_json(aggregate_config).get('models')
+            if ordering is not None:
+                ordinal=ordering.index(model_key)+1
+            else:
+                # Legacy aggregations assigned anonymous IDs in sorted job-hash order.
+                ordinal=sorted(candidate.parent.glob('*.json')).index(candidate)+1
+            stem=f"Exam{ordinal:06d}"
+            path=pipeline/'papers'/paper_id/'grades'/(stem+'.json')
+            require_private(self.repo,[candidate,path])
+            if not candidate.exists() or not path.exists():continue
+            old=read_json(candidate);saved=_checkpoint(self.repo,path)
+            if saved['identity']!=fingerprint([old,guide,judge]):
+                raise PipelineError('A recovery grade no longer matches its answers or rules.')
+            if not saved['result'] or answers(old)!=answers(record):continue
+            hashes={str(p.relative_to(self.repo)):file_hash(p) for p in (candidate,path,pipeline/'config.json')}
+            key='grade:'+str(path.relative_to(self.repo))
+            if key in self.reused and self.reused[key]!=hashes:
+                raise PipelineError('A preserved recovery grade changed.')
+            self.reused[key]=hashes;write_json(self.manifest,self.reused)
+            return {**{k:v for k,v in saved.items() if k!='fingerprint'},
+                    'identity':fingerprint([record,guide,judge]),'recovered_from':hashes}
+        return None
+
+    def fetch(self, run_id, source, paper, model_key, role, prompt, code):
         folder=self.repo/'results'/run_id;path=folder/'config.json'
         require_private(self.repo,[path])
         if not path.exists():return None
@@ -33,7 +107,7 @@ class RecoveryCalls:
                 or fingerprint(old['models'])!=fingerprint([asdict(model.MODEL)])
                 or old['execution']!=self.expected_execution):
             raise PipelineError('A recovery call no longer matches its input, model or prompt.')
-        if old['code']['runner']!=self.old_code['ai_scientist/runner.py']:
+        if old['code']['runner']!=code['ai_scientist/runner.py']:
             raise PipelineError('A recovery call belongs to a different source revision.')
         for name, expected_hash in self.reused.get(run_id, {}).items():
             frozen=self.repo/name;require_private(self.repo,[frozen])

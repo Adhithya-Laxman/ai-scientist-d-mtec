@@ -9,6 +9,7 @@ hash-checked), the same judge and toolkit. Only answers are produced anew, so
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import replace
+import asyncio
 import csv
 import fcntl
 import json
@@ -234,9 +235,23 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                 prepared = _checkpoint(repo, paper_dir / "preprocessed.json")
                 pipeline.check_guide(paper_dir, prepared)
                 phase = perf_counter()
-                solved = await solve_paper(pipeline, source, paper_dir, prepared, variant, modules=modules,
-                                           module_resources=module_resources)
-                measurement["solving_wall_seconds"] = perf_counter() - phase
+                grading_tasks=[]
+                grading_started=None
+                def model_ready(model,part):
+                    nonlocal grading_started
+                    if grading_started is None:grading_started=perf_counter()
+                    grading_tasks.append(asyncio.create_task(pipeline.grade(source,paper_dir,prepared,part,
+                        model_key=model,finalize=False)))
+                try:
+                    solved = await solve_paper(pipeline, source, paper_dir, prepared, variant, modules=modules,
+                        module_resources=module_resources,on_model_ready=None if solve_only else model_ready)
+                    measurement["solving_wall_seconds"] = perf_counter() - phase
+                    await asyncio.gather(*grading_tasks)
+                finally:
+                    for task in grading_tasks:
+                        if not task.done():task.cancel()
+                    await asyncio.gather(*grading_tasks,return_exceptions=True)
+                measurement["solving_and_streaming_grading_wall_seconds"] = perf_counter() - phase
                 if (paper_dir / "harness_timing.json").exists():
                     measurement.update(read_json(paper_dir / "harness_timing.json"))
                 phase = perf_counter()
@@ -247,7 +262,9 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                     logger.info("Paper step completed | paper=%s/%s id=%s step=harness status=solved", position, len(chosen), paper_id)
                     continue
                 graded = await pipeline.grade(source, paper_dir, prepared, solved)
-                measurement["grading_wall_seconds"] = perf_counter() - phase
+                measurement["grading_finalize_wall_seconds"] = perf_counter() - phase
+                measurement["grading_wall_seconds"] = perf_counter() - (grading_started or phase)
+                measurement["solving_grading_overlap"] = grading_started is not None
                 scores[paper_id] = graded["scores"]
                 if any(row["grading_status"] != "graded" or row["solver_status"] != "success" for row in graded["scores"]):
                     status = "partial"

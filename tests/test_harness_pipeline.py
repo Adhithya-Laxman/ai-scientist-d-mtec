@@ -237,6 +237,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(web_requests)
         self.assertTrue((directory / 'report.html').is_file())
         self.assertTrue((directory / 'tree.json').is_file())
+        self.assertEqual(self.roles.count('TASK:retrieval-queries'),1)
         old_solver_calls = len(self.harness_texts)
         async with self.execution(api) as execution, \
                 httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(vector)) as vectors:
@@ -265,18 +266,165 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         for text in self.harness_texts:
             self.assertNotIn('REFERENCE_SECRET', text)
 
+    async def test_matrix_starts_independent_condition_while_another_waits(self):
+        from ai_scientist_harness.matrix import execute_matrix
+        await self.baseline()
+        slow_started,other_started,release=asyncio.Event(),asyncio.Event(),asyncio.Event()
+        async def handler(request):
+            body=json.loads(request.content);content=body['messages'][0]['content']
+            text=content if isinstance(content,str) else next(p['text'] for p in content if p['type']=='text')
+            if text.startswith('[TASK:harness-solve]'):
+                if '```calc' in text and '```search' not in text:
+                    slow_started.set();await release.wait()
+                if '```search' in text:other_started.set()
+            return self.handler(request)
+        async with self.execution(handler) as execution:
+            task=asyncio.create_task(execute_matrix(self.repo,'overlapping-cases',['base'],execution=execution,
+                toolkit=self.toolkit,combinations=['calc','web'],papers=[1],models=['qwen3.8-27b'],
+                input_counter=lambda *args:100))
+            try:
+                await asyncio.wait_for(slow_started.wait(),timeout=3)
+                await asyncio.wait_for(other_started.wait(),timeout=3)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set();directory,states=await task
+        self.assertEqual([s['combination'] for s in states],['calc','web'])
+        self.assertEqual([s['status'] for s in states],['complete','complete'])
+
     async def test_recovery_reuses_matching_successful_calls_without_changing_old_run(self):
         from ai_scientist.storage import file_hash
         await self.baseline()
-        old,_,_=await self.harness('before-budget-fix',solve_only=True)
+        old,_,_=await self.harness('before-budget-fix')
         hashes={str(p.relative_to(self.repo)):file_hash(p) for p in (self.repo/'results').rglob('*') if p.is_file()}
         before=len(self.harness_texts)
+        judges=self.roles.count('TASK:judge')
+        maps=self.roles.count('TASK:question-map')
         directory,status,_=await self.harness('after-budget-fix',recover_from='before-budget-fix')
         self.assertEqual(len(self.harness_texts),before)
         self.assertEqual([v['status'] for v in status.values()],['complete'])
         self.assertEqual({r['grading_status'] for r in self.scores(directory)},{'graded'})
         self.assertTrue(json.loads((directory/'config.json').read_text())['recovery'])
+        self.assertEqual(self.roles.count('TASK:judge'),judges)
+        self.assertEqual(self.roles.count('TASK:question-map'),maps)
         for name,digest in hashes.items():self.assertEqual(file_hash(self.repo/name),digest)
+        recovered_again,status,_=await self.harness('after-scheduling-fix',recover_from='after-budget-fix')
+        self.assertEqual(len(self.harness_texts),before)
+        self.assertEqual([v['status'] for v in status.values()],['complete'])
+        for name,digest in hashes.items():self.assertEqual(file_hash(self.repo/name),digest)
+        ancestor=old/'config.json';value=json.loads(ancestor.read_text());value['code']={}
+        ancestor.write_text(json.dumps(value))
+        with self.assertRaisesRegex(PipelineError,'ancestor configuration'):
+            await self.harness('invalid-ancestry',recover_from='after-scheduling-fix')
+
+    async def test_recovery_preserves_legacy_hash_ordered_grades(self):
+        from ai_scientist.storage import read_json, write_json, fingerprint
+        await self.baseline()
+        old,_,_=await self.harness('legacy-order')
+        paper=next((old/'papers').iterdir());part=read_json(paper/'harness.json')
+        aggregate=self.repo/'results'/part['run_id']
+        config=read_json(aggregate/'config.json');config.pop('models')
+        write_json(aggregate/'config.json',config)
+        records=[read_json(aggregate/'jobs'/name) for name in part['records']]
+        saved={model:read_json(paper/'grades'/f'Exam{i:06d}.json')
+               for i,model in enumerate(part.pop('submission_order'),1)}
+        self.assertNotEqual([r['model_key'] for r in records],list(saved),'Fixture must exercise a different legacy order')
+        for i,record in enumerate(records,1):write_json(paper/'grades'/f'Exam{i:06d}.json',saved[record['model_key']])
+        part.pop('fingerprint');part['fingerprint']=fingerprint(part);write_json(paper/'harness.json',part)
+        judges=self.roles.count('TASK:judge')
+        _,status,_=await self.harness('legacy-order-recovered',recover_from='legacy-order')
+        self.assertEqual([v['status'] for v in status.values()],['complete'])
+        self.assertEqual(self.roles.count('TASK:judge'),judges)
+        # A legacy aggregation interrupted between model writes has no record for this model.
+        for name in part['records']:(aggregate/'jobs'/name).unlink()
+        _,status,_=await self.harness('legacy-missing-record',recover_from='legacy-order')
+        self.assertEqual([v['status'] for v in status.values()],['complete'])
+
+    async def test_cancelled_streaming_run_resumes_without_repeating_finished_grade(self):
+        await self.baseline()
+        slow_started=asyncio.Event()
+        async def handler(request):
+            body=json.loads(request.content);content=body['messages'][0]['content']
+            text=content if isinstance(content,str) else next(p['text'] for p in content if p['type']=='text')
+            if text.startswith('[TASK:harness-') and body['model'].endswith('/Qwen3-8B'):
+                slow_started.set();await asyncio.Event().wait()
+            return self.handler(request)
+        run='interrupted-streaming'
+        task=asyncio.create_task(self.harness(run,handler=handler))
+        try:
+            await asyncio.wait_for(slow_started.wait(),3)
+            async def grade_saved():
+                while not list((self.repo/'results/pipelines'/run).glob('papers/*/grades/*.json')):
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(grade_saved(),3)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):await task
+        self.assertFalse(list((self.repo/'results/pipelines'/run).glob('papers/*/harness.json')))
+        from ai_scientist.storage import read_json,write_json,file_hash
+        aggregate=next(p.parent for p in (self.repo/'results').glob('pipe-*/config.json')
+                       if read_json(p).get('derived')=='langgraph_harness')
+        state_path=next((aggregate/'states').glob('*.json'));original=read_json(state_path)
+        changed={**original,'visual_information_omitted':not original['visual_information_omitted']}
+        write_json(state_path,changed);frozen=file_hash(state_path)
+        judges=self.roles.count('TASK:judge')
+        _,invalid,_=await self.harness(run,resume=True)
+        self.assertEqual([v['status'] for v in invalid.values()],['failed'])
+        self.assertEqual(file_hash(state_path),frozen,'Resume must not overwrite a changed partial aggregate')
+        write_json(state_path,original)
+        _,status,_=await self.harness(run,resume=True)
+        self.assertEqual([v['status'] for v in status.values()],['complete'])
+        self.assertEqual(self.roles.count('TASK:judge'),judges+1)
+
+    async def test_compilation_leaves_event_loop_available_for_independent_work(self):
+        tool=Path(self.temp.name)/'async-toolkit';tool.mkdir()
+        (tool/'exam_common.py').write_text(textwrap.dedent(STAND_IN_COMMON))
+        entered=tool/'entered';release=tool/'release';enabled=tool/'enabled'
+        wait=f"""
+import time
+if pathlib.Path({str(enabled)!r}).exists():
+    pathlib.Path({str(entered)!r}).touch()
+    deadline=time.monotonic()+3
+    while not pathlib.Path({str(release)!r}).exists() and time.monotonic()<deadline:
+        time.sleep(0.01)
+    assert pathlib.Path({str(release)!r}).exists(), 'Independent work could not progress during compilation'
+"""
+        (tool/'compile_ai_grades.py').write_text(textwrap.dedent(STAND_IN_COMPILE)+wait)
+        self.toolkit=tool
+        await self.baseline()
+        enabled.touch()
+        async def other_work():
+            while not entered.exists():await asyncio.sleep(0.01)
+            release.touch()
+        worker=asyncio.create_task(other_work())
+        try:
+            _,status,_=await self.harness('nonblocking-compile')
+            self.assertEqual([v['status'] for v in status.values()],['complete'])
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker,return_exceptions=True)
+
+    async def test_finished_model_is_graded_while_another_model_is_still_solving(self):
+        await self.baseline()
+        slow_started,fast_judged,release=asyncio.Event(),asyncio.Event(),asyncio.Event()
+        async def handler(request):
+            body=json.loads(request.content)
+            content=body['messages'][0]['content']
+            text=content if isinstance(content,str) else next(p['text'] for p in content if p['type']=='text')
+            if text.startswith('[TASK:harness-') and body['model'].endswith('/Qwen3-8B'):
+                slow_started.set()
+                await release.wait()
+            if text.startswith('[TASK:judge]'):
+                fast_judged.set()
+            return self.handler(request)
+        task=asyncio.create_task(self.harness('streaming-model-grades',handler=handler))
+        try:
+            await asyncio.wait_for(slow_started.wait(),timeout=3)
+            await asyncio.wait_for(fast_judged.wait(),timeout=3)
+            self.assertFalse(release.is_set())
+        finally:
+            release.set()
+            directory,_,_=await task
+        self.assertEqual({r['grading_status'] for r in self.scores(directory)},{'graded'})
 
     async def test_independent_model_grades_overlap_and_preserve_row_order(self):
         await self.baseline()

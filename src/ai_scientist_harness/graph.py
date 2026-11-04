@@ -338,13 +338,13 @@ def _unit_graph(calls, variant, prepare_modules=False):
     return graph.compile()
 
 
-async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_concurrency=32):
+async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_concurrency=32, on_result=None):
     """Run every (model, question) job in parallel; returns one result per job, in job order."""
     async def unit(state):
         job = state["job"]
         out = await _unit_graph(make_calls(job), variant, prepare_modules).ainvoke(
             {"job": job, "calc_rounds": 0, "calc_results": [], "search_rounds": 0, "search_results": [], "steps": []}, {"recursion_limit": 100})
-        return {"results": [{"index": job["index"], "model": job["model"], "qid": job["qid"],
+        result={"index": job["index"], "model": job["model"], "qid": job["qid"],
                              "answer": out.get("answer"),
                              "error_category": "" if out.get("answer") else (out.get("error_category") or "no_answer"),
                              "calc_rounds": out.get("calc_rounds", 0), "calc_results": out.get("calc_results", []),
@@ -352,7 +352,10 @@ async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_conc
                              "steps": out["steps"], "revisions": out.get("revisions", 0),
                              "issues": [issue.record() for issue in out.get("issues", [])],
                              "sources": out.get("ledger", []), "salvaged": out.get("salvaged", False),
-                             "repairs": out.get("repairs", []), "tool_problems": out.get("tool_problems", [])}]}
+                             "repairs": out.get("repairs", []), "tool_problems": out.get("tool_problems", [])}
+        if on_result is not None:
+            await on_result(result)
+        return {"results":[result]}
 
     graph = StateGraph(_PaperState)
     graph.add_node("unit", unit)

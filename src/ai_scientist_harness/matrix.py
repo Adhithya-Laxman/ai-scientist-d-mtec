@@ -2,12 +2,13 @@
 
 from ai_scientist import PipelineError
 import csv
+import asyncio
 import fcntl
 from pathlib import Path
 from time import perf_counter
 
 from ai_scientist.pipeline import SCORE_FIELDS, _checkpoint, _replace_csv
-from ai_scientist.progress import logger, progress_log
+from ai_scientist.progress import logger, progress_log, case_context
 from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 from .graph import VARIANTS, Variant
@@ -142,6 +143,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
         saved = _checkpoint(repo, directory / 'status.json')['jobs'] if (directory / 'status.json').exists() else []
         completed = {(item['combination'], item['parent'], item['paper_id']): item for item in saved}
         states, rows, references, indexes = [], [], [], {}
+        course_lock = asyncio.Lock()
         for parent in from_runs:
             path = repo / 'results/pipelines' / parent / 'artificial_analysis.json'
             if path.exists():
@@ -155,19 +157,20 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             path = repo / 'results/pipelines' / job['parent'] / 'papers' / job['paper_id'] / 'preprocessed.json'
             require_private(repo, [path])
             course = _checkpoint(repo, path)['course']
-            if course not in indexes:
-                if course not in course_paths:
-                    raise PipelineError('No eligible matching-course retrieval sources are configured.')
-                manifest, index = course_paths[course]
-                async def prepare(client):
-                    return await prepare_index(repo, manifest, index, execution, vectors=client,
-                                               excluded_hashes=exclusions, visual_encoder=visual_encoder)
-                if vectors is None:
-                    async with vector_client(qdrant_url) as client:
-                        await prepare(client)
-                else:
-                    await prepare(vectors)
-                indexes[course] = index
+            async with course_lock:
+                if course not in indexes:
+                    if course not in course_paths:
+                        raise PipelineError('No eligible matching-course retrieval sources are configured.')
+                    manifest, index = course_paths[course]
+                    async def prepare(client):
+                        return await prepare_index(repo, manifest, index, execution, vectors=client,
+                                                   excluded_hashes=exclusions, visual_encoder=visual_encoder)
+                    if vectors is None:
+                        async with vector_client(qdrant_url) as client:
+                            await prepare(client)
+                    else:
+                        await prepare(vectors)
+                    indexes[course] = index
             plan = repo / 'data/rag/plans' / ('matrix-' + fingerprint([run_id, course])[:32] + '.json')
             require_private(repo, [plan])
             value = {'schema_version': 1, 'modules': [{'id': MODULE_IDS['rag'], 'config': {
@@ -195,11 +198,10 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             from .matrix_report import write_report
             write_report(directory, selected, rows, states, references)
 
-        for combination in selected:
+        async def run_case(combination, job):
             parts = combination.split('+')
             strategy = 'matrix-' + combination.replace('+', '-')
-            VARIANTS[strategy] = Variant(strategy, 'calc' in parts, False, websearch='web' in parts)
-            for job in jobs:
+            with case_context(combination):
                 key = (combination, job['parent'], job['paper_id'])
                 child = 'matrix-' + fingerprint([run_id, key])[:48]
                 state = completed.get(key)
@@ -233,6 +235,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                         if (path := child_dir / name).is_file()}
                     logger.info('Matrix case completed | combination=%s parent=%s paper=%s status=%s', *key, state['status'])
                 states.append(state)
+                states.sort(key=lambda item: (selected.index(item["combination"]), from_runs.index(item["parent"]), item["number"]))
                 score_file = repo / 'results/pipelines' / child / 'scores.csv'
                 if score_file.exists():
                     require_private(repo, [score_file])
@@ -247,5 +250,19 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                                      **{key: comparison.get((row['paper_id'], row['model_key']), {}).get(key, '')
                                         for key in BASELINE_FIELDS}}
                                     for row in csv.DictReader(stream))
+                rows.sort(key=lambda row: (selected.index(row["combination"]), from_runs.index(row["parent"]), row["paper_id"], row["model_key"]))
                 publish()
+
+        for combination in selected:
+            parts = combination.split('+')
+            strategy = 'matrix-' + combination.replace('+', '-')
+            VARIANTS[strategy] = Variant(strategy, 'calc' in parts, False, websearch='web' in parts)
+        tasks = [asyncio.create_task(run_case(combination, job)) for combination in selected for job in jobs]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         return directory, states

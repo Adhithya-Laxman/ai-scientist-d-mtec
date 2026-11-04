@@ -31,7 +31,7 @@ def main(argv=None):
     parser.add_argument('--qdrant-url', default=os.environ.get('QDRANT_URL', 'http://qdrant:6333'))
     parser.add_argument('--toolkit', type=Path, default=Path('../command_line_scoring'))
     parser.add_argument('--resume', action='store_true')
-    parser.add_argument('--recover-from', help='Previous matrix: reuse matching successful calls in a fresh budget-repair run')
+    parser.add_argument('--recover-from', help='Previous matrix: reuse verified successful checkpoints in a fresh recovery run')
     args = parser.parse_args(argv)
     try:
         repo = args.repo.resolve()

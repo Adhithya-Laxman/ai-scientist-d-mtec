@@ -365,6 +365,14 @@ class HybridCourseRAG(CourseRAG):
             raise PipelineError("The fallback reranker did not return a complete ranking.") from None
 
     async def prepare(self, jobs, execution, *, vectors=None, visual_encoder=None):
+        locks = getattr(execution, '_retrieval_locks', None)
+        if locks is None:
+            locks = execution._retrieval_locks = {}
+        lock = locks.setdefault(str(self.index), asyncio.Lock())
+        async with lock:
+            return await self._prepare(jobs, execution, vectors=vectors, visual_encoder=visual_encoder)
+
+    async def _prepare(self, jobs, execution, *, vectors=None, visual_encoder=None):
         """Prepare missing question evidence, never once per solver model."""
         from .query_vectors import query_vectors
         if (self.saved.get("visual_collection") and visual_encoder is not None
@@ -372,7 +380,7 @@ class HybridCourseRAG(CourseRAG):
             raise PipelineError("The query encoder does not match the frozen visual index.")
         if vectors is None:
             async with vector_client(self.qdrant_url) as client:
-                return await self.prepare(jobs, execution, vectors=client, visual_encoder=visual_encoder)
+                return await self._prepare(jobs, execution, vectors=client, visual_encoder=visual_encoder)
         unique = {(j["course"], j["qid"], j["paper"].fingerprint): j for j in jobs}
         pending_queries = []
         for key, job in unique.items():

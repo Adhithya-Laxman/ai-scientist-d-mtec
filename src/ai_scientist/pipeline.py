@@ -316,7 +316,7 @@ class Pipeline:
         # Publish this marker last so an interrupted copy can safely run again.
         _checkpoint(self.repo, paper_dir / "preprocessed.json", prepared)
 
-    async def grade(self, source, paper_dir, prepared, baseline):
+    async def grade(self, source, paper_dir, prepared, baseline, *, model_key=None, finalize=True):
         docs = self.documents(prepared)
         guide = read_json(paper_dir / "rubric/grading.json")
         rows, results, criterion_rows = [], {}, []
@@ -324,10 +324,16 @@ class Pipeline:
         async def grade_one(index, record):
             logger.info("Grading started | paper=%s model=%s", paper_dir.name, record["model_key"])
             state = self.state(baseline, record)
+            if baseline.get("submission_order"):
+                index=baseline["submission_order"].index(record["model_key"])+1
             stem = f"Exam{index:06d}"
             target = paper_dir / "grades" / (stem + ".json")
             require_private(self.repo, [target])
             identity = fingerprint([record, guide["fingerprint"], self.judge])
+            recovery=getattr(self,'recovery',None)
+            if not target.exists() and recovery:
+                reused=recovery.grade(paper_dir.name,record['strategy'],record['model_key'],record,guide['fingerprint'],self.judge)
+                if reused:_checkpoint(self.repo,target,reused)
             if target.exists():
                 saved = _checkpoint(self.repo, target)
                 if saved["identity"] != identity:
@@ -405,7 +411,8 @@ class Pipeline:
         async def bounded(index, record):
             async with limit:
                 await grade_one(index, record)
-        completed = await asyncio.gather(*(bounded(index, record) for index, record in enumerate(records, 1)),
+        completed = await asyncio.gather(*(bounded(index, record) for index, record in enumerate(records, 1)
+            if model_key is None or record["model_key"]==model_key),
                                          return_exceptions=True)
         for result in completed:
             if isinstance(result, BaseException):
@@ -413,8 +420,16 @@ class Pipeline:
         order = {record['model_key']: index for index, record in enumerate(records)}
         rows.sort(key=lambda row: order[row['model_key']])
         criterion_rows.sort(key=lambda row: row['submission_id'])
+        if not finalize:
+            return {"scores":rows}
         if results:
-            self.compile(paper_dir, results, baseline)
+            compilation=asyncio.create_task(asyncio.to_thread(self.compile,paper_dir,results,baseline))
+            try:
+                await asyncio.shield(compilation)
+            except asyncio.CancelledError:
+                # Keep ownership of compiler writes until it stops, even during shutdown.
+                await asyncio.shield(compilation)
+                raise
         _replace_csv(paper_dir / "criteria.csv", tuple(criterion_rows[0]) if criterion_rows else
                      ("paper_id", "submission_id", "model_key", "rubric_source", "marking_source", "rubric_item", "rubric_name", "max_points", "awarded_points", "explanation"), criterion_rows)
         return _checkpoint(self.repo, paper_dir / "graded.json", {"scores": rows})
@@ -433,6 +448,8 @@ class Pipeline:
             work = Path(temporary)
             conversions = {}
             for index, record in enumerate(self.records(baseline), 1):
+                if baseline.get("submission_order"):
+                    index=baseline["submission_order"].index(record["model_key"])+1
                 stem = f"Exam{index:06d}"
                 if stem in results:
                     write_json(work / "evals" / (stem + ".json"), results[stem])
