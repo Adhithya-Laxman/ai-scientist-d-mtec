@@ -11,7 +11,7 @@ def write_report(directory, combinations, rows, states, references):
 h1{font-size:2.8rem}p{color:#b7c6da;line-height:1.6}select{padding:.6rem;margin:1rem;background:#213047;color:white}
 table{width:100%;border-collapse:collapse;margin:1rem 0}td,th{text-align:left;padding:.8rem;border-bottom:1px solid #334156}
 .bar{background:#63d7cb;height:12px;border-radius:4px}a{color:#63d7cb}small{color:#b7c6da}</style>
-<h1>Harness comparison</h1><p>Independent calculator, web and course-RAG conditions. Scores use frozen baseline grading.
+<h1>Harness comparison</h1><p><a href="live.html">Live execution dashboard</a></p><p>Independent calculator, web and course-RAG conditions. Scores use frozen baseline grading.
 This is an exhaustive eight-leaf search, not evidence that the highest scoring condition will generalize.</p>
 <label>Model <select id="model"><option value="">All models</option></select></label>
 <label>Course <select id="course"><option value="">All courses</option></select></label>

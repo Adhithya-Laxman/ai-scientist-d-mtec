@@ -224,7 +224,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                 httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(vector)) as vectors:
             directory, states = await execute_matrix(self.repo, 'matrix', ['base'], execution=execution,
                 toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'], visual_encoder=Encoder(), vectors=vectors,
-                web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100)
+                web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100, monitor=True)
         expected = ['calc+web+rag', 'calc', 'web', 'rag', 'calc+web', 'calc+rag', 'web+rag', 'none']
         self.assertEqual([state['combination'] for state in states], expected)
         self.assertEqual([state['status'] for state in states], ['complete'] * 8)
@@ -236,6 +236,9 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({state['run_id'] for state in states}), 8)
         self.assertTrue(web_requests)
         self.assertTrue((directory / 'report.html').is_file())
+        self.assertIn('href="live.html"',(directory / 'report.html').read_text())
+        self.assertTrue((directory / 'live.html').is_file())
+        self.assertEqual(json.loads((directory / 'snapshot.json').read_text())['finished_cases'],8)
         self.assertTrue((directory / 'tree.json').is_file())
         self.assertEqual(self.roles.count('TASK:retrieval-queries'),1)
         old_solver_calls = len(self.harness_texts)

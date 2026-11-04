@@ -4,6 +4,8 @@ from ai_scientist import PipelineError
 import csv
 import asyncio
 import fcntl
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 
@@ -41,8 +43,10 @@ def select_combinations(values):
 
 async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combinations=None,
                          papers=None, models=None, resume=False, visual_encoder=None, vectors=None,
-                         qdrant_url='http://qdrant:6333', web_transport=None, input_counter=None, recover_from=None):
+                         qdrant_url='http://qdrant:6333', web_transport=None, input_counter=None, recover_from=None,
+                         monitor=False):
     """Exhaustive three-feature search; every leaf has independent answers and fixed grading."""
+    started_at=datetime.now(timezone.utc).isoformat()
     repo = Path(repo).resolve()
     _identifier(run_id)
     selected = select_combinations(combinations if combinations is not None else ['all'])
@@ -132,7 +136,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                 if (repo / 'results/pipelines' / old_child / 'config.json').exists():
                     recovery_jobs[key] = old_child
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / '.lock').open('a+b') as lock, progress_log(directory / 'progress.log'):
+    with (directory / '.lock').open('a+b') as lock, progress_log(directory / 'progress.log'), ExitStack() as observers:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -140,6 +144,9 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
         if (directory / 'config.json').exists() and read_json(directory / 'config.json') != configuration:
             raise PipelineError('Resume requires the same parents, cases, models, settings and code.')
         write_json(directory / 'config.json', configuration)
+        if monitor:
+            from .monitor import live_dashboard
+            observers.enter_context(live_dashboard(repo,run_id,started_at=started_at))
         saved = _checkpoint(repo, directory / 'status.json')['jobs'] if (directory / 'status.json').exists() else []
         completed = {(item['combination'], item['parent'], item['paper_id']): item for item in saved}
         states, rows, references, indexes = [], [], [], {}

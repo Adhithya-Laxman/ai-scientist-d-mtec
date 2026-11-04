@@ -6,5 +6,6 @@
 !uv.lock
 !src/**/*.py
 !src/ai_scientist/templates/*.html
+!src/ai_scientist_harness/monitor_assets/*
 **/__pycache__/
 **/.env*

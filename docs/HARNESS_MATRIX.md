@@ -141,6 +141,9 @@ All outputs remain private and gitignored:
   reference snapshots inherited from the parent runs. No experiment data is sent
   to Artificial Analysis and no pro API is used.
 - `tree.json`: binary module decisions and independent leaf run/status metadata.
+- `live.html`, `snapshot.json`: automatically refreshed, sanitized live execution
+  dashboard beside the report. The report links to the dashboard. Local fonts
+  and their license are included; the page makes no external requests.
 - `status.json`, `config.json`, `progress.log`: checkpoints, frozen protocol and
   content-free progress. Exceptions in one case are recorded and later cases
   continue. Failed/ungraded answers are not converted into invented zero scores.
@@ -249,6 +252,24 @@ compilation. Awake-time conversion remains deferred to the results layer.
 
 ## Local progress dashboard
 
+Every matrix CLI invocation starts its own independent low-priority process
+observer after validating and freezing the run configuration. It maintains
+`results/matrices/<run-id>/live.html` and `snapshot.json` every 15 seconds; the
+page refreshes every 10 seconds. Shutdown stops the observer and writes a final
+snapshot, including partial/failed coverage. It never overwrites `report.html`.
+`watcher.log` holds sanitized observer diagnostics. No extra inference calls or
+API credentials are needed. Python package installs include the monitor, pipeline
+view, JavaScript/CSS, local fonts and license, so teammates do not need a separate
+copy of this chat's dashboard scripts.
+
+For a Docker run, host journal access is needed for verified awake timing. Run
+the matrix with `--no-live-monitor` and use the host observer below, so only one
+observer publishes the dashboard. The host observer also keeps the legacy
+diagnostics URL updated. Without journal access, elapsed time and ETA remain
+unavailable; the dashboard never substitutes wall time. Observed question counts
+come from content-free `Harness started` events for single-paper runs; the
+`--questions` assumption is used only before those events or for multi-paper views.
+
 The host-side watcher is independent of the solver container. It performs no
 inference, never opens response-body files, and publishes only whitelisted
 operational counts and timing metadata. It lowers its CPU priority, reads the
@@ -270,8 +291,10 @@ preserved. Each successful refresh atomically replaces the same `snapshot.json`
 and `index.html`; it creates no timestamped snapshot versions. Chart axis labels
 identify elapsed minutes, model/question/stage rows and generation starts/minute.
 The watcher exits after publishing the container's terminal state.
+The same observer also publishes `results/matrices/<run-id>/live.html` and its
+snapshot beside the final report. `--beside-report` publishes only there.
 Stopping the watcher does not stop the solver. The dashboard currently targets
-one paper; `--questions` defaults to 20 and affects only the provisional ETA.
+one paper; `--questions` defaults to 20 until the observed question count is logged.
 The model table lists readable active question labels (for example Q2 or Q16.1),
 call stages and queue/reply states, plus the latest question call. Several question
 branches can be active for one model. Labels are extracted only from fixed task

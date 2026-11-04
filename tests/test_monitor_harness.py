@@ -8,8 +8,63 @@ import unittest
 from unittest.mock import patch
 
 class HarnessMonitorTests(unittest.TestCase):
+    def test_automatic_monitor_lifecycle_updates_and_finishes_beside_report(self):
+        import time
+        from ai_scientist_harness.monitor import live_dashboard
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder)
+            subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            matrix=repo/'results/matrices/invented';matrix.mkdir(parents=True)
+            (matrix/'config.json').write_text(json.dumps({'combinations':['calc'],'models':['model-a'],
+                'jobs':[{'parent':'base','paper_id':'opaque'}],'users':2,'execution':{'requests_per_minute':15}}))
+            with live_dashboard(repo,'invented'):
+                deadline=time.monotonic()+5
+                while not (matrix/'live.html').exists() and time.monotonic()<deadline:time.sleep(.05)
+                self.assertTrue((matrix/'live.html').exists(),'Monitoring starts while matrix work is still running')
+                (matrix/'progress.log').write_text('2026-11-04T10:00:01+00:00 | Matrix case completed | combination=calc status=partial')
+            data=json.loads((matrix/'snapshot.json').read_text())
+            self.assertEqual(data['container_status'],'exited')
+            self.assertEqual(data['finished_cases'],1)
+            self.assertEqual(data['completed_cases'],0)
+            self.assertFalse((matrix/'watcher.pid').exists())
+
+    def test_packaged_process_monitor_publishes_beside_report_without_docker(self):
+        import os
+        from ai_scientist_harness.monitor import main
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder)
+            subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            matrix=repo/'results/matrices/invented';matrix.mkdir(parents=True)
+            (matrix/'config.json').write_text(json.dumps({'combinations':['calc'],'models':['model-a'],
+                'jobs':[{'parent':'base','paper_id':'opaque'}],'users':2,'execution':{'requests_per_minute':15}}))
+            (matrix/'report.html').write_text('PRESERVE_REPORT')
+            (matrix/'progress.log').write_text('\n'.join([
+                '2026-11-04T10:00:01+00:00 | Matrix case started | combination=calc',
+                '2026-11-04T10:00:01+00:00 | Harness started | questions=3 case=calc',
+                '2026-11-04T10:00:02+00:00 | Harness question unit completed | model=model-a unit=abc status=answered case=calc']))
+            real=subprocess.run
+            def process(cmd,**kwargs):
+                self.assertNotEqual(cmd[0],'docker','Process monitoring must work without Docker')
+                if cmd[0]=='journalctl':return subprocess.CompletedProcess(cmd,0,'','')
+                return real(cmd,**kwargs)
+            args=['--repo',str(repo),'--run-id','invented','--process-id',str(os.getpid()),
+                  '--started-at','2026-11-04T10:00:00+00:00','--beside-report','--once']
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(args),0)
+            data=json.loads((matrix/'snapshot.json').read_text())
+            self.assertEqual(data['container_status'],'running')
+            self.assertEqual(data['completed_question_units'],1)
+            self.assertEqual(data['configuration_details'][0]['counts']['expected_units'],3)
+            self.assertIn('Harness execution monitor',(matrix/'live.html').read_text())
+            self.assertEqual((matrix/'report.html').read_text(),'PRESERVE_REPORT')
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(args+['--finished']),0)
+            self.assertEqual(json.loads((matrix/'snapshot.json').read_text())['container_status'],'exited')
+
     def test_once_writes_a_refreshing_private_dashboard_without_payloads_or_answers(self):
-        from scripts.monitor_harness import main
+        from ai_scientist_harness.monitor import main
         with tempfile.TemporaryDirectory() as folder:
             repo=Path(folder)
             subprocess.run(['git','init','--quiet',str(repo)],check=True)
@@ -77,12 +132,13 @@ class HarnessMonitorTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd,0,json.dumps(value),'')
                 docker_logs_calls.append(1)
                 return subprocess.CompletedProcess(cmd,0,'',log)
-            with patch('subprocess.run',side_effect=process),patch('scripts.monitor_harness.datetime') as clock:
+            with patch('subprocess.run',side_effect=process),patch('ai_scientist_harness.monitor.datetime') as clock:
                 clock.now.return_value=datetime.fromisoformat('2026-11-04T10:20:00+00:00')
                 clock.fromisoformat.side_effect=datetime.fromisoformat
                 self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
             self.assertEqual(len(docker_logs_calls),1,'Read the container log once per snapshot.')
             out=repo/'results/diagnostics/invented-monitor'
+            self.assertTrue((matrix/'live.html').is_file(),'Standalone observers also publish beside the report')
             data=json.loads((out/'snapshot.json').read_text())
             self.assertEqual(data['elapsed_seconds'],600)
             self.assertEqual(data['suspended_seconds'],600)
@@ -128,7 +184,7 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual((out/'poppins-latin-semibold.woff2').read_bytes()[:4],b'wOF2')
             self.assertIn('SIL OPEN FONT LICENSE',(out/'Poppins-OFL.txt').read_text())
             self.assertIn('http-equiv="refresh" content="10"',page)
-            self.assertIn('X: awake minutes since this container started',page)
+            self.assertIn('X: awake minutes since this monitored execution started',page)
             self.assertIn('Y: model / question / stage',page)
             self.assertIn('Y: new generation requests started per minute',page)
             for forbidden in ('SECRET_QUESTION','SECRET_ANSWER','SECRET_KEY','PRIVATE_COURSE_NAME','private_source','messages','Total_Assets','a17a1494e-6c74-7840-b74c-d76dce2e74d6'):
@@ -189,7 +245,7 @@ class HarnessMonitorTests(unittest.TestCase):
         self.assertIn('--run-id',result.stdout)
 
     def test_dashboard_theme_persists_and_rate_chart_keeps_empty_minutes(self):
-        from scripts.monitor_harness import PAGE
+        from ai_scientist_harness.monitor import PAGE
         import re
         import shutil
         if not shutil.which('node'):
@@ -285,7 +341,7 @@ console.log('Synthetic theme persistence, blocked storage, zero-minute chart: pa
         self.assertEqual(result.returncode,0,result.stderr)
 
     def test_docker_failure_preserves_the_previous_snapshot_and_hides_stderr(self):
-        from scripts.monitor_harness import main
+        from ai_scientist_harness.monitor import main
         from contextlib import redirect_stderr
         import io
         with tempfile.TemporaryDirectory() as folder:
