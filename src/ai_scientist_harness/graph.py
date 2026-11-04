@@ -181,8 +181,11 @@ def _unit_graph(calls, variant, prepare_modules=False):
 
     async def search(state):
         queries = extract_search_blocks(state["draft"])
+        calculated = (calculate(state) if variant.calculator
+                      and state.get('calc_rounds', 0) < MAX_CALC_ROUNDS
+                      and extract_calc_blocks(state['draft']) else {})
         results_text = await calls.search(queries)
-        return {"search_rounds": state.get("search_rounds", 0) + 1,
+        return {**calculated, "search_rounds": state.get("search_rounds", 0) + 1,
                 "search_results": [*state.get("search_results", []), results_text]}
 
     async def finalize(state):

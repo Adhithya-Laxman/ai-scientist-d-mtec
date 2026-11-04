@@ -131,6 +131,23 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(cached_results), 2)
                     self.assertEqual(cached_results[0]["url"], "https://www.efd.admin.ch/tax-rates")
 
+    async def test_temporary_search_errors_are_retried_instead_of_cached_forever(self):
+        healthy = [False]
+        def handler(request):
+            return httpx.Response(200, text=SAMPLE_DDG_HTML) if healthy[0] else httpx.Response(503)
+        with tempfile.TemporaryDirectory() as folder:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                searcher = WebSearcher(cache_dir=Path(folder), client=client)
+                error = await searcher.search('invented public concept')
+                self.assertEqual(error[0]['title'], 'Search error')
+                self.assertEqual(list(Path(folder).glob('*.json')), [])
+                # Older versions persisted this operational failure; it is not useful evidence.
+                searcher._cache_path('invented public concept').write_text(json.dumps(error))
+                healthy[0] = True
+                recovered = await searcher.search('invented public concept')
+                self.assertEqual(len(recovered), 2)
+                self.assertTrue(recovered[0]['url'])
+
     async def test_searcher_handles_network_error_gracefully(self):
         failing_transport = httpx.MockTransport(lambda req: httpx.Response(500))
         async with httpx.AsyncClient(transport=failing_transport) as client:
@@ -153,6 +170,28 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Search query: "Swiss VAT rate"', text)
         self.assertIn("https://example.com/Swiss_VAT_rate", text)
         self.assertIn('Search query: "Corporate tax"', text)
+
+    async def test_combined_draft_runs_search_and_calculator_before_followup(self):
+        prompts_seen = []
+        class Calls:
+            async def text(self, prompt, step):
+                prompts_seen.append(prompt)
+                text = ('```search\npublic arithmetic concept\n```\n```calc\n2+2\n```'
+                        if len(prompts_seen) == 1 else 'The answer is 4.')
+                return {'status': 'success', 'text': text, 'error_category': ''}
+            async def search(self, queries):
+                return 'PUBLIC_SEARCH_FEEDBACK'
+            async def final(self, prompt, step):
+                return {'answer': {'value': '4'}, 'error_category': ''}
+
+        state = await _unit_graph(Calls(), Variant('combined-test', True, False, websearch=True)).ainvoke(
+            {'job': {'qid': 'Q1', 'qtype': 'numeric'}, 'calc_rounds': 0, 'search_rounds': 0,
+             'calc_results': [], 'search_results': [], 'steps': []})
+        self.assertEqual(state['calc_rounds'], 1)
+        self.assertEqual(state['search_rounds'], 1)
+        self.assertEqual(len(prompts_seen), 2)
+        self.assertIn('PUBLIC_SEARCH_FEEDBACK', prompts_seen[1])
+        self.assertIn('2 + 2 = 4', prompts_seen[1])
 
     async def test_unit_graph_executes_search_and_finalizes(self):
         """Verify that _unit_graph transitions solve -> search -> solve -> finalize."""

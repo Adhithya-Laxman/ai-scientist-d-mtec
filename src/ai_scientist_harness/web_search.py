@@ -173,7 +173,9 @@ class WebSearcher:
         cache_path = self._cache_path(query)
         if cache_path and cache_path.is_file():
             try:
-                return json.loads(cache_path.read_text(encoding="utf-8"))
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, list) and all(isinstance(r, dict) and r.get('url') for r in cached):
+                    return cached
             except Exception:
                 pass
 
@@ -210,7 +212,7 @@ class WebSearcher:
                     "retrieved_date": today,
                 })
         except Exception as error:
-            results = [{
+            return [{
                 "title": "Search error",
                 "url": "",
                 "snippet": f"Search lookup unavailable for '{query}': {type(error).__name__}. Proceed with available knowledge.",
