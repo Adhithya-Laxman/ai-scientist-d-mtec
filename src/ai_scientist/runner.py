@@ -51,27 +51,45 @@ class _StartLimiter:
         self.next_start = 0.0
         self.lock = asyncio.Lock()
         self.state_file = state_file
+        self.cooldown = 0.0
+
+    def cooldown_until(self):
+        path = self.state_file.with_suffix('.cooldown') if self.state_file is not None else None
+        return float(path.read_text()) if path is not None and path.exists() else self.cooldown
+
+    def pause(self, seconds):
+        deadline = self.clock() + seconds
+        if self.state_file is None:
+            self.cooldown = max(self.cooldown, deadline)
+            return
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.state_file.open('a+') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            write_json(self.state_file.with_suffix('.cooldown'), max(self.cooldown_until(), deadline))
 
     async def wait(self):
         async with self.lock:
-            if self.state_file is not None:
-                self.state_file.parent.mkdir(parents=True, exist_ok=True)
-                with self.state_file.open("a+") as stream:
-                    fcntl.flock(stream, fcntl.LOCK_EX)
-                    stream.seek(0)
-                    saved = stream.read().strip()
-                    now = self.clock()
-                    next_start = max(float(saved) if saved else 0, now)
-                    stream.seek(0)
-                    stream.truncate()
-                    stream.write(str(next_start + self.interval))
-                    stream.flush()
-                await self.sleep(max(0, next_start - now))
-                return
-            delay = max(0, self.next_start - self.clock())
-            if delay:
-                await self.sleep(delay)
-            self.next_start = max(self.next_start, self.clock()) + self.interval
+            while True:
+                now = self.clock()
+                if self.state_file is not None:
+                    self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                    with self.state_file.open("a+") as stream:
+                        fcntl.flock(stream, fcntl.LOCK_EX)
+                        stream.seek(0)
+                        saved = stream.read().strip()
+                        slot = max(float(saved) if saved else 0, now, self.cooldown_until())
+                        stream.seek(0)
+                        stream.truncate()
+                        stream.write(str(slot + self.interval))
+                        stream.flush()
+                else:
+                    slot = max(self.next_start, now, self.cooldown_until())
+                    self.next_start = slot + self.interval
+                if slot > now:
+                    await self.sleep(slot - now)
+                # A different request/process can impose a cooldown after this slot was reserved.
+                if slot >= self.cooldown_until():
+                    return
 
 
 class Execution:
@@ -98,6 +116,7 @@ class Execution:
         self.credential_count = len(keys)
         self._credential_index = 0
         self._request_counts = {}
+        self._tokenizer_capabilities, self._tokenizer_probe_locks = {}, {}
         self.semaphore = asyncio.Semaphore(options.concurrency)
         self.client = httpx.AsyncClient(base_url=BASE_URL, headers={"Authorization": f"Bearer {api_key}"},
             transport=transport, follow_redirects=False, limits=httpx.Limits(max_connections=options.concurrency),
@@ -112,12 +131,21 @@ class Execution:
 
     async def post(self, payload, started, endpoint="chat/completions"):
         async with self.semaphore:
-            key, limiter = self._credentials[self._credential_index % len(self._credentials)]
+            start = self._credential_index % len(self._credentials)
+            candidates = self._credentials[start:] + self._credentials[:start]
+            key, limiter = next((entry for entry in candidates if entry[1].cooldown_until() <= entry[1].clock()),
+                                min(candidates, key=lambda entry: entry[1].cooldown_until()))
             self._credential_index += 1
             await limiter.wait()
             started()
             self._request_counts[endpoint] = self._request_counts.get(endpoint, 0) + 1
-            return await self.client.post(endpoint, json=payload, headers={"Authorization": f"Bearer {key}"})
+            response = await self.client.post(endpoint, json=payload, headers={"Authorization": f"Bearer {key}"})
+            if response.status_code == 429:
+                delay = _retry_delay(response, 1) if response.headers.get('Retry-After') else 60.0
+                delay = delay if math.isfinite(delay) and delay > 0 else 60.0
+                limiter.pause(delay)
+                logger.info('API cooldown scheduled | endpoint=%s wait=%.1fs', endpoint, delay)
+            return response
 
     def statistics(self):
         """Requests started by this execution; cached historical requests are excluded."""
@@ -147,6 +175,14 @@ class Execution:
         raise PipelineError("Model catalogue discovery failed; no inference was started.")
 
     async def budget(self, model, paper, payload, repo, run_id):
+        key = model.MODEL.model_id
+        if key not in self._tokenizer_capabilities:
+            async with self._tokenizer_probe_locks.setdefault(key, asyncio.Lock()):
+                if key not in self._tokenizer_capabilities:
+                    return await self._budget(model, paper, payload, repo, run_id)
+        return await self._budget(model, paper, payload, repo, run_id)
+
+    async def _budget(self, model, paper, payload, repo, run_id):
         """Use the deployed chat renderer rather than guessing local asset compatibility."""
         identity = fingerprint({"base_url": BASE_URL, "model": model.MODEL.model_id, "payload": payload})
         target = repo / "results" / (run_id + "-preflight") / (identity + ".json")
@@ -158,9 +194,28 @@ class Execution:
                 raise PipelineError("Remote-tokenizer checkpoint changed.")
         else:
             saved = {"identity": identity, "attempts": []}
+            proof = self._tokenizer_capabilities.get(model.MODEL.model_id)
+            if isinstance(proof, dict) and self.options.provider_budget_fallback and model.MODEL.context_tokens:
+                saved['capability_reused_from'] = proof
+                write_json(target, {**saved, 'fingerprint': fingerprint(saved)})
+        proof = saved.get('capability_reused_from')
+        if proof:
+            origin = repo / proof['path']
+            require_private(repo, [origin])
+            if (proof.get('base_url') != BASE_URL or proof.get('model_id') != model.MODEL.model_id
+                    or not origin.resolve().is_relative_to((repo / 'results').resolve())
+                    or file_hash(origin) != proof['sha256']):
+                raise PipelineError('Tokenizer capability evidence changed.')
+            original = read_json(origin)
+            if original.pop('fingerprint') != fingerprint(original) or not original.get('attempts'):
+                raise PipelineError('Tokenizer capability evidence is invalid.')
+            last = original['attempts'][-1]
+            if not _tokenizer_unavailable(model, last):
+                raise PipelineError('Tokenizer capability evidence does not confirm an unavailable endpoint.')
         fields = {"model", "messages", "tools", "chat_template", "chat_template_kwargs", "reasoning_effort"}
         token_request = {key: value for key, value in payload.items() if key in fields}
-        while not saved["attempts"] or (saved["attempts"][-1]["retry"] and len(saved["attempts"]) < self.options.max_attempts):
+        while not proof and (not saved["attempts"] or
+                (saved["attempts"][-1]["retry"] and len(saved["attempts"]) < self.options.max_attempts)):
             response = None
             entry = {"retry": False, "status_code": None}
             try:
@@ -173,12 +228,14 @@ class Execution:
             write_json(target, {**saved, "fingerprint": fingerprint(saved)})
             if entry["retry"] and len(saved["attempts"]) < self.options.max_attempts:
                 await self.sleep(_retry_delay(response, len(saved["attempts"])))
-        last = saved["attempts"][-1]
+        if not proof:
+            last = saved["attempts"][-1]
         if last["status_code"] != 200:
-            unavailable = (last["status_code"] in {405, 501}
-                or (last["status_code"] == 404 and model.MODEL.model_id.startswith("RCP-AIaaS/"))
-                or (last["status_code"] == 400 and "no parser registered" in last.get("body", "") and "/tokenize" in last.get("body", "")))
+            unavailable = _tokenizer_unavailable(model, last)
             if self.options.provider_budget_fallback and unavailable and model.MODEL.context_tokens:
+                self._tokenizer_capabilities[model.MODEL.model_id] = proof or {
+                    'path': str(target.relative_to(repo)), 'sha256': file_hash(target),
+                    'base_url': BASE_URL, 'model_id': model.MODEL.model_id}
                 maximum = min(model.MODEL.context_tokens, model.MODEL.published_output_tokens or model.MODEL.context_tokens)
                 return {"budget_policy": "provider_enforced", "input_tokens": None,
                         "context_tokens": model.MODEL.context_tokens, "max_output_tokens": maximum,
@@ -198,6 +255,7 @@ class Execution:
                 raise ValueError
         except (ValueError, KeyError, TypeError):
             raise budgets.BudgetError("invalid_remote_tokenizer_response") from None
+        self._tokenizer_capabilities[model.MODEL.model_id] = True
         settings = {"verified": True, "context_tokens": context, "max_output_tokens": context,
                     "source": BASE_URL + "tokenize: exact chat count and deployed max_model_len; "
                               "output bounded by remaining context and the adapter's published output ceiling. "
@@ -205,6 +263,13 @@ class Execution:
         plan = budgets.plan_budget(model, paper, payload, settings, lambda *args: count)
         plan["remote_tokenizer_fingerprint"] = fingerprint(saved)
         return plan
+
+
+def _tokenizer_unavailable(model, last):
+    return (last['status_code'] in {405, 501}
+        or (last['status_code'] == 404 and model.MODEL.model_id.startswith('RCP-AIaaS/'))
+        or (last['status_code'] == 400 and 'no parser registered' in last.get('body', '')
+            and '/tokenize' in last.get('body', '')))
 
 
 def _answer(data):
@@ -322,8 +387,9 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
     if not papers:
         raise PipelineError("Select at least one approved paper.")
     plans, payloads, deliveries = {}, {}, {}
-    for path, paper in papers:
-        for model in models:
+    preflights = asyncio.Semaphore(options.concurrency)
+    async def preflight(path, paper, model):
+        async with preflights:
             key = (paper.fingerprint, model.MODEL.key)
             paper_id = fingerprint(str(path.absolute().relative_to(repo)))[:24]
             logger.info("Model preflight started | role=%s paper=%s model=%s", strategy.NAME, paper_id, model.MODEL.key)
@@ -349,6 +415,11 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
             deliveries[key] = delivered
             logger.info("Model preflight completed | role=%s paper=%s model=%s status=%s mode=%s", strategy.NAME,
                         paper_id, model.MODEL.key, "unsupported_input" if "blocked" in plans[key] else "ready", delivered.mode)
+    unique_preflights = {}
+    for path, paper in papers:
+        for model in models:
+            unique_preflights.setdefault((paper.fingerprint, model.MODEL.key), (path, paper, model))
+    await asyncio.gather(*(preflight(*job) for job in unique_preflights.values()))
     config = {
         "schema_version": 1, "strategy": strategy.NAME, "prompt": strategy.PROMPT,
         "base_url": BASE_URL, "registry_date": "2026-10-31",

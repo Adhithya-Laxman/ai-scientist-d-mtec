@@ -195,6 +195,30 @@ class HybridRagTests(unittest.IsolatedAsyncioTestCase):
         value = build_index(self.repo, self.sources, self.index, structured=True)
         self.assertIn("charge =\n cost / useful life", value["chunks"][0]["text"])
 
+    async def test_runtime_retrieval_batches_missing_queries_before_parallel_reranking(self):
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index
+
+        batches = []
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                batches.append(json.loads(request.content)['input'])
+            return self.handler(request)
+
+        paper = PreparedPaper('invented', 'markdown', 'Two invented questions.', (), 'invented-paper', ())
+        jobs = [{'course': 'Invented', 'qid': f'Q{i}', 'paper': paper, 'query': f'Invented query {i}'}
+                for i in (1, 2)]
+        async with Execution('invented', transport=httpx.MockTransport(handler),
+                             sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            batches.clear()
+            module = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            await module.prepare(jobs, execution, vectors=vectors)
+            self.assertEqual([len(batch) for batch in batches], [2])
+            before = len(batches)
+            await module.prepare(jobs, execution, vectors=vectors)
+            self.assertEqual(len(batches), before)
+
     async def test_question_evidence_is_prepared_once_and_reused_across_models_and_runs(self):
         from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index
 

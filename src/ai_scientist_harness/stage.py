@@ -250,8 +250,8 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     searcher = WebSearcher(cache_dir=cache_dir, transport=transport) if variant.websearch else None
 
     jobs, calls = [], {}
-    for model in pipeline.models:
-        for unit in guide["questions"]:
+    for unit in guide["questions"]:
+        for model in pipeline.models:
             job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "course": prepared["course"],
                    "question_ids": sorted(ids), "question_fingerprint": unit_papers[unit["id"]].fingerprint}
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],

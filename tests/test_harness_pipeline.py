@@ -6,6 +6,7 @@ the same two entry points, so the harness wiring is still exercised end to end.
 """
 
 import csv
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -255,10 +256,35 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         for text in self.harness_texts:
             self.assertNotIn('REFERENCE_SECRET', text)
 
+    async def test_independent_model_grades_overlap_and_preserve_row_order(self):
+        await self.baseline()
+        await self.harness('parallel-grade', solve_only=True)
+        entered, release, judges = asyncio.Event(), asyncio.Event(), []
+        async def handler(request):
+            body = json.loads(request.content)
+            content = body['messages'][0]['content']
+            text = content if isinstance(content, str) else next(p['text'] for p in content if p['type'] == 'text')
+            if text.startswith('[TASK:judge]'):
+                judges.append(text)
+                if len(judges) == 2:
+                    entered.set()
+                await release.wait()
+            return self.handler(request)
+        task = asyncio.create_task(self.harness('parallel-grade', handler=handler, resume=True))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+        finally:
+            release.set()
+            directory, _, _ = await task
+        self.assertEqual(len(judges), 2)
+        self.assertEqual({r['grading_status'] for r in self.scores(directory)}, {'graded'})
+
     async def test_harness_reuses_frozen_guides_and_compares_with_the_baseline(self):
         await self.baseline()
         baseline_rubric = self.roles.count("TASK:rubric")
         directory, statuses, summary = await self.harness(first=1)
+        self.assertEqual(len({model for model, _ in self.harness_images[:2]}), 2,
+                         'Different models should enter the first question wave together.')
         self.assertEqual(self.roles.count("TASK:rubric"), baseline_rubric)  # guide reused, never regenerated
         self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
         rows = {row["model_key"]: row for row in self.scores(directory)}

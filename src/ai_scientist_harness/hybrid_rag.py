@@ -374,6 +374,22 @@ class HybridCourseRAG(CourseRAG):
             async with vector_client(self.qdrant_url) as client:
                 return await self.prepare(jobs, execution, vectors=client, visual_encoder=visual_encoder)
         unique = {(j["course"], j["qid"], j["paper"].fingerprint): j for j in jobs}
+        pending_queries = []
+        for key, job in unique.items():
+            query = job.get('query') or job['paper'].markdown
+            identity = fingerprint([self.descriptor, key, query])
+            if not (self.index.parent / 'evidence' / (identity + '.json')).exists():
+                pending_queries.append(query)
+        pending_queries = list(dict.fromkeys(pending_queries))
+        prefetched = {}
+        if pending_queries:
+            try:
+                batch = await query_vectors(self.repo, pending_queries, execution, vectors,
+                    visual_encoder=visual_encoder if self.saved.get('visual_collection') else None)
+                prefetched = {query: {kind: values[i] for kind, values in batch.items()}
+                              for i, query in enumerate(pending_queries)}
+            except (PipelineError, KeyError, TypeError, OSError):
+                logger.info('Retrieval query batching unavailable | fallback=individual_queries')
 
         async def one(key, job):
             query = job.get("query") or job["paper"].markdown
@@ -393,8 +409,8 @@ class HybridCourseRAG(CourseRAG):
             try:
                 if not self.saved["collection"]:
                     raise PipelineError("This collection has image embeddings only.")
-                reply = await query_vectors(self.repo, [query], execution, vectors)
-                vector = reply["text"][0]
+                vector = (prefetched[query]['text'] if query in prefetched else
+                          (await query_vectors(self.repo, [query], execution, vectors))['text'][0])
                 result = await qdrant(vectors, "POST", f"/collections/{self.saved['collection']}/points/query",
                     {"query": vector, "limit": 20, "with_payload": True,
                      "filter": {"must": [{"key": "course", "match": {"value": job["course"]}}]}})
@@ -409,8 +425,9 @@ class HybridCourseRAG(CourseRAG):
                         from .local_vision import LocalVisualEncoder
                         visual_encoder = LocalVisualEncoder(revision=self.saved["visual_encoder"]["revision"],
                             max_pixels=self.saved["visual_encoder"]["max_pixels"])
-                    visual = await query_vectors(self.repo, [query], execution, vectors, visual_encoder=visual_encoder)
-                    visual_vector = visual["visual"][0]
+                    visual_vector = (prefetched[query]['visual'] if 'visual' in prefetched.get(query, {}) else
+                        (await query_vectors(self.repo, [query], execution, vectors,
+                                             visual_encoder=visual_encoder))['visual'][0])
                     result = await qdrant(vectors, "POST", f"/collections/{self.saved['visual_collection']}/points/query",
                         {"query": visual_vector, "limit": 20, "with_payload": True,
                          "filter": {"must": [{"key": "course", "match": {"value": job["course"]}}]}})

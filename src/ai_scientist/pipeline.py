@@ -1,6 +1,7 @@
 """Unattended, resumable preprocessing, whole-paper baselines and automatic grades."""
 
 from dataclasses import replace
+import asyncio
 from contextlib import ExitStack
 from collections import Counter
 import fcntl
@@ -89,6 +90,7 @@ class Pipeline:
         self.repo, self.directory, self.models, self.toolkit = repo, directory, models, Path(toolkit).resolve()
         self.execution, self.limits, self.counter = execution, limits, counter
         self.author, self.judge, self.schema_attempts = author, judge, schema_attempts
+        self._call_locks = {}
 
     async def call(self, source, paper, model, name, prompt, validator=None):
         feedback = ""
@@ -99,10 +101,11 @@ class Pipeline:
             run_id = "pipe-" + fingerprint({"pipeline": self.directory.name, "name": name,
                 "paper": paper.fingerprint, "model": model, "prompt": request_prompt})[:64]
             output = self.repo / "results" / run_id
-            await run_prepared([(source, paper)], [model], repo=self.repo, run_id=run_id,
-                resume=output.exists(), execution=self.execution, deployment_limits=self.limits,
-                input_counter=self.counter, strategy=strategy)
-            record = read_json(next((output / "jobs").glob("*.json")))
+            async with self._call_locks.setdefault(run_id, asyncio.Lock()):
+                await run_prepared([(source, paper)], [model], repo=self.repo, run_id=run_id,
+                    resume=output.exists(), execution=self.execution, deployment_limits=self.limits,
+                    input_counter=self.counter, strategy=strategy)
+                record = read_json(next((output / "jobs").glob("*.json")))
             call_path = self.directory / "calls" / (run_id + ".json")
             require_private(self.repo, [call_path])
             write_json(call_path, {"role": name, "model_key": model, "run_id": run_id,
@@ -317,7 +320,8 @@ class Pipeline:
         docs = self.documents(prepared)
         guide = read_json(paper_dir / "rubric/grading.json")
         rows, results, criterion_rows = [], {}, []
-        for index, record in enumerate(self.records(baseline), 1):
+        records = list(self.records(baseline))
+        async def grade_one(index, record):
             logger.info("Grading started | paper=%s model=%s", paper_dir.name, record["model_key"])
             state = self.state(baseline, record)
             stem = f"Exam{index:06d}"
@@ -397,6 +401,18 @@ class Pipeline:
             rows.append(row)
             logger.info("Grading completed | paper=%s model=%s status=%s", paper_dir.name,
                         record["model_key"], row["grading_status"])
+        limit = asyncio.Semaphore(self.execution.options.concurrency)
+        async def bounded(index, record):
+            async with limit:
+                await grade_one(index, record)
+        completed = await asyncio.gather(*(bounded(index, record) for index, record in enumerate(records, 1)),
+                                         return_exceptions=True)
+        for result in completed:
+            if isinstance(result, BaseException):
+                raise result
+        order = {record['model_key']: index for index, record in enumerate(records)}
+        rows.sort(key=lambda row: order[row['model_key']])
+        criterion_rows.sort(key=lambda row: row['submission_id'])
         if results:
             self.compile(paper_dir, results, baseline)
         _replace_csv(paper_dir / "criteria.csv", tuple(criterion_rows[0]) if criterion_rows else

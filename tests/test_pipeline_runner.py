@@ -16,6 +16,125 @@ from ai_scientist.runner import Execution, RunOptions, run_prepared
 
 
 class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tokenizer_capability_reuse_does_not_replace_strict_or_payload_specific_checks(self):
+        from ai_scientist.documents import PreparedPaper
+        for status, fallback in ((404, False), (429, True), (413, True), (400, True), (500, True), (200, True)):
+            with self.subTest(status=status, fallback=fallback), tempfile.TemporaryDirectory() as folder:
+                repo, tokenizations, generations = Path(folder), [], []
+                subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+                (repo / '.gitignore').write_text('data/\nresults/\n')
+                def handler(request):
+                    if request.url.path.endswith('/tokenize'):
+                        tokenizations.append(json.loads(request.content))
+                        return httpx.Response(status, json={'count': 1, 'max_model_len': 32768, 'tokens': [0]},
+                                              headers={'Retry-After': '1'})
+                    generations.append(request.url.path)
+                    return httpx.Response(200, json={'choices': [{'message': {'content': 'Invented answer'},
+                                                                'finish_reason': 'stop'}]})
+                async def sleep(_):
+                    await asyncio.sleep(0)
+                papers = [(repo / f'data/organized/questions/paper{i}.pdf',
+                    PreparedPaper(f'invented{i}', 'markdown', f'Invented paper {i}.', (), f'fp{i}')) for i in (1, 2)]
+                async with Execution('invented', options=RunOptions(remote_tokenizer=True,
+                        provider_budget_fallback=fallback, max_attempts=1),
+                        transport=httpx.MockTransport(handler), sleep=sleep) as execution:
+                    await run_prepared(papers, ['apertus-meditronfo'], repo=repo,
+                                       run_id='no-unverified-reuse', execution=execution)
+                self.assertEqual(len(tokenizations), 2)
+                self.assertEqual(len(generations), 2 if status == 200 else 0)
+
+    async def test_unsupported_tokenizer_is_probed_once_and_reused_durably_per_payload(self):
+        from ai_scientist.documents import PreparedPaper
+        requests = []
+        def handler(request):
+            requests.append(request.url.path)
+            if request.url.path.endswith('/tokenize'):
+                return httpx.Response(404, text='Synthetic provider has no tokenize route')
+            return httpx.Response(200, json={'choices': [{'message': {'content': 'Invented answer'},
+                                                        'finish_reason': 'stop'}]})
+        async def sleep(_):
+            await asyncio.sleep(0)
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo / '.gitignore').write_text('data/\nresults/\n')
+            papers = [(repo / f'data/organized/questions/paper{i}.pdf',
+                PreparedPaper(f'invented{i}', 'markdown', f'Invented paper {i}.', (), f'fingerprint{i}')) for i in (1, 2)]
+            for resume in (False, True):
+                async with Execution('invented', options=RunOptions(remote_tokenizer=True, provider_budget_fallback=True),
+                    transport=httpx.MockTransport(handler), sleep=sleep) as execution:
+                    await run_prepared(papers, ['apertus-meditronfo'], repo=repo, run_id='capability-cache',
+                                       execution=execution, resume=resume)
+                self.assertEqual(requests.count('/v1/tokenize'), 1)
+            self.assertEqual(requests.count('/v1/chat/completions'), 2)
+            evidence = [json.loads(p.read_text()) for p in (repo / 'results/capability-cache-preflight').glob('*.json')]
+            reused = [item for item in evidence if item.get('capability_reused_from')]
+            self.assertEqual(len(reused), 1)
+            self.assertEqual(reused[0]['attempts'], [])
+
+    async def test_identical_concurrent_judge_calls_share_one_durable_request(self):
+        from ai_scientist.documents import PreparedPaper
+        from ai_scientist.pipeline import Pipeline
+        requests = []
+        async def handler(request):
+            requests.append(request.url.path)
+            await asyncio.sleep(0)
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{"ok":true}'},
+                                                        'finish_reason': 'stop'}]})
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo / '.gitignore').write_text('data/\nresults/\n')
+            paper = PreparedPaper('invented', 'markdown', 'Invented anonymous submission.', (), 'invented-input')
+            limits = {'qwen3-8b': {'verified': True, 'context_tokens': 32768,
+                'max_output_tokens': 24000, 'source': 'synthetic'}}
+            async with Execution('invented', transport=httpx.MockTransport(handler)) as execution:
+                pipeline = Pipeline(repo, repo / 'results/pipelines/invented', ['qwen3-8b'], repo,
+                    execution, limits, lambda *args: 100, 'qwen3-8b', 'qwen3-8b', 1)
+                results = await asyncio.gather(*(pipeline.call(repo / 'data/organized/questions/paper.pdf',
+                    paper, 'qwen3-8b', 'judge', 'Invented grading contract.') for _ in range(2)),
+                    return_exceptions=True)
+            self.assertEqual(results, [{'ok': True}, {'ok': True}])
+            self.assertEqual(len(requests), 1)
+
+    async def test_independent_model_preflights_overlap_before_generation(self):
+        from ai_scientist.documents import PreparedPaper
+
+        entered, release, models = asyncio.Event(), asyncio.Event(), set()
+        tokenizations, generations = [], []
+        async def handler(request):
+            if request.url.path.endswith('/tokenize'):
+                models.add(json.loads(request.content)['model'])
+                tokenizations.append(json.loads(request.content)['model'])
+                if len(models) == 2:
+                    entered.set()
+                await release.wait()
+                return httpx.Response(200, json={'count': 20, 'max_model_len': 32768, 'tokens': [0] * 20})
+            self.assertEqual(len(models), 2)
+            generations.append(json.loads(request.content)['model'])
+            return httpx.Response(200, json={'choices': [{'message': {'content': 'Invented answer'},
+                                                        'finish_reason': 'stop'}]})
+        async def sleep(_):
+            await asyncio.sleep(0)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo / '.gitignore').write_text('results/\ndata/\n')
+            paper = PreparedPaper('invented', 'markdown', 'Invented paper.', (), 'invented-fingerprint')
+            async with Execution('invented', options=RunOptions(remote_tokenizer=True, concurrency=4),
+                                 transport=httpx.MockTransport(handler), sleep=sleep) as execution:
+                task = asyncio.create_task(run_prepared([(repo / 'data/organized/questions/paper.pdf', paper)] * 2,
+                    ['qwen3-8b', 'apertus-8b-2509'], repo=repo, run_id='parallel-preflight', execution=execution))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                finally:
+                    release.set()
+                    await task
+        self.assertEqual(len(models), 2)
+        self.assertEqual(len(tokenizations), 2)
+        self.assertEqual(len(generations), 2)
+
     async def test_all_in_the_shared_runner_uses_and_pins_the_live_catalogue(self):
         from ai_scientist.documents import PreparedPaper
         with tempfile.TemporaryDirectory() as temporary:
