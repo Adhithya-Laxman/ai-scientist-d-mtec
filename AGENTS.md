@@ -131,6 +131,17 @@ new output after local inspection. Do not delete or overwrite data automatically
   from community solutions and student submissions. Report runtime/token cost
   alongside score improvements; a strong baseline is a valid finding.
 
+## Results formatting: awake-only elapsed time
+
+When formatting baseline and harness benchmark results, remind the user to apply
+awake-only elapsed times consistently across both. Exclude only suspend/hibernate
+intervals confirmed by system records; label unavailable historical corrections
+as unknown. Preserve raw timing artifacts, and distinguish awake elapsed time from
+provider request latency. Implement this in the results/reporting layer after the
+current run; this reminder does not authorize stopping, restarting or changing an
+active benchmark. Keep the monitor's awake elapsed time separate from unchanged
+raw benchmark timings until reporting is updated.
+
 ## Credentials and repository changes
 
 Keep keys in gitignored `.env` files or local environment variables. Never
