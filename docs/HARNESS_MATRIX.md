@@ -76,6 +76,29 @@ repository predates the convenience script. The Python package is pinned in the
 image; use a separate image tag when building integration code alongside an
 existing run.
 
+For the optimized four-condition paper-1 benchmark, select the conditions in
+priority order and keep concurrency separate from each user's request rate:
+
+```bash
+AI_SCIENTIST_GPU_IMAGE=ai-scientist-d-mtec:harness-optimized \
+docker --context default compose -p ai-scientist-d-mtec \
+  -f compose.yaml -f compose.rag.yaml -f compose.gpu.yaml run --rm -T ai-scientist \
+  python -m ai_scientist_harness.matrix_cli \
+  --run-id <new-four-condition-run> --from-runs <baseline-run> \
+  --papers 1 --models all --combinations calc+web+rag calc web rag \
+  --api-key-count 2 --requests-per-minute-per-user 15 --concurrency 30
+```
+
+The two independent keys share all embedding, reranking, tokenization, solving
+and judging work at at most 30 starts/minute total. HTTP 429 imposes a shared
+per-key cooldown honoring `Retry-After` (60 seconds when absent); queued starts
+re-reserve spaced slots and new calls prefer an available key. Concurrency 30
+overlaps remote waits without increasing the start allowance. Per-model
+preflights and grading overlap, while final CSV/compilation remains coordinated.
+Question jobs are interleaved across models; runtime RAG batches missing query
+embeddings using the same calibrated limit as bulk preprocessing. See
+[runtime review](RUNTIME_PERFORMANCE_REVIEW.md) for measured and unmeasured limits.
+
 The GPU vector-store volume belongs to the Compose project. To reuse the native
 vector store from the original checkout, add `-p ai-scientist-d-mtec` consistently
 to the integration Compose commands and use the same original repository bind.
@@ -142,3 +165,9 @@ This is a conservative text heuristic, not a proof that paraphrases contain no
 private information. Search snippets remain untrusted solver inputs; solutions
 and rubrics are never supplied to the search tool. Local calculator expressions
 run through the existing restricted evaluator.
+
+Explicitly unsupported tokenizer endpoints reuse hashed capability evidence
+across payloads within an execution. Each payload retains a separate preflight
+checkpoint. Supported endpoints still tokenize each changed payload; strict
+preflight never uses this fallback. HTTP 429/413 and transient errors are not
+cached as model capabilities.
