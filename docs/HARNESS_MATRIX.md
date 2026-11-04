@@ -254,3 +254,16 @@ active list. Calls still in preparation may not yet be visible. The Gantt includ
 the same labels where available. No solver restart or extra API request is needed.
 It reports call activity and verified grading/case completion separately. Its
 ETA is a broad protocol-call proxy, not a count of completed question units.
+
+The dashboard includes light and dark themes; light mode uses a white background.
+The theme button saves its preference locally across automatic refreshes, falling
+back to the system theme when no preference is saved. Poppins regular and semibold
+are bundled locally from Google Fonts with their SIL Open Font License; viewing
+the dashboard makes no font/CDN request. Font assets are copied beside the page
+once per watcher startup, with no snapshot history.
+
+Bundled font sources (retrieved 2026-11-04):
+
+- [Poppins regular, Latin WOFF2](https://fonts.gstatic.com/s/poppins/v24/pxiEyp8kv8JHgFVrJJfecg.woff2)
+- [Poppins semibold, Latin WOFF2](https://fonts.gstatic.com/s/poppins/v24/pxiByp8kv8JHgFVrLEj6Z1xlFQ.woff2)
+- [Poppins license](https://github.com/google/fonts/blob/main/ofl/poppins/OFL.txt)

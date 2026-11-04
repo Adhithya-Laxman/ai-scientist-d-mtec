@@ -72,6 +72,14 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual(row['latest_question']['question'],'Q3')
             page=(out/'index.html').read_text()
             self.assertIn('Active questions',page)
+            self.assertIn('aria-label="Toggle light and dark theme"',page)
+            self.assertIn('poppins-latin.woff2',page)
+            self.assertIn('localStorage',page)
+            self.assertNotIn('https://fonts.googleapis.com',page)
+            self.assertNotIn('https://fonts.gstatic.com',page)
+            self.assertEqual((out/'poppins-latin.woff2').read_bytes()[:4],b'wOF2')
+            self.assertEqual((out/'poppins-latin-semibold.woff2').read_bytes()[:4],b'wOF2')
+            self.assertIn('SIL OPEN FONT LICENSE',(out/'Poppins-OFL.txt').read_text())
             self.assertIn('http-equiv="refresh" content="10"',page)
             self.assertIn('X: minutes since this container started',page)
             self.assertIn('Y: model / question / stage',page)
@@ -86,7 +94,51 @@ class HarnessMonitorTests(unittest.TestCase):
                 self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented']),0)
             sleep.assert_called_once()
             self.assertEqual(json.loads((out/'snapshot.json').read_text())['container_status'],'exited')
-            self.assertEqual({p.name for p in out.iterdir()},{'snapshot.json','index.html'})
+            self.assertEqual({p.name for p in out.iterdir()},{'snapshot.json','index.html','poppins-latin.woff2','poppins-latin-semibold.woff2','Poppins-OFL.txt'})
+
+    def test_dashboard_theme_persists_and_rate_chart_keeps_empty_minutes(self):
+        from scripts.monitor_harness import PAGE
+        import re
+        import shutil
+        if not shutil.which('node'):
+            self.skipTest('Node is required for synthetic dashboard JavaScript checks')
+        scripts=[body for attrs,body in re.findall(r'<script([^>]*)>(.*?)</script>',PAGE,re.S)
+                 if 'application/json' not in attrs]
+        sample={'run_id':'synthetic','container_status':'running','generated_at':'2026-11-04T10:00:00Z',
+                'elapsed_seconds':180,'completed_cases':0,'combinations':['calc'],'model_count':1,
+                'models':[],'eta_minutes':None,'calls':{},'reused_calls':0,'success_per_minute_10min':1,
+                'total_rate_limit':30,'cases':{},'active_case':'calc','retry_reasons':{},'cooldowns':0,
+                'events':[],'timeline':[],'generation_starts':[1,121],'collection_seconds':0.1,
+                'questions_per_paper_assumption':20}
+        check=r"""
+const vm=require('node:vm'),assert=require('node:assert/strict');
+const input=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+let saved=null;
+function render(blockStorage=false){
+ const nodes={};
+ const document={documentElement:{dataset:{}},getElementById(id){return nodes[id]??=(
+   {textContent:id==='data'?JSON.stringify(input.sample):'',innerHTML:'',style:{},value:'600',
+    setAttribute(key,value){this[key]=value;}});}};
+ const context={document,matchMedia:()=>({matches:false}),localStorage:{
+   getItem(){if(blockStorage)throw Error('blocked');return saved;},
+   setItem(key,value){if(blockStorage)throw Error('blocked');saved=value;}}};
+ vm.createContext(context);
+ for(const script of input.scripts)vm.runInContext(script,context);
+ return {document,nodes};
+}
+let page=render();assert.equal(page.document.documentElement.dataset.theme,'light');
+page.nodes['theme-toggle'].onclick();assert.equal(page.document.documentElement.dataset.theme,'dark');
+assert.equal(page.nodes['theme-toggle']['aria-pressed'],'true');
+page=render();assert.equal(page.document.documentElement.dataset.theme,'dark');
+page.nodes['theme-toggle'].onclick();assert.equal(page.document.documentElement.dataset.theme,'light');
+assert.match(page.nodes.rate.innerHTML,/Minute 1: 0 generation starts/);
+page=render(true);page.nodes['theme-toggle'].onclick();
+assert.equal(page.document.documentElement.dataset.theme,'dark');
+console.log('Synthetic theme persistence, blocked storage, zero-minute chart: passed');
+"""
+        result=subprocess.run(['node','-e',check],input=json.dumps({'scripts':scripts,'sample':sample}),
+                              capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
 
     def test_docker_failure_preserves_the_previous_snapshot_and_hides_stderr(self):
         from scripts.monitor_harness import main
