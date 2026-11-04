@@ -127,7 +127,7 @@ def compare(directory, parent_rows, rows, variant):
 
 
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
-                      models=None, resume=False, input_counter=None):
+                      models=None, resume=False, input_counter=None, solve_only=False):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -205,6 +205,12 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                 prepared = _checkpoint(repo, paper_dir / "preprocessed.json")
                 pipeline.check_guide(paper_dir, prepared)
                 solved = await solve_paper(pipeline, source, paper_dir, prepared, variant)
+                if solve_only:
+                    # Answers are checkpointed; the same command with --resume grades them later.
+                    statuses[paper_id] = {"paper_id": paper_id, "stage": "harness", "status": "solved", "error_category": ""}
+                    _checkpoint(repo, directory / "status.json", {"papers": list(statuses.values())})
+                    logger.info("Paper step completed | paper=%s/%s id=%s step=harness status=solved", position, len(chosen), paper_id)
+                    continue
                 graded = await pipeline.grade(source, paper_dir, prepared, solved)
                 scores[paper_id] = graded["scores"]
                 if any(row["grading_status"] != "graded" or row["solver_status"] != "success" for row in graded["scores"]):
@@ -224,6 +230,10 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
             _report(directory, list(statuses.values()), rows)
             logger.info("Paper step completed | paper=%s/%s id=%s step=harness status=%s", position, len(chosen),
                         paper_id, statuses[paper_id]["status"])
+        if solve_only:
+            logger.info("Harness solving completed | solved=%s failed=%s", sum(v["status"] == "solved" for v in statuses.values()),
+                        sum(v["status"] == "failed" for v in statuses.values()))
+            return directory, statuses, {}
         with (parent / "scores.csv").open(encoding="utf-8", newline="") as stream:
             parent_rows = [row for row in csv.DictReader(stream) if row["model_key"] in selected_models]
         summary = compare(directory, parent_rows, rows, variant.name)

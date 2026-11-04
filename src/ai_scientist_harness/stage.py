@@ -21,7 +21,8 @@ from ai_scientist.results import RunStore
 from ai_scientist.runner import run_prepared
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 
-from .graph import run_jobs
+from .checks import cited_ids, parse_lenient, unanswered
+from .graph import MODEL_FAILURES, run_jobs
 
 
 def _part(repo, run_id):
@@ -74,6 +75,10 @@ class _Calls:
         self.model, self.qid, self.paper = model, qid, paper
         self.parts, self.records, self.states, self.adaptations = [], [], [], []
 
+    @property
+    def question_text(self):
+        return self.paper.markdown
+
     async def _request(self, role, prompt):
         paper = self.paper
         for mode in ("original", "text-fallback"):
@@ -102,22 +107,27 @@ class _Calls:
         return {"status": record["status"], "text": record["answer_markdown"], "error_category": record["error_category"]}
 
     async def final(self, prompt, step):
-        feedback, error = "", ""
-        for attempt in range(self.pipeline.schema_attempts):
+        feedback, error, text = "", "", ""
+        lenient = self.variant.explicit_checks
+        # v2 does not spend every schema retry: a model writing prose gets one format step instead.
+        attempts = min(2, self.pipeline.schema_attempts) if lenient else self.pipeline.schema_attempts
+        for attempt in range(attempts):
             request = prompt + (f"\nSchema correction attempt {attempt + 1}: {feedback} "
                                 "Return a complete valid response to the original contract." if attempt else "")
             record = await self._request(f"{self.variant.name}:{step}", request)
+            text = record["answer_markdown"] or text
             if record["status"] != "success":
-                return {"answer": None, "error_category": record["error_category"] or record["status"]}
+                return {"answer": None, "error_category": record["error_category"] or record["status"], "text": text}
             try:
-                value = _answers(_strict_json(record["answer_markdown"]), {self.qid})
+                parse = parse_lenient if lenient else _strict_json
+                value = _answers(parse(record["answer_markdown"]), {self.qid})
                 if set(value) != {self.qid}:
                     raise PipelineError("The answer omitted its question.")
                 return {"answer": value[self.qid], "error_category": ""}
             except (PipelineError, ValueError, KeyError, TypeError) as problem:
                 feedback = str(problem) if isinstance(problem, PipelineError) else "The response did not match the strict JSON contract."
                 error = "invalid_harness_answer"
-        return {"answer": None, "error_category": error}
+        return {"answer": None, "error_category": error, "text": text}
 
 
 async def solve_paper(pipeline, source, paper_dir, prepared, variant):
@@ -139,7 +149,7 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant):
     jobs, calls = [], {}
     for model in pipeline.models:
         for unit in guide["questions"]:
-            job = {"model": model, "qid": unit["id"], "qtype": unit["type"]}
+            job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "question_ids": sorted(ids)}
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
                                                 _unit_paper(prepared, question, mapping, unit["id"]))
             jobs.append(job)
@@ -147,6 +157,22 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant):
                 variant.name, len(pipeline.models), len(guide["questions"]))
     results = await run_jobs(jobs, lambda job: calls[(job["model"], job["qid"])], variant)
     return _merge(pipeline, paper_dir, variant, guide, results, calls, mapping is None)
+
+
+def _final_record(item):
+    """Sources and limitations kept beside the answers.
+
+    The answer record itself goes to the judge, so check results are not written into
+    its limitation field: they could influence the marking.
+    """
+    answer = item["answer"] or {}
+    cited = cited_ids(answer) if answer else []
+    return {"question_id": item["qid"], "answered": bool(item["answer"]),
+            "limitation": answer.get("limitation", ""),
+            "sources_cited": [source for source in item.get("sources", []) if source["source_id"] in cited],
+            "sources_returned": len(item.get("sources", [])),
+            "unresolved_issues": [issue["check"] + ":" + issue["code"] for issue in item.get("issues", []) if issue["blocking"]],
+            "revisions": item.get("revisions", 0), "salvaged": item.get("salvaged", False)}
 
 
 def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
@@ -159,6 +185,7 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
     run_id = "pipe-" + fingerprint([pipeline.directory.name, paper_dir.name, variant.name, "harness-aggregation"])[:64]
     config = {"derived": "langgraph_harness", "variant": variant.name, "paper": paper_dir.name, "components": components}
     store = RunStore(pipeline.repo, run_id, config, resume=(pipeline.repo / "results" / run_id).exists())
+    final = {"variant": variant.name, "models": {}}
     trace = {"variant": variant.name, "question_map": "full_paper_context" if full_context else "mapped_pages", "models": {}}
     try:
         for model, items in by_model.items():
@@ -167,6 +194,13 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             states = [state for call in unit_calls for state in call.states]
             answers = [item["answer"] for item in items if item["answer"]]
             errors = [item["error_category"] for item in items if not item["answer"]]
+            unanswered_ids = []
+            if variant.explicit_checks and answers and all(error in MODEL_FAILURES for error in errors):
+                # The model failed these questions itself: grade the paper with them unanswered.
+                # An infrastructure failure or a paper with no answer at all stays ungraded.
+                unanswered_ids = [item["qid"] for item in items if not item["answer"]]
+                answers = [item["answer"] or unanswered(item["qid"]) for item in items]
+                errors = []
             modes = {record["input_mode"] for record in records}
             omitted = any(record["input_mode"] == "markdown" and visual[item["qid"]]
                           for item, call in zip(items, unit_calls) for record in call.records)
@@ -187,6 +221,9 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
                      "visual_information_omitted": omitted,
                      "adaptations": list(dict.fromkeys(["langgraph_harness:" + variant.name]
                                         + (["question_map_unavailable_full_paper_context"] if full_context else [])
+                                        + ([f"harness_unanswered_questions:{len(unanswered_ids)}"] if unanswered_ids else [])
+                                        + ([f"harness_salvaged_answers:{sum(i.get('salvaged', False) for i in items)}"]
+                                           if any(i.get("salvaged") for i in items) else [])
                                         + [a for call in unit_calls for a in call.adaptations]
                                         + [a for s in states for a in s.get("adaptations", [])])),
                      "effective_settings": {"execution": "langgraph_harness", "variant": variant.name,
@@ -203,7 +240,13 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             trace["models"][model] = [{"question_id": item["qid"], "answered": bool(item["answer"]),
                                        "error_category": item["error_category"], "calc_rounds": item["calc_rounds"],
                                        "calc_results": item["calc_results"], "steps": item["steps"],
-                                       "model_calls": len(call.records)} for item, call in zip(items, unit_calls)]
+                                       "model_calls": len(call.records), "revisions": item.get("revisions", 0),
+                                       "issues": item.get("issues", []), "salvaged": item.get("salvaged", False),
+                                       "repairs": item.get("repairs", []), "tool_problems": item.get("tool_problems", []),
+                                       "counted_unanswered": item["qid"] in unanswered_ids}
+                                      for item, call in zip(items, unit_calls)]
+            if variant.explicit_checks:
+                final["models"][model] = [_final_record(item) for item in items]
             logger.info("Harness model completed | paper=%s model=%s status=%s calls=%s", paper_dir.name,
                         model, merged["status"], len(records))
     finally:
@@ -211,4 +254,8 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
     trace_path = paper_dir / "harness_trace.json"
     require_private(pipeline.repo, [trace_path])
     write_json(trace_path, trace)
+    if variant.explicit_checks:
+        final_path = paper_dir / "harness_final.json"
+        require_private(pipeline.repo, [final_path])
+        write_json(final_path, final)
     return _checkpoint(pipeline.repo, paper_dir / "harness.json", _part(pipeline.repo, run_id))
