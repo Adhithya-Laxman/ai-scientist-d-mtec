@@ -13,6 +13,10 @@ import sys
 import time
 
 from ai_scientist.storage import fingerprint, require_private, write_json
+if __package__:
+    from .monitor_pipeline import recovery_history, configuration_details
+else:
+    from monitor_pipeline import recovery_history, configuration_details
 
 
 def _read(path):
@@ -27,30 +31,36 @@ def _fields(line):
 _COMPONENTS = {}
 
 
-def _question_activity(directory, config, run_id, active):
+def _question_activity(directory, config, run_id, active, origins=None):
+    origins=origins or [run_id]
     path=directory/'config.json'
-    cache_key=(str(path),path.stat().st_mtime_ns,run_id,tuple(config['combinations']))
+    cache_key=(str(path),path.stat().st_mtime_ns,tuple(origins),tuple(config['combinations']))
     if cache_key not in _COMPONENTS:
         value=_read(path);role=value.get('strategy','');variant,_,step=role.rpartition(':')
+        if not re.fullmatch(r'solve-[0-9]{1,3}|direct|format|check',step):return None
         item=None
         active=next((c for c in config['combinations'] if variant.split('+',1)[0]=='matrix-'+c.replace('+','-')),None)
         if active is not None and value.get('models') and value.get('documents'):
             model=value['models'][0]['key'];packet=value['documents'][0]['fingerprint']
-            for job in config['jobs']:
-                child='matrix-'+fingerprint([run_id,(active,job['parent'],job['paper_id'])])[:48]
-                expected='pipe-'+fingerprint({'pipeline':child,'paper':job['paper_id'],'harness':variant,
-                    'role':role,'model':model,'input':packet,'prompt':value['prompt']})[:64]
-                if directory.name!=expected:continue
-                # Read the fixed task header only; never inspect drafts or question bodies.
-                header=value['prompt'].split('\n',2)[1]
-                match=re.match(r'(?:Solve ONLY question |Question |Transfer the draft solution for question )(\S+) \(type:',header)
-                label=re.fullmatch(r'[Qq]?(\d{1,4}(?:[._]\d{1,4})*)(?:[._][A-Za-z][A-Za-z0-9_.-]*)?',match[1]) if match else None
-                if label:
-                    stage=('tool follow-up' if step.startswith('solve-') and step!='solve-0' else
-                           'solving' if step in {'solve-0','direct'} else
-                           'formatting answer' if step=='format' else 'checking answer' if step=='check' else 'model call')
-                    item=(model,'Q'+label[1].replace('_','.'),stage,active)
-                break
+            for origin in origins:
+                for job in config['jobs']:
+                    child='matrix-'+fingerprint([origin,(active,job['parent'],job['paper_id'])])[:48]
+                    expected='pipe-'+fingerprint({'pipeline':child,'paper':job['paper_id'],'harness':variant,
+                        'role':role,'model':model,'input':packet,'prompt':value['prompt']})[:64]
+                    if directory.name!=expected:continue
+                    # Read the fixed task header only; never inspect drafts or question bodies.
+                    header=value['prompt'].split('\n',2)[1]
+                    match=re.match(r'(?:Solve ONLY question |Question |Transfer the draft solution for question )(\S+) \(type:',header)
+                    label=re.fullmatch(r'[Qq]?(\d{1,4}(?:[._]\d{1,4})*)(?:[._][A-Za-z][A-Za-z0-9_.-]*)?',match[1]) if match else None
+                    if label:
+                        stage=('tool follow-up' if step.startswith('solve-') and step!='solve-0' else
+                               'solving' if step in {'solve-0','direct'} else
+                               'formatting answer' if step=='format' else 'checking answer' if step=='check' else 'model call')
+                        item=(model,'Q'+label[1].replace('_','.'),stage,active,fingerprint(match[1])[:12],
+                              'solve' if step in {'solve-0','direct'} else 'tools' if step.startswith('solve-') else step,
+                              'current' if origin==run_id else 'previous')
+                    break
+                if item is not None:break
         _COMPONENTS[cache_key]=item
     item=_COMPONENTS[cache_key]
     if item is None:return None
@@ -60,10 +70,15 @@ def _question_activity(directory, config, run_id, active):
             try:events.append(json.loads(line))
             except ValueError:continue  # An append may still be in flight.
     terminal=next((e for e in reversed(events) if e.get('event')=='result'),None)
-    status=('call '+terminal['status'] if terminal else
+    outcome=terminal.get('status') if terminal else None
+    if outcome not in {'success','error','incomplete','unsupported_input','cancelled'}:outcome='unknown'
+    status=('call '+outcome if terminal else
             'awaiting reply / retry' if any(e.get('event')=='request_started' for e in events) else
             'waiting for request slot')
-    return item[0],{'question':item[1],'stage':item[2],'status':status,'case':item[3]},terminal is None,(journal if journal.exists() else path).stat().st_mtime
+    return item[0],{'question':item[1],'stage':item[2],'status':status,'case':item[3],
+                    'unit':item[4],'step':item[5],'origin':item[6],
+                    'call_state':('success' if terminal.get('status')=='success' else 'failed') if terminal else
+                                 ('running' if any(e.get('event')=='request_started' for e in events) else 'queued')},terminal is None,(journal if journal.exists() else path).stat().st_mtime
 
 
 def _sleep_intervals(started, ended):
@@ -112,6 +127,8 @@ def snapshot(repo, run_id, container, questions):
     if models==['all']:
         parent=config['jobs'][0]['parent']
         models=_read(repo/'results/pipelines'/parent/'config.json')['models']
+    origins,history=recovery_history(repo,run_id,config,models)
+    phases={};grading={};metrics={}
     active='Preparing';cases={};calls=Counter();retry=Counter();reused=0;starts=[];successes=[];events=[];units={};reused_by_case=Counter()
     by_model={model:{'model':model,'success':0,'reused':0,'started':0,'grading':'pending','grading_by_case':{},'last_status':'waiting'} for model in models}
     for line in lines:
@@ -124,11 +141,17 @@ def snapshot(repo, run_id, container, questions):
         elif 'Matrix case completed' in line:
             cases[fields.get('combination','unknown')]=fields.get('status','unknown')
         event_case=fields.get('case',fields.get('combination',active))
+        phase=phases.setdefault(event_case,{})
+        measure=metrics.setdefault(event_case,{'starts':0,'reused':0})
+        if 'Harness started' in line:phase['prepared']=True
+        if 'Grading started' in line and model in by_model:grading.setdefault(event_case,{})[model]='running'
+        if 'Grading completed' in line and model in by_model:grading.setdefault(event_case,{})[model]=fields.get('status','unknown')
         if 'Harness call reused' in line:
+            measure['reused']+=1
             reused+=1;reused_by_case[event_case]+=1
             if row:row['reused']+=1
         elif 'Model request started' in line:
-            starts.append(when)
+            starts.append(when);measure['starts']+=1
             if row:row['started']+=1;row['last_status']='request started'
         elif 'Model completed' in line:
             status=fields.get('status','unknown');calls[status]+=1
@@ -149,21 +172,24 @@ def snapshot(repo, run_id, container, questions):
     for row in by_model.values():
         row['grading']=' · '.join(c+': '+status for c,status in row['grading_by_case'].items()) or 'pending'
     # Only the newest 60 attempt metadata files are decoded; no response files are opened.
-    candidates=[];question_labels={};latest={}
+    candidates=[];question_labels={};latest={};activities=[]
     for row in by_model.values():row.update(active_questions=[],latest_question=None)
     for directory in (repo/'results').glob('pipe-*'):
         path=directory/'config.json'
-        if not path.is_file() or path.stat().st_mtime<started:continue
+        if not path.is_file():continue
         try:
-            activity=_question_activity(directory,config,run_id,active)
+            activity=_question_activity(directory,config,run_id,active,origins)
             if activity:
+                activities.append(activity)
                 model,question,pending,changed=activity
+                if question['origin']!='current':continue
                 question_labels[str(directory)]=question['question']
                 if model in by_model:
                     if pending:by_model[model]['active_questions'].append(question)
                     if changed>=latest.get(model,0):
                         latest[model]=changed;by_model[model]['latest_question']=question
         except (OSError,ValueError,KeyError,TypeError,IndexError):pass
+        if path.stat().st_mtime<started:continue
         candidates.extend((p.stat().st_mtime,str(p)) for p in (directory/'attempts').glob('*/*.metadata.json'))
     timeline=[]
     for _,name in heapq.nlargest(60,candidates):
@@ -199,6 +225,7 @@ def snapshot(repo, run_id, container, questions):
         'retry_reasons':dict(retry),'cooldowns':sum('API cooldown scheduled' in line for line in lines),
         'generation_starts':[awake_at(t) for t in starts],'success_per_minute_10min':round(rate,2),
         'total_rate_limit':config['users']*config['execution']['requests_per_minute'],
+        'configuration_details':configuration_details(combinations,models,questions*len(config['jobs']),cases,history,activities,units,grading,phases,metrics),
         'eta_minutes':eta,'models':list(by_model.values()),'timeline':timeline,'events':events[-25:],
         'collection_seconds':round(time.monotonic()-began,3)}
 
@@ -215,10 +242,12 @@ try{document.documentElement.dataset.theme=localStorage.getItem('harness-monitor
 *{box-sizing:border-box}body{font:14px Poppins,system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text)}main{max-width:1600px;margin:auto;padding:32px 36px 50px}h1,h2,p{margin:0}h1{font-size:30px;font-weight:600;letter-spacing:-.7px;line-height:1.3}h2{font-size:19px;font-weight:600;letter-spacing:-.3px}p,small{color:var(--muted);line-height:1.7}.topline,.section-heading{display:flex;align-items:center;justify-content:space-between;gap:18px}.eyebrow{font-size:11px;font-weight:600;letter-spacing:1.7px;text-transform:uppercase;color:var(--accent);margin-bottom:10px}.subtitle{margin-top:9px;font-size:12px;overflow-wrap:anywhere}.theme-toggle{font:inherit;font-size:12px;border:1px solid var(--border);border-radius:9px;padding:10px 14px;background:var(--panel);color:var(--text);white-space:nowrap;cursor:pointer}.theme-toggle:hover{background:var(--soft)}button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:3px}.live-line{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:15px;font-size:12px;color:var(--muted)}.status-tag{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:20px;padding:4px 10px;font-size:11px;font-weight:600;color:var(--text);background:var(--soft)}.status-tag.running{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}.status-dot{width:6px;height:6px;background:currentColor;border-radius:50%}.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:24px}.card{background:var(--panel);border:1px solid var(--border);padding:17px 19px;border-radius:12px;box-shadow:var(--shadow)}.card-label{font-size:11px;color:var(--muted);line-height:1.5}.number{font-size:27px;font-weight:600;letter-spacing:-.6px;margin-top:7px;font-variant-numeric:tabular-nums;line-height:1.3}.card.eta{background:var(--accent-soft);border-color:var(--accent)}.call-note{font-size:12px;margin-top:11px}.section{margin-top:30px}.section-heading{margin-bottom:11px}.section-description{font-size:12px;margin-bottom:12px;max-width:1100px}.pills{display:flex;gap:9px;flex-wrap:wrap}.pill{padding:10px 13px;border-radius:9px;background:var(--soft);border:1px solid var(--border);font-size:12px;display:flex;align-items:center;gap:10px}.pill.active{border-color:var(--accent);background:var(--accent-soft)}.pill.complete{border-color:var(--success)}.pill.failed,.pill.partial{border-color:var(--error)}.case-state{font-size:10px;text-transform:uppercase;letter-spacing:.7px;font-weight:600;color:var(--muted)}.active .case-state{color:var(--accent)}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:auto;box-shadow:var(--shadow)}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:12px}td,th{padding:13px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}tr:last-child td{border-bottom:0}th{position:sticky;top:0;z-index:1;color:var(--muted);font-size:10px;font-weight:600;background:var(--soft);letter-spacing:.25px;white-space:nowrap}td{line-height:1.65}tbody tr:hover{background:var(--soft)}.model-panel{max-height:660px}.model-table{min-width:1220px}.model-name{font-weight:600;min-width:175px;overflow-wrap:anywhere}.questions-cell{min-width:280px;max-width:390px}.latest-cell{min-width:200px;max-width:280px;color:var(--muted)}.question-chip{display:flex;align-items:flex-start;gap:8px;border:1px solid var(--border);background:var(--soft);border-radius:7px;padding:5px 8px;margin-bottom:6px;overflow-wrap:anywhere}.question-chip:last-child{margin-bottom:0}.question-id{font-weight:600;white-space:nowrap;color:var(--accent)}.question-detail{font-size:10px;color:var(--muted);line-height:1.6}.numeric{font-variant-numeric:tabular-nums;white-space:nowrap}.empty{padding:26px;color:var(--muted);font-size:12px;text-align:center}.chart-panel{padding:16px 18px;max-height:540px}.chart-panel svg{display:block;width:100%;min-width:900px}.chart-panel text{fill:var(--muted);font-family:Poppins,system-ui,sans-serif}.chart-panel .row-label{fill:var(--text)}.chart-grid{stroke:var(--grid)}.queue-bar{fill:var(--queue)}.success-bar{fill:var(--success)}.error-bar{fill:var(--error)}.generation-bar{fill:var(--blue)}.ceiling-line{stroke:var(--warning);stroke-dasharray:6 5}.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin:10px 0}.legend span{display:inline-flex;align-items:center;gap:7px}.dot{display:inline-block;width:11px;height:11px;border-radius:3px;flex-shrink:0}.legend-line{width:22px;height:0;border-top:2px dashed var(--warning)}.axes{font-size:11px;margin-bottom:11px}.axes strong{font-weight:600;color:var(--text)}.filter{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:8px}select{font:inherit;padding:8px 10px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:7px}#stale{display:none;margin-top:16px;padding:12px 15px;background:var(--warning-soft);border:1px solid var(--warning);color:var(--warning);border-radius:8px;font-size:12px}.footer{border-top:1px solid var(--border);margin-top:30px;padding-top:18px;font-size:11px}.privacy-note{margin-top:7px}.event-table{min-width:700px}.event-table td{padding:10px 14px}.event-table td:first-child{white-space:nowrap;color:var(--muted)}
 @media(max-width:900px){main{padding:24px 18px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:25px}.section-heading{align-items:flex-start;flex-direction:column;gap:10px}.topline{align-items:flex-start}.number{font-size:24px}}
 @media(max-width:480px){main{padding:20px 12px}.cards{gap:8px}.card{padding:13px 12px}.topline{flex-wrap:wrap}.theme-toggle{padding:8px 11px}.legend{gap:10px}.number{font-size:21px}}
+__PIPELINE_STYLE__
 </style></head><body><main>
 <header><div class="topline"><div><p class="eyebrow">AI Scientist · D-MTEC</p><h1>Harness execution monitor</h1></div><button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle light and dark theme" aria-pressed="false">Dark mode</button></div><p class="subtitle" id="subtitle"></p><div class="live-line"><span class="status-tag" id="run-status"></span><span id="refresh-status"></span><span>Local · read only</span></div><p id="stale" role="status">Snapshot is stale. The background updater may have stopped.</p></header>
 <div class="cards" id="cards"></div><p class="call-note">Call counts describe API activity, not completed questions. ETA is a low-confidence estimate until a full configuration finishes.</p>
-<section class="section"><div class="section-heading"><h2>Independent configurations</h2></div><div class="pills" id="cases"></div><p class="call-note">Each question follows its own dependencies. Independent model/question branches overlap.</p></section>
+<section class="section"><div class="section-heading"><h2>Configuration pipelines</h2></div><p class="section-description">Choose a configuration, then a question to inspect every model’s pipeline. Completion counts come from explicit question-unit events. Historical partial results remain visible during recovery.</p><div class="config-grid" id="cases"></div>
+<div class="pipeline-workspace" id="configuration-pipeline"><div class="pipeline-summary" id="pipeline-summary" aria-live="polite"></div><div class="pipeline-history" id="pipeline-history"></div><div class="pipeline-flow" id="pipeline-stages"></div><div class="pipeline-progress" id="pipeline-progress"></div><p class="pipeline-notice" id="pipeline-counters"></p><div class="pipeline-legend"><span>✓ <b>Complete</b></span><span>● <b>Active</b></span><span>Waiting · not yet scheduled / confirmed</span><span>↺ Prior success saved · verification pending</span><span>! Failed or unanswered</span></div><div class="pipeline-toolbar"><label class="filter" for="pipeline-model">Model <select id="pipeline-model"></select></label><label class="filter" for="pipeline-filter">Show <select id="pipeline-filter"><option value="all">All questions</option><option value="active">Active questions</option><option value="unfinished">Unfinished questions</option></select></label></div><p class="pipeline-notice" id="pipeline-coverage"></p><div class="question-list" id="pipeline-questions"></div><div class="question-detail-panel" id="question-detail"></div><p class="pipeline-notice">Local calculator/search execution has no separate live event; Tools shows observed model follow-up calls. A stage marked waiting has no confirming event yet. Question text, answers and grading content stay private.</p></div></section>
 <section class="section"><div class="section-heading"><h2>Model activity</h2><span class="status-tag">Readable question IDs · no question text</span></div><p class="section-description">Several questions may be active per model. Queued calls and replies are distinguished; a finished call does not mean a finished question. Preparation before a call is recorded is not visible here.</p><div class="panel model-panel"><table class="model-table"><thead><tr><th>Model</th><th>Active questions</th><th>Latest question activity</th><th>Reused calls</th><th>New starts</th><th>New successful calls</th><th>Latest state</th><th>Latest grading</th></tr></thead><tbody id="models"></tbody></table></div></section>
 <section class="section"><div class="section-heading"><h2>Recent request Gantt</h2><label class="filter" for="window">Time window <select id="window"><option value="300">Last 5 minutes</option><option value="900">Last 15 minutes</option><option value="3600">Last hour</option><option value="0">Total</option></select></label></div><div class="legend"><span><i class="dot" style="background:var(--queue)"></i>Queued · concurrency / key pacing</span><span><i class="dot" style="background:var(--success)"></i>Provider HTTP 200</span><span><i class="dot" style="background:var(--error)"></i>HTTP error</span></div><p class="axes"><strong>X: awake minutes since this container started.</strong> &nbsp; <strong>Y: model / question / stage</strong> — one row per completed request attempt.</p><p class="section-description">Newest 60 completed request attempts only. Queue time does not imply unused quota. Hover a bar for timing details.</p><div class="panel chart-panel" id="gantt"></div></section>
 <section class="section"><div class="section-heading"><h2>New generation starts per minute</h2></div><div class="legend"><span><i class="dot" style="background:var(--blue)"></i>New generation starts</span><span><i class="legend-line"></i>Shared HTTP ceiling · all request types</span></div><p class="axes"><strong>X: awake minutes since this container started.</strong> &nbsp; <strong>Y: new generation requests started per minute.</strong></p><div class="panel chart-panel" id="rate"></div><p class="call-note">Generation only: tokenizer and other HTTP requests also consume the shared quota. This chart does not measure total quota utilization.</p></section>
@@ -236,9 +265,9 @@ $('refresh-status').textContent='Updated '+when(d.generated_at)+' Zurich · snap
 if(d.container_status==='running'&&Date.now()-Date.parse(d.generated_at)>60000)$('stale').style.display='block';
 const timingAvailable=d.awake_timing_status!=='unavailable';
 const eta=d.eta_minutes?d.eta_minutes.map(m=>(m/60).toFixed(1)).join('–')+' h':'Not enough evidence yet';
-const cards=[['Awake elapsed',timingAvailable?mins(d.elapsed_seconds):'Unavailable'],['Configurations finished · may be partial',(d.finished_cases??d.completed_cases)+' / '+d.combinations.length],['Graded model / condition results',(d.graded_model_conditions??d.models.filter(m=>m.grading==='graded').length)+' / '+(d.model_count*d.combinations.length)],['Provisional ETA · low confidence',(d.finished_cases??d.completed_cases)===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['New successes / min',d.success_per_minute_10min],['Shared HTTP starts / min',d.total_rate_limit]];
+const cards=[['Awake elapsed',timingAvailable?mins(d.elapsed_seconds):'Unavailable'],['Configurations finished · may be partial',(d.finished_cases??d.completed_cases)+' / '+d.combinations.length],['Current run · graded results',(d.graded_model_conditions??d.models.filter(m=>m.grading==='graded').length)+' / '+(d.model_count*d.combinations.length)],['Provisional ETA · low confidence',(d.finished_cases??d.completed_cases)===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['New successes / min',d.success_per_minute_10min],['Shared HTTP starts / min',d.total_rate_limit]];
 $('cards').innerHTML=cards.map(([k,v],i)=>'<div class="card '+(i===3?'eta':'')+'"><div class="card-label">'+esc(k)+'</div><div class="number">'+esc(v)+'</div></div>').join('');
-$('cases').innerHTML=d.combinations.map(c=>{const state=d.cases[c]||'queued';return '<div class="pill '+esc(state)+' '+((d.active_cases||[d.active_case]).includes(c)?'active':'')+'"><strong>'+esc(c)+'</strong><span class="case-state">'+esc(state)+'</span></div>';}).join('');
+__PIPELINE_SCRIPT__
 $('models').innerHTML=d.models.map(m=>'<tr><td class="model-name">'+esc(m.model)+'</td><td class="questions-cell">'+((m.active_questions||[]).map(q=>'<div class="question-chip"><span class="question-id">'+esc(q.question)+'</span><span class="question-detail">'+esc((q.case?q.case+' · ':'')+q.stage)+'<br>'+esc(q.status)+'</span></div>').join('')||'<span class="question-detail">No recorded active call</span>')+'</td><td class="latest-cell">'+(m.latest_question?'<strong>'+esc(m.latest_question.question)+'</strong> · '+esc((m.latest_question.case?m.latest_question.case+' · ':'')+m.latest_question.stage)+'<br>'+esc(m.latest_question.status):'—')+'</td>'+[m.reused,m.started,m.success,m.last_status,m.grading].map(v=>'<td class="numeric">'+esc(v)+'</td>').join('')+'</tr>').join('');
 $('retries').innerHTML=Object.entries(d.retry_reasons).map(([k,v])=>'<div class="pill"><strong>'+esc(k)+'</strong><span>'+esc(v)+'</span></div>').join('')+'<div class="pill"><strong>429 cooldowns</strong><span>'+esc(d.cooldowns)+'</span></div>';
 $('events').innerHTML=d.events.slice().reverse().map(e=>'<tr>'+[when(e.time*1000),e.case,e.model||'—',e.event,e.status].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')||'<tr><td colspan="5" class="empty">No operational events recorded yet.</td></tr>';
@@ -256,6 +285,8 @@ keys.forEach((k,i)=>{const h=110*Math.min(1,(bins[k]||0)/maxCount),x=40+i*step;s
 $('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. System suspend time is excluded from elapsed time, chart axes and throughput. ETA is low confidence: a protocol-call proxy using the last 10 minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for tool rounds, retries and grading. It is not a measured completion percentage.';
 </script></main></body></html>'''
 
+
+PAGE=PAGE.replace('__PIPELINE_STYLE__',(Path(__file__).parent/'assets/monitor-pipeline.css').read_text()).replace('__PIPELINE_SCRIPT__',(Path(__file__).parent/'assets/monitor-pipeline.js').read_text())
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)

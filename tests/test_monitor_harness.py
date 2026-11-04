@@ -18,6 +18,16 @@ class HarnessMonitorTests(unittest.TestCase):
             (matrix/'config.json').write_text(json.dumps({'combinations':['calc','rag'],'models':['model-a','model-b'],
                 'jobs':[{'parent':'base','paper_id':'opaque'}], 'users':2,
                 'execution':{'requests_per_minute':15},'private_source':'PRIVATE_COURSE_NAME'}))
+            from ai_scientist.storage import file_hash,fingerprint
+            previous=repo/'results/matrices/previous';previous.mkdir()
+            prior=json.loads((matrix/'config.json').read_text());(previous/'config.json').write_text(json.dumps(prior))
+            prior['recovery']={'run_id':'previous','config_sha256':file_hash(previous/'config.json')}
+            (matrix/'config.json').write_text(json.dumps(prior))
+            (previous/'progress.log').write_text('\n'.join([
+                '2026-11-03T11:00:00+01:00 | Matrix case started | combination=calc',
+                '2026-11-03T11:00:01+01:00 | Grading completed | model=model-a status=graded',
+                '2026-11-03T11:00:02+01:00 | Grading completed | model=model-b status=ungraded',
+                '2026-11-03T11:00:03+01:00 | Matrix case completed | combination=calc status=partial']))
             component=repo/'results/pipe-invented';(component/'attempts/job').mkdir(parents=True)
             (component/'config.json').write_text(json.dumps({'strategy':'matrix-calc:solve-0','prompt':'SECRET_QUESTION'}))
             (component/'attempts/job/1.metadata.json').write_text(json.dumps({'started_at':'2026-11-04T10:00:01+00:00',
@@ -25,14 +35,14 @@ class HarnessMonitorTests(unittest.TestCase):
                 'request_payload':{'model':'public/model-a','messages':[{'content':'SECRET_QUESTION'}]}}))
             (component/'attempts/job/1.response.json').write_text('SECRET_ANSWER_NEVER_READ')
             from ai_scientist.storage import fingerprint
-            def call(qid, step, events):
+            def call(qid, step, events, origin="invented"):
                 variant='matrix-calc+course-rag-v2'
                 role=variant+':'+step
                 header='Transfer the draft solution for question ' if step=='format' else 'Solve ONLY question '
                 prompt='[TASK:harness-solve]\n'+header+qid+' (type: numeric) of the supplied question paper pages,\nSECRET_QUESTION'
                 cfg={'strategy':role,'prompt':prompt,'models':[{'key':'model-a'}],
                      'documents':[{'fingerprint':'packet'}]}
-                child='matrix-'+fingerprint(['invented',('calc','base','opaque')])[:48]
+                child='matrix-'+fingerprint([origin,('calc','base','opaque')])[:48]
                 name='pipe-'+fingerprint({'pipeline':child,'paper':'opaque','harness':variant,
                     'role':role,'model':'model-a','input':'packet','prompt':prompt})[:64]
                 folder=repo/'results'/name;folder.mkdir()
@@ -40,13 +50,18 @@ class HarnessMonitorTests(unittest.TestCase):
                 (folder/'journal.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
             call('Q16.1.Total_Assets','solve-1',[{'event':'request_started','attempt':1}])
             call('Q2','solve-0',[])
+            call('Q7','solve-0',[{'event':'result','status':'SECRET_KEY'}])
+            call('Q8','SECRET_KEY',[{'event':'result','status':'success'}])
+            call('Q5','solve-0',[{'event':'result','status':'success'}])
             call('Q3','format',[{'event':'request_started','attempt':1},{'event':'result','status':'success'}])
+            call('Q6','solve-0',[{'event':'result','status':'success'}],origin='previous')
             call('a17a1494e-6c74-7840-b74c-d76dce2e74d6','solve-0',[])
             log='\n'.join(['2026-11-04T11:00:00+01:00 | Matrix case started | combination=calc parent=base paper=opaque',
                 '2026-11-04T11:00:01+01:00 | Harness call reused | model=model-a role=matrix-calc:solve-0',
                 '2026-11-04T11:00:05+01:00 | Model request started | role=matrix-calc:solve-0 paper=opaque model=model-a attempt=1/3',
                 '2026-11-04T11:00:07+01:00 | Model completed | role=matrix-calc:solve-0 paper=opaque model=model-a status=success error_category=none',
                 '2026-11-04T11:00:07+01:00 | Model completed | role=matrix-calc:solve-0 paper=opaque model=model-a status=success error_category=none',
+                '2026-11-04T11:00:08+01:00 | Harness question unit completed | model=model-a unit='+fingerprint('Q5')[:12]+' status=answered case=calc',
                 'unknown event SECRET_KEY'])
             real=subprocess.run; docker_logs_calls=[]; container_status=['running']; journal_available=[True]
             def process(cmd,**kwargs):
@@ -83,6 +98,23 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertIn('tool follow-up',[q['stage'] for q in row['active_questions']])
             self.assertIn('waiting for request slot',[q['status'] for q in row['active_questions']])
             self.assertEqual(row['latest_question']['question'],'Q3')
+            details={c['name']:c for c in data['configuration_details']}
+            calc=details['calc']
+            self.assertEqual(calc['display_status'],'Recovering previous partial result')
+            self.assertEqual(calc['history']['graded_models'],1)
+            self.assertEqual(calc['history']['ungraded_models'],1)
+            self.assertEqual(calc['counts']['completed_units'],1)
+            questions={q['label']:q for q in calc['questions']}
+            q3=next(m for m in questions['Q3']['models'] if m['model']=='model-a')
+            self.assertEqual(q3['unit_status'],'pending','A successful formatting call is not a completed question')
+            self.assertEqual(q3['steps']['format'],'success')
+            q6=next(m for m in questions['Q6']['models'] if m['model']=='model-a')
+            self.assertEqual(q6['steps']['solve'],'available')
+            self.assertEqual(q6['steps']['grade'],'available')
+            self.assertEqual(q6['unit_status'],'pending','Prior call success does not complete a current unit')
+
+            self.assertEqual(next(m for m in questions['Q5']['models'] if m['model']=='model-a')['unit_status'],'answered')
+            self.assertEqual(next(m for m in questions['Q16.1']['models'] if m['model']=='model-a')['steps']['tools'],'running')
             page=(out/'index.html').read_text()
             self.assertIn('Active questions',page)
             self.assertIn('aria-label="Toggle light and dark theme"',page)
@@ -120,7 +152,7 @@ class HarnessMonitorTests(unittest.TestCase):
             concurrent=json.loads((out/'snapshot.json').read_text())
             self.assertEqual(concurrent['active_cases'],['calc','rag'])
             self.assertEqual(concurrent['models'][0]['grading_by_case'],{'calc':'graded','rag':'ungraded'})
-            self.assertEqual(concurrent['completed_question_units'],1)
+            self.assertEqual(concurrent['completed_question_units'],2)
             journal_available[0]=False
             with patch('subprocess.run',side_effect=process):
                 self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
@@ -128,6 +160,21 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual(unavailable['awake_timing_status'],'unavailable')
             self.assertIsNone(unavailable['elapsed_seconds'])
             self.assertIsNone(unavailable['eta_minutes'])
+            prior_snapshot=(out/'snapshot.json').read_bytes()
+            (previous/'config.json').write_text('{}')
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),1)
+            self.assertEqual((out/'snapshot.json').read_bytes(),prior_snapshot,'Changed ancestor proof must not publish history')
+
+
+    def test_monitor_script_entrypoint_runs_without_repository_on_import_path(self):
+        import os,sys
+        root=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            result=subprocess.run([sys.executable,str(root/'scripts/monitor_harness.py'),'--help'],
+                cwd=folder,env={**os.environ,'PYTHONPATH':str(root/'src')},capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('--run-id',result.stdout)
 
     def test_dashboard_theme_persists_and_rate_chart_keeps_empty_minutes(self):
         from scripts.monitor_harness import PAGE
@@ -143,6 +190,24 @@ class HarnessMonitorTests(unittest.TestCase):
                 'total_rate_limit':30,'cases':{},'active_case':'calc','retry_reasons':{},'cooldowns':0,
                 'events':[],'timeline':[],'generation_starts':[1,121],'collection_seconds':0.1,
                 'questions_per_paper_assumption':20}
+        sample['combinations']=['calc','rag']
+        def detail(name,label,status):
+            return {'name':name,'status':'running','display_status':'Recovering previous partial result' if name=='calc' else 'Running',
+                'history':{'status':'partial','graded_models':1,'ungraded_models':1} if name=='calc' else None,
+                'counts':{'completed_units':1,'answered_units':1,'unanswered_units':0,'expected_units':4,
+                          'active_units':1,'graded_models':0,'ungraded_models':0,'grading_active':0,'reused_calls':8,'new_starts':2},
+                'question_labels_observed':1,'expected_questions':2,
+                'stages':[{'key':'prepare','label':'Prepare / retrieve','state':'success','detail':'Ready'}],
+                'questions':[{'key':name+'-unit','label':label,'models':[
+                    {'model':m,'unit_status':'pending','stage':'solving · awaiting reply / retry',
+                     'steps':{'prepare':'success','solve':status,'tools':'not_needed','format':'queued','complete':'queued','grade':'queued'},
+                     'active':True,'previous_calls_available':2,'grading':'pending'} for m in ('model-a','model-b')]}]}
+        sample['configuration_details']=[detail('calc','Q1','queued'),detail('rag','Q2','running')]
+        inactive=dict(sample['configuration_details'][1]['questions'][0]['models'][0])
+        inactive.update(active=False,unit_status='answered')
+        sample['configuration_details'][1]['questions'].append({'key':'inactive','label':'Q3','models':[inactive]})
+        sample['models']=[{'model':m,'grading':'pending'} for m in ('model-a','model-b')]
+        sample['model_count']=2
         check=r"""
 const vm=require('node:vm'),assert=require('node:assert/strict');
 const input=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
@@ -160,6 +225,30 @@ function render(blockStorage=false){
  return {document,nodes};
 }
 let page=render();assert.equal(page.document.documentElement.dataset.theme,'light');
+assert.match(page.nodes['pipeline-summary'].innerHTML,/Recovering previous partial result/);
+assert.match(page.nodes['pipeline-history'].innerHTML,/1.*graded/);
+function click(node,key,value){node.onclick({target:{closest(){return {dataset:{[key]:value}};}}});}
+click(page.nodes.cases,'case','rag');
+assert.match(page.nodes['pipeline-summary'].innerHTML,/rag/);
+assert.match(page.nodes['pipeline-questions'].innerHTML,/Q2/);
+page.nodes['pipeline-filter'].value='active';page.nodes['pipeline-filter'].onchange();
+assert.doesNotMatch(page.nodes['pipeline-questions'].innerHTML,/Q3/);
+
+click(page.nodes['pipeline-questions'],'question','rag-unit');
+assert.match(page.nodes['question-detail'].innerHTML,/Model grade/);
+assert.match(page.nodes['question-detail'].innerHTML,/model-b/);
+page.nodes['pipeline-model'].value='model-a';page.nodes['pipeline-model'].onchange();
+assert.doesNotMatch(page.nodes['question-detail'].innerHTML,/model-b/);
+page=render();assert.equal(page.nodes['pipeline-model'].value,'model-a');
+assert.match(page.nodes['pipeline-summary'].innerHTML,/rag/);
+assert.match(page.nodes['question-detail'].innerHTML,/Q2/);
+page.nodes['pipeline-filter'].value='all';page.nodes['pipeline-filter'].onchange();
+click(page.nodes['pipeline-questions'],'question','inactive');
+assert.match(page.nodes['question-detail'].innerHTML,/Q3/);
+page.nodes['pipeline-filter'].value='active';page.nodes['pipeline-filter'].onchange();
+assert.doesNotMatch(page.nodes['question-detail'].innerHTML,/Q3/);
+
+
 page.nodes['theme-toggle'].onclick();assert.equal(page.document.documentElement.dataset.theme,'dark');
 assert.equal(page.nodes['theme-toggle']['aria-pressed'],'true');
 page=render();assert.equal(page.document.documentElement.dataset.theme,'dark');

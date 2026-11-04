@@ -285,6 +285,29 @@ grading separately. Overlapping cases retain separate grading rows; a finished
 partial condition is distinct from a fully complete condition. Its
 ETA is a broad protocol-call proxy, not a count of completed question units.
 
+The configuration cards open a pipeline view. Select a numeric question/subpart
+ID, then optionally one model, to inspect Prepare → Solve → Tools/follow-up →
+Format → Question result → Model grade. The model and active/unfinished question
+filters and expanded question persist across refreshes, scoped to the run.
+Question text, answers and grading content are never included.
+
+Each configuration shows verified finished/answered/unanswered question-unit
+counts and current grading separately from API call counts. Historical partial
+results come from the explicit hash-verified recovery ancestry's operational logs;
+for example, a saved grade remains visible as prior evidence while this run
+verifies its checkpoint. Prior successful calls are marked as available, not
+counted as newly executed or as completed question units. Only explicit unit
+completion events advance question progress. Grading is for the whole model/paper,
+so the repeated Model grade node is not an independent judge call per question.
+
+The observer reads only fixed task headers to derive numeric labels and joins
+those labels to opaque completion-event hashes. It checks deterministic membership
+against this run and its verified ancestors, never opens response bodies, and
+retains only sanitized metadata. A changed historical configuration proof preserves
+the last published snapshot instead of displaying unverified history. Local tool
+execution has no separate live event; the tools node shows observed follow-up
+calls. Waiting/unobserved stages are explicit rather than guessed from call counts.
+
 The Gantt time-window selector offers last 5 minutes, last 15 minutes, last hour
 and total elapsed time; its selection persists across refreshes where local browser
 storage is available. The chart still uses the newest 60 completed attempts to keep
