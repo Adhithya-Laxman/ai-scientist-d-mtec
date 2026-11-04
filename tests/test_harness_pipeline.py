@@ -90,6 +90,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                             "source": "synthetic deployment"} for key in ("qwen3-8b", "qwen3.8-27b")}
         self.roles, self.harness_texts = [], []
         self.fail_check_for = None
+        self.empty_solve_for = None
 
     def pdf(self, role, name, text):
         path = self.repo / "data/organized" / role / "Invented Course" / name
@@ -138,7 +139,9 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.harness_texts.append(text)
             qid = "Q1" if "question Q1" in text else "Q2"
             if role == "TASK:harness-solve":
-                if qid == "Q1" and "Exact calculator results" not in text:
+                if self.empty_solve_for == (model, qid):
+                    reply = " "
+                elif qid == "Q1" and "Exact calculator results" not in text:
                     reply = "Count the options.\n```calc\noptions = 1 + 1\n```"
                 else:
                     reply = f"Worked solution for {qid}. Final answer: done"
@@ -222,6 +225,43 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows["qwen3.8-27b"]["grading_status"], "graded")
         self.assertEqual(summary["ALL MODELS"]["pairs"], 1)
         self.assertEqual([s["status"] for s in statuses.values()], ["partial"])
+
+    async def test_v2_grades_paper_with_failed_question_unanswered(self):
+        await self.baseline()
+        self.fail_check_for = "SwissAI-Research/Qwen/Qwen3-8B"
+        self.empty_solve_for = ("SwissAI-Research/Qwen/Qwen3-8B", "Q1")
+        directory, statuses, summary = await self.harness(first=1, variant="harness-v2")
+        rows = {row["model_key"]: row for row in self.scores(directory)}
+        self.assertEqual(rows["qwen3-8b"]["solver_status"], "success")
+        self.assertEqual(rows["qwen3-8b"]["grading_status"], "graded")
+        self.assertIn("harness_unanswered_questions:1", rows["qwen3-8b"]["fallbacks"])
+        self.assertIn("harness_salvaged_answers:1", rows["qwen3-8b"]["fallbacks"])
+        self.assertEqual(rows["qwen3.8-27b"]["grading_status"], "graded")
+        self.assertEqual(summary["ALL MODELS"]["pairs"], 2)
+        paper = next((directory / "papers").iterdir())
+        final = json.loads((paper / "harness_final.json").read_text())
+        records = {item["question_id"]: item for item in final["models"]["qwen3-8b"]}
+        self.assertFalse(records["Q1"]["answered"])
+        self.assertTrue(records["Q2"]["salvaged"])
+        trace = json.loads((paper / "harness_trace.json").read_text())
+        units = {unit["question_id"]: unit for unit in trace["models"]["qwen3-8b"]}
+        self.assertTrue(units["Q1"]["counted_unanswered"])
+        for text in self.harness_texts:
+            for private in ("REFERENCE_SECRET", "allowed_points", "max_points", "Credit a valid explanation"):
+                self.assertNotIn(private, text)
+
+    async def test_solve_only_then_resume_grades_without_solving_again(self):
+        await self.baseline()
+        directory, statuses, summary = await self.harness(first=1, variant="harness-v2", solve_only=True)
+        self.assertEqual([s["status"] for s in statuses.values()], ["solved"])
+        self.assertEqual(summary, {})
+        self.assertFalse((directory / "scores.csv").exists())
+        paper = next((directory / "papers").iterdir())
+        self.assertFalse((paper / "grades").exists())
+        solved = len(self.harness_texts)
+        directory, statuses, _ = await self.harness(first=1, variant="harness-v2", resume=True)
+        self.assertEqual(len(self.harness_texts), solved)
+        self.assertEqual({row["grading_status"] for row in self.scores(directory)}, {"graded"})
 
     async def test_variants_and_model_subset(self):
         await self.baseline()
