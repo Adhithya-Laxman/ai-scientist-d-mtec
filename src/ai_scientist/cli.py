@@ -208,6 +208,22 @@ def main(argv=None):
         return 1
 
 
+def _api_keys(repo, count):
+    """Select distinct numbered credentials without exposing their values."""
+    if type(count) is not int or count < 1:
+        raise PipelineError("API key count must be a positive integer.")
+    keys = []
+    for number in range(1, count + 1):
+        name = "SWISSAI_RESEARCH_API_KEY" + (str(number) if number > 1 else "")
+        value = _api_key(repo, name)
+        if not value or "\n" in value or "\r" in value:
+            raise PipelineError(f"Configure {name} locally before requesting {count} keys.")
+        if value in keys:
+            raise PipelineError("Selected keys must be distinct and belong to independently limited users.")
+        keys.append(value)
+    return keys
+
+
 def _api_key(repo, name="SWISSAI_RESEARCH_API_KEY"):
     """Read one literal credential; never execute shell code from an environment file."""
     value = os.environ.get(name)

@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import fcntl
 from pathlib import Path
 import time
 import uuid
@@ -45,13 +46,28 @@ class RunOptions:
 
 
 class _StartLimiter:
-    def __init__(self, rate, sleep, clock):
+    def __init__(self, rate, sleep, clock, state_file=None):
         self.interval, self.sleep, self.clock = 60 / rate, sleep, clock
         self.next_start = 0.0
         self.lock = asyncio.Lock()
+        self.state_file = state_file
 
     async def wait(self):
         async with self.lock:
+            if self.state_file is not None:
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                with self.state_file.open("a+") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    stream.seek(0)
+                    saved = stream.read().strip()
+                    now = self.clock()
+                    next_start = max(float(saved) if saved else 0, now)
+                    stream.seek(0)
+                    stream.truncate()
+                    stream.write(str(next_start + self.interval))
+                    stream.flush()
+                await self.sleep(max(0, next_start - now))
+                return
             delay = max(0, self.next_start - self.clock())
             if delay:
                 await self.sleep(delay)
@@ -61,11 +77,27 @@ class _StartLimiter:
 class Execution:
     """One client and global scheduler across any number of pipeline stages."""
 
-    def __init__(self, api_key, *, options=RunOptions(), transport=None, sleep=asyncio.sleep, clock=time.monotonic):
-        if not api_key or "\n" in api_key or "\r" in api_key:
+    def __init__(self, api_key, *, api_keys=(), options=RunOptions(), transport=None, sleep=asyncio.sleep,
+                 clock=time.monotonic, rate_limit_dir=None, wall_clock=time.time):
+        keys = [api_key, *api_keys]
+        if any(not isinstance(key, str) or not key or "\n" in key or "\r" in key for key in keys):
             raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
+        keys = list(dict.fromkeys(keys))
         self.options, self.sleep, self.clock = options, sleep, clock
         self.limiter = _StartLimiter(options.requests_per_minute, sleep, clock)
+        # Each entry must belong to an independently limited, authorized user.
+        self._credentials = []
+        for i, key in enumerate(keys):
+            if rate_limit_dir is None:
+                limiter = self.limiter if i == 0 else _StartLimiter(options.requests_per_minute, sleep, clock)
+            else:
+                path = Path(rate_limit_dir) / (fingerprint(key) + ".quota")
+                limiter = _StartLimiter(options.requests_per_minute, sleep, wall_clock, path)
+            self._credentials.append((key, limiter))
+        self.limiter = self._credentials[0][1]
+        self.credential_count = len(keys)
+        self._credential_index = 0
+        self._request_counts = {}
         self.semaphore = asyncio.Semaphore(options.concurrency)
         self.client = httpx.AsyncClient(base_url=BASE_URL, headers={"Authorization": f"Bearer {api_key}"},
             transport=transport, follow_redirects=False, limits=httpx.Limits(max_connections=options.concurrency),
@@ -80,9 +112,17 @@ class Execution:
 
     async def post(self, payload, started, endpoint="chat/completions"):
         async with self.semaphore:
-            await self.limiter.wait()
+            key, limiter = self._credentials[self._credential_index % len(self._credentials)]
+            self._credential_index += 1
+            await limiter.wait()
             started()
-            return await self.client.post(endpoint, json=payload)
+            self._request_counts[endpoint] = self._request_counts.get(endpoint, 0) + 1
+            return await self.client.post(endpoint, json=payload, headers={"Authorization": f"Bearer {key}"})
+
+    def statistics(self):
+        """Requests started by this execution; cached historical requests are excluded."""
+        return {"requests_started": sum(self._request_counts.values()),
+                "by_endpoint": dict(self._request_counts), "independent_users": self.credential_count}
 
     async def catalogue(self, keys):
         from .models.catalogue import selection
@@ -249,7 +289,7 @@ async def run(inputs, model_keys, **kwargs):
 
 async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=None, transport=None,
               options=RunOptions(), resume=False, strategy=baseline, sleep=asyncio.sleep, clock=time.monotonic,
-              deployment_limits=None, input_counter=None, execution=None):
+              deployment_limits=None, input_counter=None, execution=None, preserve_images=False):
     """Execute explicit prepared artifacts; role-scoped callers control their inputs."""
     if execution is None and (not api_key or "\n" in api_key or "\r" in api_key):
         raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
@@ -264,7 +304,8 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
     if (options.remote_tokenizer or model_keys == ["all"]) and execution is None:
         async with Execution(api_key, options=options, transport=transport, sleep=sleep, clock=clock) as shared:
             return await run_prepared(papers, model_keys, repo=repo, run_id=run_id, resume=resume,
-                strategy=strategy, deployment_limits=deployment_limits, input_counter=input_counter, execution=shared)
+                strategy=strategy, deployment_limits=deployment_limits, input_counter=input_counter, execution=shared,
+                preserve_images=preserve_images)
     catalogue = None
     if model_keys == ["all"]:
         if resume:
@@ -297,11 +338,12 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                     payloads[key], plans[key] = payload, {**plan, "adaptations": adaptations + plan.get("adaptations", [])}
                     break
                 except UnsupportedInput as error:
-                    if delivered.mode == "images" and delivered.markdown.strip() and _image_rejected(getattr(error, "provider_message", "")):
+                    image_rejected = delivered.mode == "images" and _image_rejected(getattr(error, "provider_message", ""))
+                    if image_rejected and delivered.markdown.strip() and not preserve_images:
                         delivered = replace(delivered, mode="markdown")
                         adaptations.append("images_rejected_text_fallback")
                         continue
-                    plans[key] = {"blocked": getattr(error, "category", "unsupported_input"),
+                    plans[key] = {"blocked": "image_limit" if image_rejected else getattr(error, "category", "unsupported_input"),
                                   "limits_fingerprint": fingerprint((deployment_limits or {}).get(model.MODEL.key))}
                     break
             deliveries[key] = delivered
@@ -396,9 +438,11 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                             counts = _context_counts(response.text) if response.status_code in {400, 413, 422} else None
                             if counts and counts[1] >= counts[0]:
                                 record["error_category"] = "context_limit"
+                            if preserve_images and response.status_code in {400, 413, 422} and _image_rejected(response.text):
+                                record["error_category"] = "image_limit"
                             if response.status_code in {400, 413, 422} and attempt < options.max_attempts:
                                 updated, reason = _parameter_adaptation(payload, response.text)
-                                if (updated is None and record["input_mode"] == "images" and paper.markdown.strip()
+                                if (not preserve_images and updated is None and record["input_mode"] == "images" and paper.markdown.strip()
                                         and _image_rejected(response.text)):
                                     delivered = replace(paper, mode="markdown")
                                     updated = strategy.build_request(model, delivered)
