@@ -1,0 +1,25 @@
+services:
+  ai-scientist:
+    image: ${AI_SCIENTIST_RAG_IMAGE:-ai-scientist-d-mtec:rag}
+    build:
+      args:
+        RAG_EXTRA: rag-vision
+    environment:
+      QDRANT_URL: http://qdrant:6333
+    depends_on:
+      qdrant:
+        condition: service_started
+  qdrant:
+    image: qdrant/qdrant:v1.19.1
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - course-rag-vectors:/qdrant/storage
+
+volumes:
+  course-rag-vectors:

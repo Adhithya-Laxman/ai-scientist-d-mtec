@@ -4,6 +4,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.21 /uv /usr/local/bin/uv
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates chromium fonts-dejavu-core git libreoffice-writer \
+       libreoffice-impress tesseract-ocr \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 scientist
 
@@ -18,10 +19,11 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 WORKDIR /opt/app
+ARG RAG_EXTRA=harness
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --extra test --extra toolkit --extra harness --no-install-project
+RUN uv sync --locked --no-dev --extra test --extra toolkit --extra harness --extra "$RAG_EXTRA" --no-install-project
 COPY src/ src/
-RUN uv sync --locked --no-dev --extra test --extra toolkit --extra harness --no-editable \
+RUN uv sync --locked --no-dev --extra test --extra toolkit --extra harness --extra "$RAG_EXTRA" --no-editable \
     && mkdir -p /workspace/ai-scientist-d-mtec \
     && chown scientist:scientist /workspace/ai-scientist-d-mtec
 

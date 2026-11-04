@@ -1,0 +1,12 @@
+# Native Docker Engine with NVIDIA Container Toolkit; GPU PyTorch, no CPU embedding fallback.
+services:
+  ai-scientist:
+    image: ${AI_SCIENTIST_GPU_IMAGE:-ai-scientist-d-mtec:rag-gpu}
+    build:
+      args:
+        RAG_EXTRA: vision
+    runtime: nvidia
+    gpus: all
+    cpu_shares: 4096
+    environment:
+      PYTHONPATH: /opt/app/src
