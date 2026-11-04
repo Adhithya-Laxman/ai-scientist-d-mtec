@@ -98,8 +98,9 @@ def configuration_details(combinations, models, expected_questions, cases, histo
                 'reused_calls':metrics.get(case,{}).get('reused',0),'new_starts':metrics.get(case,{}).get('starts',0)}
         status=cases.get(case,'queued');prior=history.get(case)
         recovering=status=='running' and prior is not None
-        display=('Recovering previous partial result' if recovering and prior['status']=='partial' else
-                 'Continuing interrupted result' if recovering else status.title())
+        recovery_labels={'partial':'Recovering previous partial result','interrupted':'Continuing interrupted result',
+                         'complete':'Verifying previous completed result','failed':'Recovering previous failed result'}
+        display=recovery_labels[prior['status']] if recovering else status.title()
         terminal=status in {'complete','partial','failed'}
         stages=[{'key':'prepare','label':'Prepare / retrieve','state':'success' if phase.get('prepared') else 'running' if status=='running' else 'queued',
                  'detail':'Frozen inputs ready' if phase.get('prepared') else 'Preparation not yet confirmed'},
@@ -107,7 +108,7 @@ def configuration_details(combinations, models, expected_questions, cases, histo
                  'detail':f'{len(completed)} / {expected} units finished'},
                 {'key':'grade','label':'Model grading','state':'success' if grades==len(models) else 'failed' if terminal and ungraded else 'running' if counts['grading_active'] else 'queued',
                  'detail':f'{grades} graded · {ungraded} ungraded · {counts["grading_active"]} active'},
-                {'key':'report','label':'Final report','state':'success' if status=='complete' else 'failed' if terminal else 'queued',
+                {'key':'report','label':'Final report','state':'success' if status in {'complete','partial'} else 'failed' if terminal else 'queued',
                  'detail':status.title() if terminal else 'Awaiting case finalization'}]
         result.append({'name':case,'status':status,'display_status':display,'history':prior,'counts':counts,
                        'question_labels_observed':len(labels),'expected_questions':expected_questions,

@@ -160,6 +160,18 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual(unavailable['awake_timing_status'],'unavailable')
             self.assertIsNone(unavailable['elapsed_seconds'])
             self.assertIsNone(unavailable['eta_minutes'])
+            prior_log=(previous/'progress.log').read_text()
+            (previous/'progress.log').write_text(prior_log.replace('status=partial','status=complete').replace('status=ungraded','status=graded'))
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
+            verifying=json.loads((out/'snapshot.json').read_text())
+            self.assertEqual(verifying['configuration_details'][0]['display_status'],'Verifying previous completed result')
+            log+='\n2026-11-04T11:01:04+01:00 | Matrix case completed | combination=calc status=partial case=calc'
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
+            finalized=json.loads((out/'snapshot.json').read_text())
+            final_calc=next(c for c in finalized['configuration_details'] if c['name']=='calc')
+            self.assertEqual(final_calc['stages'][-1]['state'],'success','A partial result can still finish reporting successfully')
             prior_snapshot=(out/'snapshot.json').read_bytes()
             (previous/'config.json').write_text('{}')
             with patch('subprocess.run',side_effect=process):
