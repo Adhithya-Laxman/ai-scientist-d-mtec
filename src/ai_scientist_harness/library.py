@@ -44,6 +44,7 @@ async def prepare_library(repo, run_id, execution, vectors, visual_encoder, *, w
     from functools import partial
     import multiprocessing
     from time import perf_counter
+    import traceback
     import uuid
 
     from ai_scientist.preparation import prepare_document
@@ -145,7 +146,15 @@ async def prepare_library(repo, run_id, execution, vectors, visual_encoder, *, w
                 result = await action()
                 states[identity] = {'kind': kind, 'id': identity, 'status': 'complete', **result}
             except Exception as error:
-                states[identity] = {'kind': kind, 'id': identity, 'status': 'failed', 'error_category': type(error).__name__}
+                code = re.search(r'\b(?:http_\d{3}|transport_error)\b', str(error))
+                frames = traceback.extract_tb(error.__traceback__)
+                location = next((f'{Path(f.filename).name}:{f.name}:{f.lineno}' for f in reversed(frames)
+                                 if 'ai_scientist' in str(Path(f.filename).parent)), 'external_dependency')
+                states[identity] = {'kind': kind, 'id': identity, 'status': 'failed',
+                    'error_category': type(error).__name__, 'error_code': code[0] if code else 'unclassified',
+                    'error_location': location}
+                logger.info('Library item failed | kind=%s id=%s error=%s code=%s location=%s',
+                    kind, identity, type(error).__name__, states[identity]['error_code'], location)
             counts = report()['counts']
             logger.info('Library preparation completed | kind=%s id=%s status=%s courses=%s papers=%s failed=%s',
                         kind, identity, states[identity]['status'], counts['courses_complete'], counts['papers_complete'], counts['failed'])

@@ -12,6 +12,28 @@ from ai_scientist.runner import Execution
 
 
 class QueryPrecomputeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_library_failure_reports_http_cause_without_document_content(self):
+        from ai_scientist_harness.library import prepare_library
+        class Encoder:
+            descriptor = {'model': 'invented-gpu', 'revision': 'one'}
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo / '.gitignore').write_text('data/\nresults/\n')
+            lecture = repo / 'data/organized/context/Invented Course/lecture.md'
+            lecture.parent.mkdir(parents=True)
+            lecture.write_text('PRIVATE_LECTURE_CONTENT')
+            (repo / 'data/organized/questions').mkdir(parents=True)
+            async with Execution('invented', transport=httpx.MockTransport(lambda r: httpx.Response(429)),
+                                 sleep=lambda _: _done()) as execution, \
+                    httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(
+                        lambda r: httpx.Response(500))) as vectors:
+                result = await prepare_library(repo, 'failed-library', execution, vectors, Encoder(), workers=1)
+            self.assertEqual(result['counts']['failed'], 1)
+            self.assertEqual(result['items'][0]['error_code'], 'http_429')
+            self.assertTrue(result['items'][0]['error_location'])
+            self.assertNotIn('PRIVATE_LECTURE_CONTENT', json.dumps(result))
+
     async def test_prepared_text_and_visual_queries_are_reused_from_the_database(self):
         from ai_scientist_harness.query_vectors import query_vectors
 

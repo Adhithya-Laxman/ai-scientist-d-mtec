@@ -174,11 +174,18 @@ All experiment outputs stay ignored:
 - `data/rag/query_embeddings/` and `papers/`: reusable query vectors and paper indexes.
 - `data/rag/library_runs/<run-id>/status.json` and `progress.log`: item counts,
   failures, elapsed time and content-free progress for the bulk job.
+
 - Index sibling `evidence/`: frozen selected chunks, provenance, actual reranker,
   query scope, limitations and fallback labels.
 - `data/rag/timings/<run-id>.json` and `.log`: cycle timing and content-free progress.
 - `results/pipelines/<run-id>/`: scores, paired comparisons, report, frozen config,
   per-paper retrieval traces, `timings.json` and `cycle_timing.json`.
+
+New library failures record their exception class, a recognized HTTP/transport
+code where available, and a source-code location. They never log document text
+or the raw exception message. HTTP 429 retries remain bounded; an exhausted item
+is recorded as failed while later items continue. A prepared item is not proof
+that every course or paper has finished successfully.
 
 Wall-clock measurements separate course preparation, question preparation, solver
 graph and grading. Summed request durations can exceed wall time under concurrency.
