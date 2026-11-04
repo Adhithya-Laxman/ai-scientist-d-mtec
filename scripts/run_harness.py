@@ -27,7 +27,7 @@ def main(argv=None):
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--run-id", required=True, help="new harness run ID")
     parser.add_argument("--from-run", required=True, help="finished baseline pipeline run to reuse and compare against")
-    parser.add_argument("--strategy", choices=sorted(VARIANTS), default="harness-v1")
+    parser.add_argument("--strategy", choices=sorted(VARIANTS), default="harness-v2")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--first", type=int, help="the first N papers of the baseline run")
     selection.add_argument("--papers", nargs="+", type=int, help="paper numbers in the baseline run's order, e.g. 1 2 3")
@@ -37,6 +37,8 @@ def main(argv=None):
     parser.add_argument("--requests-per-minute", type=float, help="request starts per minute (max 15); default: baseline's")
     parser.add_argument("--request-timeout", type=float, help="read timeout per attempt in seconds; 0 disables it")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--solve-only", action="store_true",
+                        help="save answers without grading; grade later with the same command, --resume and no --solve-only")
     args = parser.parse_args(argv)
     try:
         repo = args.repo.resolve()
@@ -58,11 +60,14 @@ def main(argv=None):
             async with Execution(_api_key(repo), options=RunOptions(**options)) as execution:
                 return await run_harness(repo, args.run_id, args.from_run, args.strategy, execution=execution,
                                          toolkit=toolkit, papers=args.papers, first=args.first,
-                                         models=args.models, resume=args.resume)
+                                         models=args.models, resume=args.resume, solve_only=args.solve_only)
 
         print(f"Harness {args.run_id} ({args.strategy}) on baseline run {args.from_run}; unattended execution starting.", flush=True)
         directory, statuses, summary = asyncio.run(execute())
         counts = Counter(paper["status"] for paper in statuses.values())
+        if args.solve_only:
+            print(f"Papers: solved={counts['solved']}, failed={counts['failed']}. Grade later with --resume and without --solve-only.")
+            return 2 if counts["failed"] else 0
         print(f"Papers: complete={counts['complete']}, partial={counts['partial']}, failed={counts['failed']}.")
         overall = summary.get("ALL MODELS")
         if overall:
