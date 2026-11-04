@@ -24,6 +24,7 @@ from ai_scientist.storage import file_hash, fingerprint, read_json, require_priv
 
 from .checks import cited_ids, parse_lenient, unanswered
 from .graph import MODEL_FAILURES, run_jobs
+from .web_search import WebSearcher, run_search_blocks
 
 
 def _part(repo, run_id):
@@ -96,9 +97,10 @@ def _unit_paper(prepared, question, mapping, unit_id):
 class _Calls:
     """Model calls for one (model, question) job; records every component run."""
 
-    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper, *, modules=(), job=None):
+    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper, *, modules=(), job=None, searcher=None):
         self.pipeline, self.source, self.paper_dir, self.variant = pipeline, source, paper_dir, variant
         self.model, self.qid, self.paper = model, qid, paper
+        self.searcher, self.search_logs = searcher, []
         self.question_paper = paper
         self.parts, self.records, self.states, self.adaptations = [], [], [], []
         self.modules, self.job, self.module_traces = modules, job, []
@@ -188,6 +190,13 @@ class _Calls:
                 error = "invalid_harness_answer"
         return {"answer": None, "error_category": error, "text": text}
 
+    async def search(self, blocks):
+        if not self.searcher:
+            return "Web search is disabled in this configuration."
+        text = await run_search_blocks(blocks, self.searcher.search)
+        self.search_logs.append({"queries": blocks, "result": text})
+        return text
+
 
 async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None):
     """Run the harness for every pipeline model on one paper; returns a grade()-ready checkpoint."""
@@ -220,13 +229,17 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
                             for qid in sorted(ids)]
         for module in preparing:
             await module.prepare(preparation_jobs, pipeline.execution, **(module_resources or {}).get(module.id, {}))
+
+    cache_dir = pipeline.repo / "data/cache/web_search"
+    searcher = WebSearcher(cache_dir=cache_dir) if variant.websearch else None
+
     jobs, calls = [], {}
     for model in pipeline.models:
         for unit in guide["questions"]:
             job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "course": prepared["course"],
                    "question_ids": sorted(ids), "question_fingerprint": unit_papers[unit["id"]].fingerprint}
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
-                unit_papers[unit["id"]], modules=modules, job=job)
+                unit_papers[unit["id"]], modules=modules, job=job, searcher=searcher)
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))
@@ -307,6 +320,7 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             state = {**states[0], "components": components[model], "effective_input_mode": merged["input_mode"],
                      "visual_information_omitted": omitted,
                      "adaptations": list(dict.fromkeys(["langgraph_harness:" + variant.name]
+                                        + (["langgraph_harness:websearch"] if variant.websearch else [])
                                         + (["question_map_unavailable_full_paper_context"] if full_context else [])
                                         + ([f"harness_unanswered_questions:{len(unanswered_ids)}"] if unanswered_ids else [])
                                         + ([f"harness_salvaged_answers:{sum(i.get('salvaged', False) for i in items)}"]
@@ -329,6 +343,8 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             trace["models"][model] = [{"question_id": item["qid"], "answered": bool(item["answer"]),
                                        "error_category": item["error_category"], "calc_rounds": item["calc_rounds"],
                                        "calc_results": item["calc_results"], "steps": item["steps"],
+                                       "search_rounds": item.get("search_rounds", 0),
+                                       "search_results": item.get("search_results", []),
                                        "model_calls": sum(bool(r["attempt_count"]) for r in call.records),
                                        "request_attempts": sum(r["attempt_count"] for r in call.records),
                                        "blocked_preflights": sum(not r["attempt_count"] for r in call.records),
