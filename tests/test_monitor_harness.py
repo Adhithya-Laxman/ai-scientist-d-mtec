@@ -75,6 +75,8 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertIn('aria-label="Toggle light and dark theme"',page)
             self.assertIn('poppins-latin.woff2',page)
             self.assertIn('localStorage',page)
+            for option in ('value="300">Last 5 minutes','value="900">Last 15 minutes','value="3600">Last hour','value="0">Total'):
+                self.assertIn(option,page)
             self.assertNotIn('https://fonts.googleapis.com',page)
             self.assertNotIn('https://fonts.gstatic.com',page)
             self.assertEqual((out/'poppins-latin.woff2').read_bytes()[:4],b'wOF2')
@@ -113,15 +115,15 @@ class HarnessMonitorTests(unittest.TestCase):
         check=r"""
 const vm=require('node:vm'),assert=require('node:assert/strict');
 const input=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
-let saved=null;
+const saved={};
 function render(blockStorage=false){
  const nodes={};
  const document={documentElement:{dataset:{}},getElementById(id){return nodes[id]??=(
    {textContent:id==='data'?JSON.stringify(input.sample):'',innerHTML:'',style:{},value:'600',
     setAttribute(key,value){this[key]=value;}});}};
  const context={document,matchMedia:()=>({matches:false}),localStorage:{
-   getItem(){if(blockStorage)throw Error('blocked');return saved;},
-   setItem(key,value){if(blockStorage)throw Error('blocked');saved=value;}}};
+   getItem(key){if(blockStorage)throw Error('blocked');return saved[key]||null;},
+   setItem(key,value){if(blockStorage)throw Error('blocked');saved[key]=value;}}};
  vm.createContext(context);
  for(const script of input.scripts)vm.runInContext(script,context);
  return {document,nodes};
@@ -132,6 +134,14 @@ assert.equal(page.nodes['theme-toggle']['aria-pressed'],'true');
 page=render();assert.equal(page.document.documentElement.dataset.theme,'dark');
 page.nodes['theme-toggle'].onclick();assert.equal(page.document.documentElement.dataset.theme,'light');
 assert.match(page.nodes.rate.innerHTML,/Minute 1: 0 generation starts/);
+page.nodes.window.value='3600';page.nodes.window.onchange();
+page=render();assert.equal(page.nodes.window.value,'3600');
+input.sample.elapsed_seconds=4000;input.sample.timeline=[
+ {model:'model-a',question:'Q1',step:'solve-0',queued:80,sent:90,ended:100,status:200},
+ {model:'model-a',question:'Q2',step:'solve-0',queued:3800,sent:3850,ended:3900,status:200}];
+page=render();assert.match(page.nodes.gantt.innerHTML,/Q2/);assert.doesNotMatch(page.nodes.gantt.innerHTML,/Q1/);
+page.nodes.window.value='0';page.nodes.window.onchange();assert.match(page.nodes.gantt.innerHTML,/Q1/);
+page=render();assert.equal(page.nodes.window.value,'0');
 page=render(true);page.nodes['theme-toggle'].onclick();
 assert.equal(page.document.documentElement.dataset.theme,'dark');
 console.log('Synthetic theme persistence, blocked storage, zero-minute chart: passed');

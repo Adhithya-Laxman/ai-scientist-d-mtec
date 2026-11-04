@@ -255,6 +255,11 @@ the same labels where available. No solver restart or extra API request is neede
 It reports call activity and verified grading/case completion separately. Its
 ETA is a broad protocol-call proxy, not a count of completed question units.
 
+The Gantt time-window selector offers last 5 minutes, last 15 minutes, last hour
+and total elapsed time; its selection persists across refreshes where local browser
+storage is available. The chart still uses the newest 60 completed attempts to keep
+observation overhead bounded.
+
 The dashboard includes light and dark themes; light mode uses a white background.
 The theme button saves its preference locally across automatic refreshes, falling
 back to the system theme when no preference is saved. Poppins regular and semibold
