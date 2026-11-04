@@ -138,7 +138,7 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         models=_read(repo/'results/pipelines'/parent/'config.json')['models']
     origins,history=recovery_history(repo,run_id,config,models)
     phases={};grading={};metrics={}
-    active='Preparing';cases={};calls=Counter();retry=Counter();reused=0;starts=[];successes=[];events=[];units={};reused_by_case=Counter()
+    active='Preparing';cases={};calls=Counter();retry=Counter();reused=0;starts=[];successes=[];events=[];units={};unit_times={}
     by_model={model:{'model':model,'success':0,'reused':0,'started':0,'grading':'pending','grading_by_case':{},'last_status':'waiting'} for model in models}
     for line in lines:
         try:when=datetime.fromisoformat(line.split(' | ')[0]).timestamp()
@@ -160,7 +160,7 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         if 'Grading completed' in line and model in by_model:grading.setdefault(event_case,{})[model]=fields.get('status','unknown')
         if 'Harness call reused' in line:
             measure['reused']+=1
-            reused+=1;reused_by_case[event_case]+=1
+            reused+=1
             if row:row['reused']+=1
         elif 'Model request started' in line:
             starts.append(when);measure['starts']+=1
@@ -175,7 +175,9 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         elif 'Grading completed' in line:
             if row:row['grading_by_case'][event_case]=fields.get('status','unknown')
         elif 'Harness question unit completed' in line:
-            units[(event_case,model,fields.get('unit'))]=fields.get('status','unknown')
+            key=(event_case,model,fields.get('unit'))
+            units[key]=fields.get('status','unknown')
+            unit_times.setdefault(key,when)
         if any(word in line for word in ('Matrix case ','Model retry scheduled','Grading completed')):
             events.append({'time':when,'case':event_case,'model':model or '',
                 'event':'case' if 'Matrix case ' in line else 'grading' if 'Grading completed' in line else 'retry',
@@ -223,11 +225,11 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
     done=sum(s=='complete' for s in cases.values())
     finished=sum(s in {'complete','partial','failed'} for s in cases.values())
     unfinished={c for c in combinations if cases.get(c) not in {'complete','partial','failed'}}
-    # Protocol call floor is an ETA proxy, never a question-completion percentage.
-    minimum=sum(questions*len(models)*(1 if c in {'rag','none'} else 2) for c in combinations if c in unfinished)*len(config['jobs'])
-    spent=sum(c in unfinished for _,c in successes)+sum(reused_by_case[c] for c in unfinished)
-    remaining=max(0,minimum-spent)
-    eta=[round(remaining/rate*1.15),round(remaining/rate*2)] if sleeps is not None and rate>0 and elapsed>=300 and finished<len(combinations) else None
+    # Extra tool calls cannot stand in for finished question units.
+    remaining=max(0,questions*len(models)*len(config['jobs'])*len(unfinished)-sum(c in unfinished for c,_,_ in units))
+    recent_units=sum(c in unfinished and t<=ended and 0<=elapsed-awake_at(t)<=600 for (c,_,_),t in unit_times.items())
+    unit_rate=recent_units*60/window
+    eta=[round(remaining/unit_rate*1.15),round(remaining/unit_rate*2)] if sleeps is not None and unit_rate>0 and elapsed>=300 and remaining>0 else None
     return {'generated_at':now.isoformat(),'container':container,'container_status':state['Status'],'run_id':run_id,
         'elapsed_seconds':elapsed if sleeps is not None else None,'suspended_seconds':sum(b-a for a,b in sleeps) if sleeps is not None else None,
         'awake_timing_status':'journal_verified' if sleeps is not None else 'unavailable','active_case':active,'active_cases':active_cases,'finished_cases':finished,
@@ -294,7 +296,7 @@ let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]
 for(let i=0;i<=2;i++){const count=maxCount*i/2,y=135-110*i/2;s+='<text x="3" y="'+(y+4)+'" font-size="12">'+count.toFixed(0)+'</text>';}
 const ceiling=135-110*d.total_rate_limit/maxCount;s+='<path class="ceiling-line" d="M35 '+ceiling+'H1170"><title>Shared ceiling: '+d.total_rate_limit+' HTTP starts/min, including tokenization and other calls</title></path>';
 keys.forEach((k,i)=>{const h=110*Math.min(1,(bins[k]||0)/maxCount),x=40+i*step;s+='<rect x="'+x+'" y="'+(135-h)+'" width="'+Math.max(3,step-4)+'" height="'+h+'" class="generation-bar"><title>Minute '+k+': '+(bins[k]||0)+' generation starts</title></rect><text x="'+x+'" y="155" font-size="12">'+k+'</text>';});$('rate').innerHTML=timingAvailable?s+'</svg>':'<p class="empty">Verified awake timing is unavailable.</p>';
-$('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. System suspend time is excluded from elapsed time, chart axes and throughput. ETA is low confidence: a protocol-call proxy using the last 10 minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for tool rounds, retries and grading. It is not a measured completion percentage.';
+$('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. System suspend time is excluded from elapsed time, chart axes and throughput. ETA is low confidence: remaining question units divided by explicit unit completions over the last 10 awake minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for slow tails and grading. ETA is unavailable without recent unit completions or while only final grading/reporting remains.';
 </script></main></body></html>'''
 
 

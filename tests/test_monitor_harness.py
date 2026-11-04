@@ -8,6 +8,46 @@ import unittest
 from unittest.mock import patch
 
 class HarnessMonitorTests(unittest.TestCase):
+    def test_eta_uses_finished_units_when_tool_calls_exceed_the_protocol_floor(self):
+        import os
+        from ai_scientist_harness.monitor import main
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder)
+            subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            matrix=repo/'results/matrices/invented';matrix.mkdir(parents=True)
+            (matrix/'config.json').write_text(json.dumps({'combinations':['calc'],'models':['model-a'],
+                'jobs':[{'parent':'base','paper_id':'opaque'}],'users':2,'execution':{'requests_per_minute':15}}))
+            (matrix/'progress.log').write_text('\n'.join([
+                '2026-11-04T10:00:01+00:00 | Matrix case started | combination=calc',
+                '2026-11-04T10:00:02+00:00 | Harness started | questions=3 case=calc',
+                '2026-11-04T10:05:00+00:00 | Harness question unit completed | model=model-a unit=abc status=answered case=calc',
+                *[f'2026-11-04T10:05:00+00:00 | Model completed | model=model-a status=success attempt={i} case=calc' for i in range(100)]]))
+            real=subprocess.run
+            def process(cmd,**kwargs):
+                if cmd[0]=='journalctl':return subprocess.CompletedProcess(cmd,0,'','')
+                return real(cmd,**kwargs)
+            args=['--repo',str(repo),'--run-id','invented','--process-id',str(os.getpid()),
+                  '--started-at','2026-11-04T10:00:00+00:00','--beside-report','--once']
+            with patch('subprocess.run',side_effect=process),patch('ai_scientist_harness.monitor.datetime') as clock:
+                clock.now.return_value=datetime.fromisoformat('2026-11-04T10:10:00+00:00')
+                clock.fromisoformat.side_effect=datetime.fromisoformat
+                self.assertEqual(main(args),0)
+            data=json.loads((matrix/'snapshot.json').read_text())
+            self.assertEqual(data['calls']['success'],100)
+            self.assertEqual(data['completed_question_units'],1)
+            self.assertEqual(data['eta_minutes'],[23,40],'Two unfinished units at 0.1 unit/min cannot be a zero-minute ETA')
+            with (matrix/'progress.log').open('a') as log:
+                log.write('\n2026-11-04T10:09:00+00:00 | Harness question unit completed | model=model-a unit=def status=answered case=calc')
+                log.write('\n2026-11-04T10:09:01+00:00 | Harness question unit completed | model=model-a unit=ghi status=unanswered case=calc')
+            with patch('subprocess.run',side_effect=process),patch('ai_scientist_harness.monitor.datetime') as clock:
+                clock.now.return_value=datetime.fromisoformat('2026-11-04T10:10:00+00:00')
+                clock.fromisoformat.side_effect=datetime.fromisoformat
+                self.assertEqual(main(args),0)
+            data=json.loads((matrix/'snapshot.json').read_text())
+            self.assertIsNone(data['eta_minutes'],'Pending grading/reporting has no measured unit-based ETA')
+            self.assertEqual(data['graded_model_conditions'],0)
+
     def test_automatic_monitor_lifecycle_updates_and_finishes_beside_report(self):
         import time
         from ai_scientist_harness.monitor import live_dashboard

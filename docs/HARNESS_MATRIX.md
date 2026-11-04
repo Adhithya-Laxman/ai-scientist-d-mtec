@@ -306,7 +306,11 @@ the same labels where available. No solver restart or extra API request is neede
 It reports call activity, completed question-unit events, and model/condition
 grading separately. Overlapping cases retain separate grading rows; a finished
 partial condition is distinct from a fully complete condition. Its
-ETA is a broad protocol-call proxy, not a count of completed question units.
+ETA divides remaining question units by the last ten awake minutes of explicit
+unit completions in unfinished conditions, with a 15–100% allowance for slow tails
+and grading. Extra tool calls and reused API replies cannot count as finished
+units. ETA is unavailable without recent unit completions or while only final
+grading/reporting remains; it is still low confidence until full conditions finish.
 
 The configuration cards open a pipeline view. Select a numeric question/subpart
 ID, then optionally one model, to inspect Prepare → Solve → Tools/follow-up →
