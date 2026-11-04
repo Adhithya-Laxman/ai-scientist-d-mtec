@@ -73,6 +73,82 @@ better/same/worse counts), `comparison.csv` (one row per paper and model),
 
 Run variants as separate run IDs from the same baseline run to see which step helps.
 
+## Harness v2: tools, explicit checks, bounded revision
+
+```mermaid
+flowchart LR
+    S[solver] -->|tool blocks| T[calculator, later web and RAG]
+    T --> S
+    S --> F[final answer JSON]
+    F --> V[check: coverage, format, calculations, citations]
+    V -->|problems, revision budget left| S
+    V -->|passed or limit reached| M[merge, harness_final.json, existing grader]
+```
+
+| `--strategy` | calculator | final step | explicit checks | revisions |
+|---|---|---|---|---|
+| `harness-v2` (default) | yes | model review | yes | up to 2 |
+| `harness-v2-format` | yes | faithful format | yes | up to 2 |
+| `harness-v2-nocalc` | no | model review | yes | up to 2 |
+| `harness-v2-norevise` | yes | model review | recorded only | 0 |
+
+`checks.py` makes no model calls and sees no grading material:
+
+- **Coverage**: empty final answer or working, unanswerable without a reason, and printed
+  sub-parts (a), (b)... with no labelled answer. Sub-parts are only checked when the
+  question's text can be isolated safely. An unanswerable question with a stated
+  limitation is recorded but does not trigger a revision.
+- **Format**: the answer contract per question type. Representation slips ("True",
+  "1,234.5 kg", "12%") are repaired locally without a model call.
+- **Calculations**: pure-number equations in the working are recomputed with
+  `calculator.py`, allowing for displayed rounding and 0.1% relative error. A numeric final
+  answer must also appear in the working. Equations with variables are not checked.
+- **Citations**: `[S1]` markers must match sources a tool returned, and a solution with
+  sources available must cite one. This does **not** decide whether a source really
+  supports the claim. With no retrieval tool enabled this check does nothing.
+
+Limits: at most 2 revisions, 3 tool rounds plus 1 per revision. A failed revision keeps the
+earlier valid answer. Worst case per question and model is 3 solve-check cycles plus the
+tool rounds and schema retries, so watch the call count in the smoke test.
+
+**Missing answers.** If a model never returns valid JSON, the answer is salvaged from its
+draft's `Final answer:` line and working. If a question still has no answer through the
+model's own failure (`invalid_harness_answer`, `empty_answer`, `no_answer`,
+`incomplete_answer`, `refused`), it is counted as unanswered (0 points), the paper is
+graded, and `scores.csv` `fallbacks` records `harness_unanswered_questions:N`. Transport,
+HTTP, budget and context failures, or a paper with no answers at all, still leave the paper
+ungraded: those are not evidence about the model. **This makes v2 and v1 differ in coverage,
+so report the unanswered and salvaged counts next to the scores.** v1 variants keep their
+old rule.
+
+Each paper gets `harness_final.json` (sources cited, limitations, unresolved check codes,
+revisions per question) next to `harness_trace.json`. Check results are not written into
+the answer's `limitation` field, because the judge reads that field.
+
+**Solve now, grade later.** `--solve-only` saves the answers without grading. Repeat the
+same command with `--resume` and without `--solve-only` to grade them. Resume needs the same
+code, so do not change `src/` between the two.
+
+### Adding a tool (web search, RAG)
+
+Models request tools with fenced blocks, since native tool calling is not assumed across
+deployments. Implement in `tools.py` and add to `REGISTRY`, then list it in a variant's
+`extra_tools`:
+
+```python
+class Web:
+    name, fence = "web", "web"           # the model writes ```web blocks
+    instructions = "\n\nTo search, write ..."  # appended to the solver prompt
+    async def run(self, requests, job):  # may also be a plain function
+        return ToolOutput(passages=(Passage("text", {"kind": "web", "url": "...", "date": "2026-01-01"}),))
+```
+
+Sources are `{"kind": "web", "url", "date", "title"?}` or
+`{"kind": "rag", "document", "page", "version"?}`. The loop numbers them [S1], [S2], ... per
+question and drops invalid ones, recording the problem in the trace. An exception in a tool
+is reported to the solver and never loses the question. **This interface is a proposal until
+the web and RAG owners agree to it.**
+
 ## Cost
 
 Per model and question: 1 solve, up to 3 calculator rounds, 1 check: typically 2–4

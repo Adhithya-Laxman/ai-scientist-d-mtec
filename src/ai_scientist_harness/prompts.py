@@ -93,6 +93,57 @@ DRAFT>>><<CALC_SECTION>>
 """ + CONTRACT
 
 
+REVISE = """
+
+Your previous solution for question <<QID>>:
+<<<DRAFT
+<<DRAFT>>
+DRAFT>>>
+
+An automatic check found these problems:
+<<<ISSUES
+<<ISSUES>>
+ISSUES>>>
+
+Rewrite the complete solution for question <<QID>>, fixing these problems. If a problem
+report is wrong, keep your solution and say why in one sentence. Do not change correct
+work. Do not write calculator blocks unless more calculations are still needed."""
+
+TOOL_RESULTS = """
+
+Your previous draft:
+<<<DRAFT
+<<DRAFT>>
+DRAFT>>>
+
+Tool results for the requests in that draft:
+<<<RESULTS
+<<RESULTS>>
+RESULTS>>>
+
+Rewrite the complete solution for question <<QID>> using these results and correct
+anything in the draft that disagrees with them. <<MORE>>"""
+
+SOURCES = """
+
+Retrieved sources for this question. Cite each one you rely on as [S1]; never invent a
+citation:
+<<<SOURCES
+<<SOURCES>>
+SOURCES>>>"""
+
+
+def source_section(ledger):
+    if not ledger:
+        return ""
+    lines = []
+    for source in ledger:
+        where = (f"{source['url']} ({source['date']})" if source["kind"] == "web"
+                 else f"{source['document']}, page {source['page']}")
+        lines.append(f"[{source['source_id']}] {where}")
+    return fill(SOURCES, sources="\n".join(lines))
+
+
 def fill(template, **values):
     """Substitute placeholders in one pass, so inserted model text is never re-expanded."""
     return re.sub(r"<<([A-Z_]+)>>", lambda match: values[match.group(1).lower()], template)
