@@ -29,11 +29,12 @@ _COMPONENTS = {}
 
 def _question_activity(directory, config, run_id, active):
     path=directory/'config.json'
-    cache_key=(str(path),path.stat().st_mtime_ns,run_id,active)
+    cache_key=(str(path),path.stat().st_mtime_ns,run_id,tuple(config['combinations']))
     if cache_key not in _COMPONENTS:
         value=_read(path);role=value.get('strategy','');variant,_,step=role.rpartition(':')
         item=None
-        if variant.split('+',1)[0]=='matrix-'+active.replace('+','-') and value.get('models') and value.get('documents'):
+        active=next((c for c in config['combinations'] if variant.split('+',1)[0]=='matrix-'+c.replace('+','-')),None)
+        if active is not None and value.get('models') and value.get('documents'):
             model=value['models'][0]['key'];packet=value['documents'][0]['fingerprint']
             for job in config['jobs']:
                 child='matrix-'+fingerprint([run_id,(active,job['parent'],job['paper_id'])])[:48]
@@ -48,7 +49,7 @@ def _question_activity(directory, config, run_id, active):
                     stage=('tool follow-up' if step.startswith('solve-') and step!='solve-0' else
                            'solving' if step in {'solve-0','direct'} else
                            'formatting answer' if step=='format' else 'checking answer' if step=='check' else 'model call')
-                    item=(model,'Q'+label[1].replace('_','.'),stage)
+                    item=(model,'Q'+label[1].replace('_','.'),stage,active)
                 break
         _COMPONENTS[cache_key]=item
     item=_COMPONENTS[cache_key]
@@ -62,7 +63,7 @@ def _question_activity(directory, config, run_id, active):
     status=('call '+terminal['status'] if terminal else
             'awaiting reply / retry' if any(e.get('event')=='request_started' for e in events) else
             'waiting for request slot')
-    return item[0],{'question':item[1],'stage':item[2],'status':status},terminal is None,(journal if journal.exists() else path).stat().st_mtime
+    return item[0],{'question':item[1],'stage':item[2],'status':status,'case':item[3]},terminal is None,(journal if journal.exists() else path).stat().st_mtime
 
 
 def _sleep_intervals(started, ended):
@@ -111,19 +112,20 @@ def snapshot(repo, run_id, container, questions):
     if models==['all']:
         parent=config['jobs'][0]['parent']
         models=_read(repo/'results/pipelines'/parent/'config.json')['models']
-    active='Preparing';cases={};calls=Counter();retry=Counter();reused=0;starts=[];successes=[];events=[]
-    by_model={model:{'model':model,'success':0,'reused':0,'started':0,'grading':'pending','last_status':'waiting'} for model in models}
+    active='Preparing';cases={};calls=Counter();retry=Counter();reused=0;starts=[];successes=[];events=[];units={};reused_by_case=Counter()
+    by_model={model:{'model':model,'success':0,'reused':0,'started':0,'grading':'pending','grading_by_case':{},'last_status':'waiting'} for model in models}
     for line in lines:
         try:when=datetime.fromisoformat(line.split(' | ')[0]).timestamp()
         except (ValueError,IndexError):continue
         fields=_fields(line);model=fields.get('model');row=by_model.get(model)
         if 'Matrix case started' in line:
             active=fields.get('combination','Preparing');cases.setdefault(active,'running')
-            for model_row in by_model.values():model_row.update(grading='pending',last_status='queued')
+            for model_row in by_model.values():model_row['grading_by_case'].setdefault(active,'pending')
         elif 'Matrix case completed' in line:
             cases[fields.get('combination','unknown')]=fields.get('status','unknown')
-        elif 'Harness call reused' in line:
-            reused+=1
+        event_case=fields.get('case',fields.get('combination',active))
+        if 'Harness call reused' in line:
+            reused+=1;reused_by_case[event_case]+=1
             if row:row['reused']+=1
         elif 'Model request started' in line:
             starts.append(when)
@@ -131,16 +133,21 @@ def snapshot(repo, run_id, container, questions):
         elif 'Model completed' in line:
             status=fields.get('status','unknown');calls[status]+=1
             if status=='success':
-                successes.append((when,active))
+                successes.append((when,event_case))
                 if row:row['success']+=1
             if row:row['last_status']=status
         elif 'Model retry scheduled' in line:retry[fields.get('reason','unknown')]+=1
         elif 'Grading completed' in line:
-            if row:row['grading']=fields.get('status','unknown')
+            if row:row['grading_by_case'][event_case]=fields.get('status','unknown')
+        elif 'Harness question unit completed' in line:
+            units[(event_case,model,fields.get('unit'))]=fields.get('status','unknown')
         if any(word in line for word in ('Matrix case ','Model retry scheduled','Grading completed')):
-            events.append({'time':when,'case':active,'model':model or '',
+            events.append({'time':when,'case':event_case,'model':model or '',
                 'event':'case' if 'Matrix case ' in line else 'grading' if 'Grading completed' in line else 'retry',
                 'status':fields.get('status',fields.get('reason','started'))})
+    active_cases=[c for c in combinations if cases.get(c)=='running']
+    for row in by_model.values():
+        row['grading']=' · '.join(c+': '+status for c,status in row['grading_by_case'].items()) or 'pending'
     # Only the newest 60 attempt metadata files are decoded; no response files are opened.
     candidates=[];question_labels={};latest={}
     for row in by_model.values():row.update(active_questions=[],latest_question=None)
@@ -176,14 +183,18 @@ def snapshot(repo, run_id, container, questions):
     recent=sum(0<=elapsed-awake_at(t)<=600 for t,_ in successes if t<=ended)
     window=min(600,elapsed);rate=recent*60/window
     done=sum(s=='complete' for s in cases.values())
+    finished=sum(s in {'complete','partial','failed'} for s in cases.values())
+    unfinished={c for c in combinations if cases.get(c) not in {'complete','partial','failed'}}
     # Protocol call floor is an ETA proxy, never a question-completion percentage.
-    minimum=sum(questions*len(models)*(1 if c in {'rag','none'} else 2) for c in combinations if cases.get(c)!='complete')*len(config['jobs'])
-    spent=sum(cases.get(c)!='complete' for _,c in successes)+reused
+    minimum=sum(questions*len(models)*(1 if c in {'rag','none'} else 2) for c in combinations if c in unfinished)*len(config['jobs'])
+    spent=sum(c in unfinished for _,c in successes)+sum(reused_by_case[c] for c in unfinished)
     remaining=max(0,minimum-spent)
-    eta=[round(remaining/rate*1.15),round(remaining/rate*2)] if sleeps is not None and rate>0 and elapsed>=300 and done<len(combinations) else None
+    eta=[round(remaining/rate*1.15),round(remaining/rate*2)] if sleeps is not None and rate>0 and elapsed>=300 and finished<len(combinations) else None
     return {'generated_at':now.isoformat(),'container':container,'container_status':state['Status'],'run_id':run_id,
         'elapsed_seconds':elapsed if sleeps is not None else None,'suspended_seconds':sum(b-a for a,b in sleeps) if sleeps is not None else None,
-        'awake_timing_status':'journal_verified' if sleeps is not None else 'unavailable','active_case':active,'combinations':combinations,'cases':cases,'completed_cases':done,
+        'awake_timing_status':'journal_verified' if sleeps is not None else 'unavailable','active_case':active,'active_cases':active_cases,'finished_cases':finished,
+        'completed_question_units':len(units),'answered_question_units':sum(status=='answered' for status in units.values()),
+        'graded_model_conditions':sum(status=='graded' for row in by_model.values() for status in row['grading_by_case'].values()),'combinations':combinations,'cases':cases,'completed_cases':done,
         'model_count':len(models),'questions_per_paper_assumption':questions,'calls':dict(calls),'reused_calls':reused,
         'retry_reasons':dict(retry),'cooldowns':sum('API cooldown scheduled' in line for line in lines),
         'generation_starts':[awake_at(t) for t in starts],'success_per_minute_10min':round(rate,2),
@@ -225,10 +236,10 @@ $('refresh-status').textContent='Updated '+when(d.generated_at)+' Zurich · snap
 if(d.container_status==='running'&&Date.now()-Date.parse(d.generated_at)>60000)$('stale').style.display='block';
 const timingAvailable=d.awake_timing_status!=='unavailable';
 const eta=d.eta_minutes?d.eta_minutes.map(m=>(m/60).toFixed(1)).join('–')+' h':'Not enough evidence yet';
-const cards=[['Awake elapsed',timingAvailable?mins(d.elapsed_seconds):'Unavailable'],['Configurations complete',d.completed_cases+' / '+d.combinations.length],['Graded models · active case',d.models.filter(m=>m.grading==='graded').length+' / '+d.model_count],['Provisional ETA · low confidence',d.completed_cases===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['New successes / min',d.success_per_minute_10min],['Shared HTTP starts / min',d.total_rate_limit]];
+const cards=[['Awake elapsed',timingAvailable?mins(d.elapsed_seconds):'Unavailable'],['Configurations finished · may be partial',(d.finished_cases??d.completed_cases)+' / '+d.combinations.length],['Graded model / condition results',(d.graded_model_conditions??d.models.filter(m=>m.grading==='graded').length)+' / '+(d.model_count*d.combinations.length)],['Provisional ETA · low confidence',(d.finished_cases??d.completed_cases)===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['New successes / min',d.success_per_minute_10min],['Shared HTTP starts / min',d.total_rate_limit]];
 $('cards').innerHTML=cards.map(([k,v],i)=>'<div class="card '+(i===3?'eta':'')+'"><div class="card-label">'+esc(k)+'</div><div class="number">'+esc(v)+'</div></div>').join('');
-$('cases').innerHTML=d.combinations.map(c=>{const state=d.cases[c]||'queued';return '<div class="pill '+esc(state)+' '+(c===d.active_case?'active':'')+'"><strong>'+esc(c)+'</strong><span class="case-state">'+esc(state)+'</span></div>';}).join('');
-$('models').innerHTML=d.models.map(m=>'<tr><td class="model-name">'+esc(m.model)+'</td><td class="questions-cell">'+((m.active_questions||[]).map(q=>'<div class="question-chip"><span class="question-id">'+esc(q.question)+'</span><span class="question-detail">'+esc(q.stage)+'<br>'+esc(q.status)+'</span></div>').join('')||'<span class="question-detail">No recorded active call</span>')+'</td><td class="latest-cell">'+(m.latest_question?'<strong>'+esc(m.latest_question.question)+'</strong> · '+esc(m.latest_question.stage)+'<br>'+esc(m.latest_question.status):'—')+'</td>'+[m.reused,m.started,m.success,m.last_status,m.grading].map(v=>'<td class="numeric">'+esc(v)+'</td>').join('')+'</tr>').join('');
+$('cases').innerHTML=d.combinations.map(c=>{const state=d.cases[c]||'queued';return '<div class="pill '+esc(state)+' '+((d.active_cases||[d.active_case]).includes(c)?'active':'')+'"><strong>'+esc(c)+'</strong><span class="case-state">'+esc(state)+'</span></div>';}).join('');
+$('models').innerHTML=d.models.map(m=>'<tr><td class="model-name">'+esc(m.model)+'</td><td class="questions-cell">'+((m.active_questions||[]).map(q=>'<div class="question-chip"><span class="question-id">'+esc(q.question)+'</span><span class="question-detail">'+esc((q.case?q.case+' · ':'')+q.stage)+'<br>'+esc(q.status)+'</span></div>').join('')||'<span class="question-detail">No recorded active call</span>')+'</td><td class="latest-cell">'+(m.latest_question?'<strong>'+esc(m.latest_question.question)+'</strong> · '+esc((m.latest_question.case?m.latest_question.case+' · ':'')+m.latest_question.stage)+'<br>'+esc(m.latest_question.status):'—')+'</td>'+[m.reused,m.started,m.success,m.last_status,m.grading].map(v=>'<td class="numeric">'+esc(v)+'</td>').join('')+'</tr>').join('');
 $('retries').innerHTML=Object.entries(d.retry_reasons).map(([k,v])=>'<div class="pill"><strong>'+esc(k)+'</strong><span>'+esc(v)+'</span></div>').join('')+'<div class="pill"><strong>429 cooldowns</strong><span>'+esc(d.cooldowns)+'</span></div>';
 $('events').innerHTML=d.events.slice().reverse().map(e=>'<tr>'+[when(e.time*1000),e.case,e.model||'—',e.event,e.status].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')||'<tr><td colspan="5" class="empty">No operational events recorded yet.</td></tr>';
 try{const saved=localStorage.getItem('harness-monitor-window');$('window').value=['300','900','3600','0'].includes(saved)?saved:'300';}catch(e){$('window').value='300';}

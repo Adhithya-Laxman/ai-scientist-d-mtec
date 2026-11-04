@@ -219,6 +219,34 @@ request counters count new starts only; do not treat carried-over tokens or
 latencies as newly incurred work. Reused cold/warm preparation is likewise not
 part of a cold-start benchmark.
 
+## Streaming scheduling and recovery
+
+Selected conditions run concurrently through one shared Execution. Each question
+keeps its sequential solve/tool/format dependencies. Once all question units for
+one model and condition finish, its aggregate is checkpointed and grading starts
+without waiting for other models or conditions. Grades use frozen model ordering,
+so anonymous submission IDs remain stable regardless of completion order.
+Final PDF compilation runs outside the request event loop. Shutdown cancels and
+drains owned tasks before releasing run locks; incomplete requests stay preserved.
+
+The shared ceiling remains 15 HTTP starts/minute per independent user key, with
+30 total in-flight requests. Solvers, judges, tokenizers and remote retrieval all
+use it. Ready work may fill available capacity; slow provider replies can still
+leave a tail after independent work is exhausted. Retrieval query extraction and
+course evidence preparation are shared across concurrent conditions.
+
+A code change requires a fresh recovery run. Recovery follows only the explicit,
+hash-verified ancestor chain, reusing matching successful call checkpoints from
+their actual origin. It also preserves successful grades when answers, guide and
+judge match; failed/incomplete calls and ungraded results can be retried. Old runs
+are read-only. Incremental model aggregates never publish the final paper marker.
+
+Timing fields for solving and grading can overlap and must not be added together.
+`total_wall_seconds` remains the raw overall duration; `solving_wall_seconds`
+ends when the solver graph finishes, `grading_wall_seconds` covers the streaming
+grading interval, and `grading_finalize_wall_seconds` covers the final merge and
+compilation. Awake-time conversion remains deferred to the results layer.
+
 ## Local progress dashboard
 
 The host-side watcher is independent of the solver container. It performs no
@@ -252,7 +280,9 @@ Non-numeric labels and semantic suffixes are not published. Component identities
 are checked against this matrix before display, and terminal calls leave the
 active list. Calls still in preparation may not yet be visible. The Gantt includes
 the same labels where available. No solver restart or extra API request is needed.
-It reports call activity and verified grading/case completion separately. Its
+It reports call activity, completed question-unit events, and model/condition
+grading separately. Overlapping cases retain separate grading rows; a finished
+partial condition is distinct from a fully complete condition. Its
 ETA is a broad protocol-call proxy, not a count of completed question units.
 
 The Gantt time-window selector offers last 5 minutes, last 15 minutes, last hour

@@ -110,6 +110,17 @@ class HarnessMonitorTests(unittest.TestCase):
             sleep.assert_called_once()
             self.assertEqual(json.loads((out/'snapshot.json').read_text())['container_status'],'exited')
             self.assertEqual({p.name for p in out.iterdir()},{'snapshot.json','index.html','poppins-latin.woff2','poppins-latin-semibold.woff2','Poppins-OFL.txt'})
+            log+='\n'+'\n'.join([
+                '2026-11-04T11:01:00+01:00 | Matrix case started | combination=rag case=rag',
+                '2026-11-04T11:01:01+01:00 | Grading completed | model=model-a status=graded case=calc',
+                '2026-11-04T11:01:02+01:00 | Grading completed | model=model-a status=ungraded case=rag',
+                '2026-11-04T11:01:03+01:00 | Harness question unit completed | model=model-a unit=abc123 status=answered case=calc'])
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
+            concurrent=json.loads((out/'snapshot.json').read_text())
+            self.assertEqual(concurrent['active_cases'],['calc','rag'])
+            self.assertEqual(concurrent['models'][0]['grading_by_case'],{'calc':'graded','rag':'ungraded'})
+            self.assertEqual(concurrent['completed_question_units'],1)
             journal_available[0]=False
             with patch('subprocess.run',side_effect=process):
                 self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--container','invented','--once']),0)
