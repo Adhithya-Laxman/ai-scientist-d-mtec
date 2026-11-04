@@ -218,3 +218,27 @@ Reports retain total solver usage for reused and new components. Live execution
 request counters count new starts only; do not treat carried-over tokens or
 latencies as newly incurred work. Reused cold/warm preparation is likewise not
 part of a cold-start benchmark.
+
+## Local progress dashboard
+
+The host-side watcher is independent of the solver container. It performs no
+inference, never opens response-body files, and publishes only whitelisted
+operational counts and timing metadata. It lowers its CPU priority, reads the
+container log once per snapshot, and decodes at most the newest 60 attempt
+metadata files for the Gantt. The five-minute interval requires no credentials
+or extra API quota. `--once` produces a single snapshot instead.
+
+```bash
+ionice -c 3 .venv/bin/python scripts/monitor_harness.py \
+  --run-id paper1-four-budget-fixed-20261104-001 \
+  --container paper1-harness-budget-fixed-20261104-001
+```
+
+Open `results/diagnostics/<run-id>-monitor/index.html`. It reloads locally every
+five minutes. The snapshot timestamp and collection duration are visible; stale
+snapshots are flagged. If Docker becomes unavailable, the last good page is
+preserved. The watcher exits after publishing the container's terminal state.
+Stopping the watcher does not stop the solver. The dashboard currently targets
+one paper; `--questions` defaults to 20 and affects only the provisional ETA.
+It reports call activity and verified grading/case completion separately. Its
+ETA is a broad protocol-call proxy, not a count of completed question units.
