@@ -12,6 +12,58 @@ from ai_scientist.runner import Execution
 
 
 class QueryPrecomputeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_query_requests_use_the_largest_verified_full_dimension_batch(self):
+        from ai_scientist_harness.query_vectors import query_vectors
+
+        batches = []
+
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                size = len(json.loads(request.content)['input'])
+                batches.append(size)
+                return httpx.Response(200, json={'data': [{'index': i, 'embedding': [1., 0.]}
+                    for i in range(size)]})
+            return httpx.Response(404) if request.method == 'GET' else httpx.Response(200, json={'result': True})
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo / '.gitignore').write_text('data/\nresults/\n')
+            async with Execution('invented', transport=httpx.MockTransport(handler),
+                                 sleep=lambda _: _done()) as execution, \
+                    httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+                await query_vectors(repo, [f'Invented query {i}' for i in range(1025)], execution, vectors)
+        self.assertEqual(batches, [1024, 1])
+
+    async def test_pending_queries_share_one_embedding_request_and_bounded_database_writes(self):
+        from ai_scientist_harness.query_vectors import query_vectors
+
+        batches, writes = [], []
+
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                inputs = json.loads(request.content)['input']
+                batches.append(len(inputs))
+                return httpx.Response(200, json={'data': [{'index': i, 'embedding': [1., 0.]}
+                    for i in range(len(inputs))]})
+            if request.method == 'GET':
+                return httpx.Response(404)
+            if request.url.path.endswith('/points'):
+                writes.append(len(json.loads(request.content)['points']))
+            return httpx.Response(200, json={'result': True})
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo / '.gitignore').write_text('data/\nresults/\n')
+            async with Execution('invented', transport=httpx.MockTransport(handler),
+                                 sleep=lambda _: _done()) as execution, \
+                    httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+                result = await query_vectors(repo, [f'Invented query {i}' for i in range(130)], execution, vectors)
+        self.assertEqual(len(result['text']), 130)
+        self.assertEqual(batches, [130])
+        self.assertEqual(writes, [64, 64, 2])
+
     async def test_library_failure_reports_http_cause_without_document_content(self):
         from ai_scientist_harness.library import prepare_library
         class Encoder:

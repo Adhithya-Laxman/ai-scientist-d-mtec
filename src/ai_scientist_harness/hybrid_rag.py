@@ -24,6 +24,8 @@ from .course_rag import CourseRAG, _private_path, build_index
 
 MODULE_ID = "course-rag-v2"
 EMBEDDING_MODEL = "RCP-AIaaS/Qwen/Qwen3-Embedding-8B"
+# Largest calibrated 240-word/full-4096-dimension batch; 2049 inputs returned HTTP 502.
+EMBEDDING_BATCH_INPUTS = 1024
 RERANKER_MODEL = "RCP-AIaaS/Qwen/Qwen3-Reranker-8B"
 QUERY_INSTRUCTION = "Instruct: Retrieve course material relevant to solving the question.\nQuery:"
 
@@ -96,6 +98,45 @@ def embedding_vectors(value, count):
         return vectors
     except (KeyError, TypeError, ValueError):
         raise PipelineError("The embedding provider returned invalid vectors.") from None
+
+
+async def text_embeddings(repo, texts, execution):
+    """Use calibrated large batches while retaining legacy batch checkpoints."""
+    cache = Path(repo) / 'data/rag/requests'
+    vectors = [None] * len(texts)
+    # Old eight-input checkpoints remain useful after changing the request size.
+    for offset in range(0, len(texts), 8):
+        batch = texts[offset:offset + 8]
+        payload = {'model': EMBEDDING_MODEL, 'input': batch}
+        path = cache / (fingerprint(['embeddings', payload]) + '.json')
+        if path.exists():
+            reply = await remote_json(repo, cache, execution, 'embeddings', payload)
+            vectors[offset:offset + len(batch)] = embedding_vectors(reply, len(batch))
+    missing = [i for i, vector in enumerate(vectors) if vector is None]
+
+    async def request(batch):
+        logger.info('Text embedding batch started | inputs=%s', len(batch))
+        try:
+            reply = await remote_json(repo, cache, execution, 'embeddings',
+                                      {'model': EMBEDDING_MODEL, 'input': batch})
+        except PipelineError as error:
+            if len(batch) < 2 or not any(code in str(error) for code in
+                    ('http_400', 'http_413', 'http_422', 'http_502', 'http_504')):
+                raise
+            middle = len(batch) // 2
+            logger.info('Text embedding batch split | inputs=%s left=%s right=%s',
+                        len(batch), middle, len(batch) - middle)
+            left = await request(batch[:middle])
+            return left + await request(batch[middle:])
+        logger.info('Text embedding request completed | inputs=%s', len(batch))
+        return embedding_vectors(reply, len(batch))
+
+    for offset in range(0, len(missing), EMBEDDING_BATCH_INPUTS):
+        batch = missing[offset:offset + EMBEDDING_BATCH_INPUTS]
+        for i, vector in zip(batch, await request([texts[i] for i in batch])):
+            vectors[i] = vector
+    logger.info('Text embeddings prepared | inputs=%s reused_legacy=%s', len(texts), len(texts) - len(missing))
+    return vectors
 
 
 @asynccontextmanager
@@ -204,13 +245,8 @@ async def _prepare_index(repo, sources_file, output, execution, *, vectors, excl
     if not chunks and visual_encoder is None:
         raise PipelineError("No searchable course text was extracted.")
     collection = "rag_" + fingerprint([file_hash(base), EMBEDDING_MODEL])[:32]
-    cache = repo / "data/rag/requests"
-    all_vectors = []
-    for offset in range(0, len(chunks), 8):
-        batch = chunks[offset:offset + 8]
-        reply = await remote_json(repo, cache, execution, "embeddings",
-                                  {"model": EMBEDDING_MODEL, "input": [c["text"] for c in batch]})
-        all_vectors.extend(embedding_vectors(reply, len(batch)))
+    all_vectors = await text_embeddings(repo, [c['text'] for c in chunks], execution)
+    if chunks:
         logger.info("Course embedding batch completed | chunks=%s/%s", len(all_vectors), len(chunks))
     if all_vectors:
         await qdrant(vectors, "PUT", f"/collections/{collection}",

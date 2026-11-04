@@ -60,6 +60,93 @@ class HybridRagTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[:before].count('/v1/embeddings'), self.requests.count('/v1/embeddings'))
         self.assertEqual(first["embedding_model"], "RCP-AIaaS/Qwen/Qwen3-Embedding-8B")
 
+    async def test_course_preparation_embeds_all_pending_chunks_in_one_request(self):
+        from ai_scientist_harness.hybrid_rag import prepare_index
+
+        source = self.repo / "data/organized/context/Invented/lecture.md"
+        source.write_text(" ".join(f"invented{i}" for i in range(2400)))
+        batches = []
+
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                batches.append(json.loads(request.content)['input'])
+            return self.handler(request)
+
+        async with Execution('invented', transport=httpx.MockTransport(handler),
+                             sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            result = await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+        self.assertEqual(result['chunks'], 12)
+        self.assertEqual([len(batch) for batch in batches], [12])
+
+    async def test_larger_course_batches_reuse_existing_eight_item_checkpoints(self):
+        from ai_scientist_harness.course_rag import build_index
+        from ai_scientist_harness.hybrid_rag import EMBEDDING_MODEL, prepare_index, remote_json
+
+        source = self.repo / 'data/organized/context/Invented/lecture.md'
+        source.write_text(' '.join(f'invented{i}' for i in range(2400)))
+        base = self.index.with_name(self.index.stem + '-pages.json')
+        chunks = build_index(self.repo, self.sources, base, structured=True)['chunks']
+        batches = []
+
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                batches.append(json.loads(request.content)['input'])
+            return self.handler(request)
+
+        async with Execution('invented', transport=httpx.MockTransport(handler),
+                             sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            await remote_json(self.repo, self.repo / 'data/rag/requests', execution, 'embeddings',
+                              {'model': EMBEDDING_MODEL, 'input': [c['text'] for c in chunks[:8]]})
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+        self.assertEqual([len(batch) for batch in batches], [8, 4])
+
+    async def test_oversized_embedding_batches_split_without_losing_or_repeating_inputs(self):
+        from ai_scientist_harness.hybrid_rag import prepare_index
+
+        source = self.repo / 'data/organized/context/Invented/lecture.md'
+        source.write_text(' '.join(f'invented{i}' for i in range(2400)))
+        accepted = []
+
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                inputs = json.loads(request.content)['input']
+                if len(inputs) > 5:
+                    return httpx.Response(413)
+                accepted.extend(inputs)
+            return self.handler(request)
+
+        async with Execution('invented', transport=httpx.MockTransport(handler),
+                             sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            result = await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+        self.assertEqual(result['chunks'], 12)
+        self.assertEqual(len(accepted), 12)
+        self.assertEqual(len(set(accepted)), 12)
+
+    async def test_large_batch_gateway_failure_splits_after_bounded_retries(self):
+        from ai_scientist_harness.hybrid_rag import prepare_index
+
+        source = self.repo / 'data/organized/context/Invented/lecture.md'
+        source.write_text(' '.join(f'invented{i}' for i in range(2400)))
+        batches = []
+
+        def handler(request):
+            if request.url.path.endswith('/embeddings'):
+                inputs = json.loads(request.content)['input']
+                batches.append(len(inputs))
+                if len(inputs) > 6:
+                    return httpx.Response(502)
+            return self.handler(request)
+
+        async with Execution('invented', transport=httpx.MockTransport(handler),
+                             sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            result = await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+        self.assertEqual(result['chunks'], 12)
+        self.assertEqual(batches, [12, 12, 12, 6, 6])
+
     async def test_lost_vector_collection_is_restored_without_reembedding_or_changing_the_index(self):
         from ai_scientist_harness.hybrid_rag import prepare_index
         present = set()

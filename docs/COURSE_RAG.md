@@ -72,6 +72,27 @@ visual encoder loads lazily only when missing visual embeddings are needed.
 The one-paper wrapper shares that encoder between course indexing and question
 preparation, so it does not retain two copies of the model in Docker memory.
 
+Text embedding requests contain up to 1,024 missing chunks for the current
+course or paper, rather than eight. Existing eight-input response checkpoints
+are reused first. HTTP 400, 413 or 422 rejection splits a batch into smaller
+requests; exhausted HTTP 502/504 attempts also split. A rejected single input
+remains an explicit failure. Transient errors retain the shared scheduler and
+bounded retries. Query-vector database
+writes remain limited to 64 points even when one embedding request is larger.
+Content-free logs record accepted input counts and any batch splits.
+
+Live synthetic calibration on 2026-11-04 accepted 2,049 short inputs per request,
+but a full-size 2,049-input batch returned HTTP 502 after 85.76 seconds. With
+240-word inputs and full 4,096-dimensional vectors, 512 inputs succeeded in
+33.70 seconds and 1,024 in 45.80 seconds. The default uses this largest verified
+full-size batch. Swiss AI publishes no input-count ceiling in its embedding
+schema, so this is not a claim of an absolute maximum. The deployed model reported a 40,960-token context
+limit per input when rejecting an oversized synthetic input; the
+[model configuration](https://huggingface.co/Qwen/Qwen3-Embedding-8B/blob/main/config.json)
+also declares 40,960 positions. This is distinct from the model card's advertised
+32K sequence length. Retrieval chunks retain their layout and 240-word target;
+batching changes neither the text nor the model/dimensionality of saved vectors.
+
 ## Docker: one complete paper
 
 The GPU override adds CUDA PyTorch and NVIDIA GPU access. Local image and visual

@@ -8,7 +8,7 @@ import httpx
 
 from ai_scientist import PipelineError
 from ai_scientist.storage import fingerprint
-from .hybrid_rag import EMBEDDING_MODEL, QUERY_INSTRUCTION, embedding_vectors, qdrant, remote_json, sealed
+from .hybrid_rag import EMBEDDING_MODEL, QUERY_INSTRUCTION, embedding_vectors, qdrant, sealed, text_embeddings
 from .course_rag import _private_path
 
 
@@ -36,12 +36,13 @@ async def query_vectors(repo, texts, execution, vectors, *, visual_encoder=None)
                 rows[text] = embedding_vectors({'data': [{'index': 0, 'embedding': point['vector']}]}, 1)[0]
             except (httpx.HTTPError, KeyError, TypeError, ValueError):
                 raise PipelineError('The local query-vector lookup failed; no contents were logged.') from None
-        for offset in range(0, len(missing), 8):
-            batch = missing[offset:offset + 8]
+        text_vectors = (await text_embeddings(repo, [QUERY_INSTRUCTION + text for text, _, _ in missing], execution)
+                        if kind == 'text' else None)
+        batch_size = 64 if kind == 'text' else 8
+        for offset in range(0, len(missing), batch_size):
+            batch = missing[offset:offset + batch_size]
             if kind == 'text':
-                reply = await remote_json(repo, repo / 'data/rag/requests', execution, 'embeddings',
-                    {'model': EMBEDDING_MODEL, 'input': [QUERY_INSTRUCTION + text for text, _, _ in batch]})
-                encoded = embedding_vectors(reply, len(batch))
+                encoded = text_vectors[offset:offset + batch_size]
             else:
                 encoded = []
                 for text, identity, _ in batch:
