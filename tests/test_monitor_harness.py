@@ -23,6 +23,23 @@ class HarnessMonitorTests(unittest.TestCase):
                 'elapsed_seconds':6,'request_latency_seconds':2,'status_code':200,
                 'request_payload':{'model':'public/model-a','messages':[{'content':'SECRET_QUESTION'}]}}))
             (component/'attempts/job/1.response.json').write_text('SECRET_ANSWER_NEVER_READ')
+            from ai_scientist.storage import fingerprint
+            def call(qid, step, events):
+                role='matrix-calc:'+step
+                header='Transfer the draft solution for question ' if step=='format' else 'Solve ONLY question '
+                prompt='[TASK:harness-solve]\n'+header+qid+' (type: numeric) of the supplied question paper pages,\nSECRET_QUESTION'
+                cfg={'strategy':role,'prompt':prompt,'models':[{'key':'model-a'}],
+                     'documents':[{'fingerprint':'packet'}]}
+                child='matrix-'+fingerprint(['invented',('calc','base','opaque')])[:48]
+                name='pipe-'+fingerprint({'pipeline':child,'paper':'opaque','harness':'matrix-calc',
+                    'role':role,'model':'model-a','input':'packet','prompt':prompt})[:64]
+                folder=repo/'results'/name;folder.mkdir()
+                (folder/'config.json').write_text(json.dumps(cfg))
+                (folder/'journal.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
+            call('Q16.1.Total_Assets','solve-1',[{'event':'request_started','attempt':1}])
+            call('Q2','solve-0',[])
+            call('Q3','format',[{'event':'request_started','attempt':1},{'event':'result','status':'success'}])
+            call('a17a1494e-6c74-7840-b74c-d76dce2e74d6','solve-0',[])
             log='\n'.join(['2026-11-04T11:00:00+01:00 | Matrix case started | combination=calc parent=base paper=opaque',
                 '2026-11-04T11:00:01+01:00 | Harness call reused | model=model-a role=matrix-calc:solve-0',
                 '2026-11-04T11:00:05+01:00 | Model request started | role=matrix-calc:solve-0 paper=opaque model=model-a attempt=1/3',
@@ -47,9 +64,15 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertEqual(data['total_rate_limit'],30)
             self.assertEqual(len(data['timeline']),1)
             self.assertAlmostEqual(data['timeline'][0]['sent']-data['timeline'][0]['queued'],4)
+            row=data['models'][0]
+            self.assertEqual({q['question'] for q in row['active_questions']},{'Q16.1','Q2'})
+            self.assertIn('tool follow-up',[q['stage'] for q in row['active_questions']])
+            self.assertIn('waiting for request slot',[q['status'] for q in row['active_questions']])
+            self.assertEqual(row['latest_question']['question'],'Q3')
             page=(out/'index.html').read_text()
+            self.assertIn('Active questions',page)
             self.assertIn('http-equiv="refresh"',page)
-            for forbidden in ('SECRET_QUESTION','SECRET_ANSWER','SECRET_KEY','PRIVATE_COURSE_NAME','private_source','messages'):
+            for forbidden in ('SECRET_QUESTION','SECRET_ANSWER','SECRET_KEY','PRIVATE_COURSE_NAME','private_source','messages','Total_Assets','a17a1494e-6c74-7840-b74c-d76dce2e74d6'):
                 self.assertNotIn(forbidden,page)
                 self.assertNotIn(forbidden,(out/'snapshot.json').read_text())
 

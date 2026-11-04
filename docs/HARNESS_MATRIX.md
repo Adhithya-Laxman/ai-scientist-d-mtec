@@ -240,5 +240,13 @@ snapshots are flagged. If Docker becomes unavailable, the last good page is
 preserved. The watcher exits after publishing the container's terminal state.
 Stopping the watcher does not stop the solver. The dashboard currently targets
 one paper; `--questions` defaults to 20 and affects only the provisional ETA.
+The model table lists readable active question labels (for example Q2 or Q16.1),
+call stages and queue/reply states, plus the latest question call. Several question
+branches can be active for one model. Labels are extracted only from fixed task
+headers in component configuration; drafts and question bodies are not inspected.
+Non-numeric labels and semantic suffixes are not published. Component identities
+are checked against this matrix before display, and terminal calls leave the
+active list. Calls still in preparation may not yet be visible. The Gantt includes
+the same labels where available. No solver restart or extra API request is needed.
 It reports call activity and verified grading/case completion separately. Its
 ETA is a broad protocol-call proxy, not a count of completed question units.

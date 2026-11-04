@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from ai_scientist.storage import require_private, write_json
+from ai_scientist.storage import fingerprint, require_private, write_json
 
 
 def _read(path):
@@ -21,6 +21,48 @@ def _read(path):
 
 def _fields(line):
     return dict(re.findall(r'([a-z_]+)=([A-Za-z0-9_.+:/-]+)',line))
+
+
+# Cache only safe labels/identities; never retain prompts or drafts between refreshes.
+_COMPONENTS = {}
+
+
+def _question_activity(directory, config, run_id, active):
+    path=directory/'config.json'
+    cache_key=(str(path),path.stat().st_mtime_ns,run_id,active)
+    if cache_key not in _COMPONENTS:
+        value=_read(path);role=value.get('strategy','');variant,_,step=role.rpartition(':')
+        item=None
+        if variant=='matrix-'+active.replace('+','-') and value.get('models') and value.get('documents'):
+            model=value['models'][0]['key'];packet=value['documents'][0]['fingerprint']
+            for job in config['jobs']:
+                child='matrix-'+fingerprint([run_id,(active,job['parent'],job['paper_id'])])[:48]
+                expected='pipe-'+fingerprint({'pipeline':child,'paper':job['paper_id'],'harness':variant,
+                    'role':role,'model':model,'input':packet,'prompt':value['prompt']})[:64]
+                if directory.name!=expected:continue
+                # Read the fixed task header only; never inspect drafts or question bodies.
+                header=value['prompt'].split('\n',2)[1]
+                match=re.match(r'(?:Solve ONLY question |Question |Transfer the draft solution for question )(\S+) \(type:',header)
+                label=re.fullmatch(r'[Qq]?(\d{1,4}(?:[._]\d{1,4})*)(?:[._][A-Za-z][A-Za-z0-9_.-]*)?',match[1]) if match else None
+                if label:
+                    stage=('tool follow-up' if step.startswith('solve-') and step!='solve-0' else
+                           'solving' if step in {'solve-0','direct'} else
+                           'formatting answer' if step=='format' else 'checking answer' if step=='check' else 'model call')
+                    item=(model,'Q'+label[1].replace('_','.'),stage)
+                break
+        _COMPONENTS[cache_key]=item
+    item=_COMPONENTS[cache_key]
+    if item is None:return None
+    journal=directory/'journal.jsonl';events=[]
+    if journal.exists():
+        for line in journal.read_text().splitlines():
+            try:events.append(json.loads(line))
+            except ValueError:continue  # An append may still be in flight.
+    terminal=next((e for e in reversed(events) if e.get('event')=='result'),None)
+    status=('call '+terminal['status'] if terminal else
+            'awaiting reply / retry' if any(e.get('event')=='request_started' for e in events) else
+            'waiting for request slot')
+    return item[0],{'question':item[1],'stage':item[2],'status':status},terminal is None,(journal if journal.exists() else path).stat().st_mtime
 
 
 def snapshot(repo, run_id, container, questions):
@@ -70,10 +112,21 @@ def snapshot(repo, run_id, container, questions):
                 'event':'case' if 'Matrix case ' in line else 'grading' if 'Grading completed' in line else 'retry',
                 'status':fields.get('status',fields.get('reason','started'))})
     # Only the newest 60 attempt metadata files are decoded; no response files are opened.
-    candidates=[]
+    candidates=[];question_labels={};latest={}
+    for row in by_model.values():row.update(active_questions=[],latest_question=None)
     for directory in (repo/'results').glob('pipe-*'):
         path=directory/'config.json'
         if not path.is_file() or path.stat().st_mtime<started:continue
+        try:
+            activity=_question_activity(directory,config,run_id,active)
+            if activity:
+                model,question,pending,changed=activity
+                question_labels[str(directory)]=question['question']
+                if model in by_model:
+                    if pending:by_model[model]['active_questions'].append(question)
+                    if changed>=latest.get(model,0):
+                        latest[model]=changed;by_model[model]['latest_question']=question
+        except (OSError,ValueError,KeyError,TypeError,IndexError):pass
         candidates.extend((p.stat().st_mtime,str(p)) for p in (directory/'attempts').glob('*/*.metadata.json'))
     timeline=[]
     for _,name in heapq.nlargest(60,candidates):
@@ -83,10 +136,12 @@ def snapshot(repo, run_id, container, questions):
             duration=value['elapsed_seconds'];latency=value['request_latency_seconds']
             if queued<started or latency is None:continue
             role=_read(path.parents[2]/'config.json').get('strategy','').rsplit(':',1)[-1]
-            timeline.append({'model':value.get('request_payload',{}).get('model','unknown'),'step':role,
+            timeline.append({'model':value.get('request_payload',{}).get('model','unknown'),'step':role,'question':question_labels.get(str(path.parents[2]),''),
                 'queued':queued-started,'sent':queued-started+duration-latency,'ended':queued-started+duration,
                 'status':value.get('status_code')})
         except (OSError,ValueError,KeyError,TypeError):continue  # Atomic files may still be appearing.
+    for row in by_model.values():
+        row['active_questions'].sort(key=lambda q:tuple(int(n) for n in q['question'][1:].split('.')))
     timeline.sort(key=lambda r:r['sent'])
     recent=sum(now.timestamp()-t<=600 for t,_ in successes)
     window=min(600,elapsed);rate=recent*60/window
@@ -127,7 +182,7 @@ svg{width:100%;min-width:900px}select{padding:7px;background:#172337;color:inher
 <div class="legend"><span><i class="dot" style="background:#687c96"></i>Queued: concurrency/key pacing</span><span><i class="dot" style="background:#48c7b0"></i>Provider HTTP 200</span><span><i class="dot" style="background:#ed8179"></i>HTTP error</span></div>
 <p>Newest 60 completed request attempts only. Gray queue time does not imply unused quota. Hover a bar for timing details.</p><div class="panel" id="gantt"></div>
 <h2>New generation starts per minute</h2><div class="panel" id="rate"></div><p>Generation only: tokenizer and other HTTP requests also consume the shared quota. This chart does not measure total quota utilization.</p>
-<h2>Model activity</h2><div class="panel"><table><thead><tr><th>Model</th><th>Reused calls</th><th>New starts</th><th>New successful calls</th><th>Latest state</th><th>Latest grading</th></tr></thead><tbody id="models"></tbody></table></div>
+<h2>Model activity</h2><p>Question labels come from fixed task headers only. Several questions may be active per model. Queued calls and replies are distinguished; a finished call does not mean a finished question. Preparation before a call is recorded is not visible here.</p><div class="panel"><table><thead><tr><th>Model</th><th>Active questions</th><th>Latest question activity</th><th>Reused calls</th><th>New starts</th><th>New successful calls</th><th>Latest state</th><th>Latest grading</th></tr></thead><tbody id="models"></tbody></table></div>
 <h2>Retries</h2><div class="pills" id="retries"></div><h2>Recent operational events</h2><div class="panel"><table><tbody id="events"></tbody></table></div>
 <p id="foot"></p><p>Local operational metadata only. No questions, answers, grading content, course text, credentials or raw responses are published.</p>
 <script id="data" type="application/json">__DATA__</script><script>
@@ -139,13 +194,13 @@ const eta=d.eta_minutes?d.eta_minutes.map(m=>(m/60).toFixed(1)).join('–')+' h'
 const cards=[['Active elapsed',mins(d.elapsed_seconds)],['Cases complete',d.completed_cases+' / '+d.combinations.length],['Reused successful calls',d.reused_calls],['New successful calls',d.calls.success||0],['Graded models (active case)',d.models.filter(m=>m.grading==='graded').length+' / '+d.model_count],['New successes / min',d.success_per_minute_10min],['Shared HTTP limit',d.total_rate_limit+' / min'],['Provisional ETA',d.completed_cases===d.combinations.length?'Finished':d.container_status!=='running'?'Stopped':eta]];
 $('cards').innerHTML=cards.map(([k,v])=>'<div class="card">'+esc(k)+'<div class="number">'+esc(v)+'</div></div>').join('');
 $('cases').innerHTML=d.combinations.map(c=>'<div class="pill '+esc(d.cases[c]||'')+' '+(c===d.active_case?'active':'')+'">'+esc(c)+' · '+esc(d.cases[c]||'queued')+'</div>').join('');
-$('models').innerHTML=d.models.map(m=>'<tr>'+[m.model,m.reused,m.started,m.success,m.last_status,m.grading].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('');
+$('models').innerHTML=d.models.map(m=>'<tr>'+[m.model,(m.active_questions||[]).map(q=>q.question+' · '+q.stage+' · '+q.status).join('; ')||'—',m.latest_question?m.latest_question.question+' · '+m.latest_question.stage+' · '+m.latest_question.status:'—',m.reused,m.started,m.success,m.last_status,m.grading].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('');
 $('retries').innerHTML=Object.entries(d.retry_reasons).map(([k,v])=>'<div class="pill">'+esc(k)+': '+v+'</div>').join('')+'<div class="pill">429 cooldowns: '+d.cooldowns+'</div>';
 $('events').innerHTML=d.events.slice().reverse().map(e=>'<tr>'+[when(e.time*1000),e.case,e.model,e.event,e.status].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('');
 function gantt(){const span=Number($('window').value),lo=span?Math.max(0,d.elapsed_seconds-span):0,hi=d.elapsed_seconds;
 const rows=d.timeline.filter(r=>r.ended>=lo),left=330,width=1020,x=t=>left+width*(Math.max(lo,Math.min(hi,t))-lo)/Math.max(1,hi-lo);let s='<svg viewBox="0 0 1400 '+(60+rows.length*27)+'">';
 for(let i=0;i<=5;i++){const t=lo+(hi-lo)*i/5,xx=x(t);s+='<path d="M'+xx+' 20V'+(rows.length*27+35)+'" stroke="#26354b"/><text x="'+xx+'" y="16" fill="#a9bbd1" font-size="12">'+(t/60).toFixed(1)+'m</text>';}
-rows.forEach((r,i)=>{let y=35+i*27;const label=r.model.split('/').pop().slice(0,33)+' · '+r.step;const tip=esc(r.model+' | '+r.step+' | queue '+(r.sent-r.queued).toFixed(2)+'s | provider '+(r.ended-r.sent).toFixed(2)+'s | HTTP '+r.status);
+rows.forEach((r,i)=>{let y=35+i*27;const label=r.model.split('/').pop().slice(0,33)+' · '+(r.question||'')+' · '+r.step;const tip=esc(r.model+' | '+(r.question||'')+' | '+r.step+' | queue '+(r.sent-r.queued).toFixed(2)+'s | provider '+(r.ended-r.sent).toFixed(2)+'s | HTTP '+r.status);
 s+='<text x="0" y="'+(y+13)+'" fill="#cbd8e8" font-size="12">'+esc(label)+'</text>';for(const [a,b,c]of[[r.queued,r.sent,'#687c96'],[r.sent,r.ended,r.status===200?'#48c7b0':'#ed8179']])s+='<rect x="'+x(a)+'" y="'+y+'" width="'+Math.max(1,x(b)-x(a))+'" height="17" fill="'+c+'"><title>'+tip+'</title></rect>';});
 $('gantt').innerHTML=s+'</svg>';}gantt();$('window').onchange=gantt;
 let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]=(bins[k]||0)+1;}const keys=Object.keys(bins).map(Number).slice(-30),step=keys.length?1100/keys.length:30;let s='<svg viewBox="0 0 1200 180">';
