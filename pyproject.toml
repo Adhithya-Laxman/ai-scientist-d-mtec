@@ -26,6 +26,19 @@ test = ["reportlab>=4.4,<5"]
 toolkit = ["openai>=2,<4", "python-dotenv>=1.0.1,<2"]
 vision = ["transformers>=5.20.1,<6", "torch>=2.6,<3", "torchvision>=0.21,<1"]
 harness = ["langgraph>=1.2,<2"]
+rag-vision = ["torch>=2.6,<3", "torchvision>=0.21,<1"]
+
+[tool.uv]
+conflicts = [[{ extra = "vision" }, { extra = "rag-vision" }]]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", extra = "rag-vision", marker = "platform_system != 'Darwin'" }]
+torchvision = [{ index = "pytorch-cpu", extra = "rag-vision", marker = "platform_system != 'Darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [project.scripts]
 ai-scientist = "ai_scientist.cli:main"

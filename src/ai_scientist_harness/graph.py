@@ -65,7 +65,11 @@ class _PaperState(TypedDict, total=False):
     results: Annotated[list, operator.add]
 
 
-def _unit_graph(calls, variant):
+def _unit_graph(calls, variant, prepare_modules=False):
+    def prepare(state):
+        traces = calls.prepare_modules()
+        return {"steps": [{"step": "module:" + trace["id"], "status": trace["status"]} for trace in traces]}
+
     async def direct(state):
         job = state["job"]
         result = await calls.final(prompts.fill(prompts.DIRECT, qid=job["qid"], qtype=job["qtype"]), "direct")
@@ -114,26 +118,30 @@ def _unit_graph(calls, variant):
                 "steps": [{"step": step, "error_category": result["error_category"]}]}
 
     graph = StateGraph(_UnitState)
+    entry = "prepare_modules" if prepare_modules else START
+    if prepare_modules:
+        graph.add_node("prepare_modules", prepare)
+        graph.add_edge(START, "prepare_modules")
     if variant.direct:
         graph.add_node("direct", direct)
-        graph.add_edge(START, "direct")
+        graph.add_edge(entry, "direct")
         graph.add_edge("direct", END)
     else:
         graph.add_node("solve", solve)
         graph.add_node("calculate", calculate)
         graph.add_node("finalize", finalize)
-        graph.add_edge(START, "solve")
+        graph.add_edge(entry, "solve")
         graph.add_conditional_edges("solve", after_solve, ["calculate", "finalize", END])
         graph.add_edge("calculate", "solve")
         graph.add_edge("finalize", END)
     return graph.compile()
 
 
-async def run_jobs(jobs, make_calls, variant):
+async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_concurrency=32):
     """Run every (model, question) job in parallel; returns one result per job, in job order."""
     async def unit(state):
         job = state["job"]
-        out = await _unit_graph(make_calls(job), variant).ainvoke({"job": job, "calc_rounds": 0, "calc_results": [], "steps": []})
+        out = await _unit_graph(make_calls(job), variant, prepare_modules).ainvoke({"job": job, "calc_rounds": 0, "calc_results": [], "steps": []})
         return {"results": [{"index": job["index"], "model": job["model"], "qid": job["qid"],
                              "answer": out.get("answer"),
                              "error_category": "" if out.get("answer") else (out.get("error_category") or "no_answer"),
@@ -145,5 +153,5 @@ async def run_jobs(jobs, make_calls, variant):
     graph.add_conditional_edges(START, lambda state: [Send("unit", {"job": job}) for job in state["jobs"]], ["unit"])
     graph.add_edge("unit", END)
     indexed = [{**job, "index": index} for index, job in enumerate(jobs)]
-    state = await graph.compile().ainvoke({"jobs": indexed, "results": []})
+    state = await graph.compile().ainvoke({"jobs": indexed, "results": []}, {"max_concurrency": max_concurrency})
     return sorted(state["results"], key=lambda item: item["index"])

@@ -14,19 +14,22 @@ from pathlib import Path
 import sys
 
 from ai_scientist import PipelineError
-from ai_scientist.cli import _api_key
+from ai_scientist.cli import _api_keys
 from ai_scientist.runner import Execution, RunOptions
 from ai_scientist.storage import read_json, require_private
 
 from ai_scientist_harness.graph import VARIANTS
+from ai_scientist_harness.modules import REGISTRY
 from ai_scientist_harness.run import run_harness
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--run-id", required=True, help="new harness run ID")
-    parser.add_argument("--from-run", required=True, help="finished baseline pipeline run to reuse and compare against")
+    parser.add_argument("--run-id", help="new harness run ID")
+    parser.add_argument("--from-run", help="finished baseline pipeline run to reuse and compare against")
+    parser.add_argument("--list-modules", action="store_true", help="list registered module IDs without reading data")
+    parser.add_argument("--modules-file", type=Path, help="ordered module ID/configuration plan inside data/rag")
     parser.add_argument("--strategy", choices=sorted(VARIANTS), default="harness-v1")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--first", type=int, help="the first N papers of the baseline run")
@@ -34,11 +37,17 @@ def main(argv=None):
     parser.add_argument("--models", nargs="+", default=["all"], help="subset of the baseline run's models; default all")
     parser.add_argument("--toolkit", type=Path, default=Path("../command_line_scoring"))
     parser.add_argument("--concurrency", type=int, help="in-flight model requests; default: the baseline run's setting")
-    parser.add_argument("--requests-per-minute", type=float, help="request starts per minute (max 15); default: baseline's")
+    parser.add_argument("--api-key-count", type=int, default=1, help="independent numbered user keys (default: 1); 15 starts/minute each")
+    parser.add_argument("--requests-per-minute", type=float, help="request starts per minute per user (max 15); default: baseline's")
     parser.add_argument("--request-timeout", type=float, help="read timeout per attempt in seconds; 0 disables it")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.list_modules:
+            print("\n".join(sorted(REGISTRY)))
+            return 0
+        if not args.run_id or not args.from_run:
+            raise PipelineError("--run-id and --from-run are required to run a harness.")
         repo = args.repo.resolve()
         if args.first is not None and args.first < 1:
             raise PipelineError("--first must be at least 1.")
@@ -53,12 +62,15 @@ def main(argv=None):
         if args.request_timeout is not None:
             options["request_timeout"] = None if args.request_timeout == 0 else args.request_timeout
         toolkit = args.toolkit if args.toolkit.is_absolute() else repo / args.toolkit
+        keys = _api_keys(repo, args.api_key_count)
 
         async def execute():
-            async with Execution(_api_key(repo), options=RunOptions(**options)) as execution:
+            limits = repo / "data/rag/rate_limits"
+            require_private(repo, [limits])
+            async with Execution(keys[0], api_keys=keys[1:], options=RunOptions(**options), rate_limit_dir=limits) as execution:
                 return await run_harness(repo, args.run_id, args.from_run, args.strategy, execution=execution,
                                          toolkit=toolkit, papers=args.papers, first=args.first,
-                                         models=args.models, resume=args.resume)
+                                         models=args.models, resume=args.resume, modules_file=args.modules_file)
 
         print(f"Harness {args.run_id} ({args.strategy}) on baseline run {args.from_run}; unattended execution starting.", flush=True)
         directory, statuses, summary = asyncio.run(execute())

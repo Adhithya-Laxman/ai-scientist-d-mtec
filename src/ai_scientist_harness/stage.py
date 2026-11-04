@@ -10,6 +10,7 @@ record + state in the same form as ``batching.recover_batches``, so the existing
 
 from dataclasses import replace
 import json
+from time import perf_counter
 
 from ai_scientist import PipelineError
 from ai_scientist import pipeline_prompts
@@ -47,6 +48,31 @@ async def _question_map(pipeline, source, paper_dir, prepared, question, ids):
     return _map(_checkpoint(pipeline.repo, path, value), ids, count)
 
 
+async def _retrieval_queries(pipeline, source, question, ids):
+    """Extract target-question queries once from questions alone, never from the guide."""
+    path = pipeline.repo / "data/rag/queries" / (fingerprint([question.fingerprint, sorted(ids), "literal-queries-v1"]) + ".json")
+    require_private(pipeline.repo, [path])
+
+    def validate(value):
+        questions = value.get("questions") if isinstance(value, dict) else None
+        if (not isinstance(questions, list) or len(questions) != len(ids) or
+                any(not isinstance(q, dict) or set(q) != {"id", "query"} or
+                    not isinstance(q["id"], str) or not isinstance(q["query"], str) or
+                    not q["query"].strip() for q in questions) or {q["id"] for q in questions} != ids):
+            raise PipelineError("Retrieval queries must cover every question exactly once.")
+        return value
+
+    if path.exists():
+        return {q["id"]: q["query"] for q in validate(_checkpoint(pipeline.repo, path))["questions"]}
+    prompt = ('[TASK:retrieval-queries]\nCopy the literal text of each requested question into a standalone retrieval query. '
+              'Include its necessary shared scenario and subparts. Do not answer, solve, summarize, interpret figures, '
+              'or invent missing text. Only use the supplied question paper. Return strict JSON '
+              '{"questions":[{"id":"Q1","query":"literal question and necessary shared text"}]}. '
+              'Cover these IDs exactly once: ' + json.dumps(sorted(ids)))
+    value = await pipeline.call(source, question, pipeline.author, "retrieval-queries", prompt, validate)
+    return {q["id"]: q["query"] for q in validate(_checkpoint(pipeline.repo, path, value))["questions"]}
+
+
 def _unit_paper(prepared, question, mapping, unit_id):
     if mapping is None:
         return question
@@ -69,32 +95,65 @@ def _unit_paper(prepared, question, mapping, unit_id):
 class _Calls:
     """Model calls for one (model, question) job; records every component run."""
 
-    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper):
+    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper, *, modules=(), job=None):
         self.pipeline, self.source, self.paper_dir, self.variant = pipeline, source, paper_dir, variant
         self.model, self.qid, self.paper = model, qid, paper
+        self.question_paper = paper
         self.parts, self.records, self.states, self.adaptations = [], [], [], []
+        self.modules, self.job, self.module_traces = modules, job, []
+
+    def prepare_modules(self):
+        for module in self.modules:
+            self.paper, trace = module.apply(self.job, self.paper)
+            self.module_traces.append(trace)
+            self.adaptations.append("module:" + module.id + ":" + trace["status"])
+            self.adaptations.extend(trace.get("adaptations", []))
+            logger.info("Harness module completed | paper=%s model=%s module=%s status=%s",
+                        self.paper_dir.name, self.model, module.id, trace["status"])
+        return self.module_traces
 
     async def _request(self, role, prompt):
         paper = self.paper
-        for mode in ("original", "text-fallback"):
+        candidates = [(paper, "")]
+        base = paper
+        if self.modules and paper.fingerprint != self.question_paper.fingerprint:
+            base = self.question_paper
+            if len(paper.images) > len(base.images):
+                candidates.append((replace(paper, images=base.images, image_data=base.image_data,
+                    mode="dual" if base.images else "markdown",
+                    fingerprint=fingerprint([paper.fingerprint, "course-images-omitted"])),
+                    "course_image_limit_question_images_preserved"))
+            candidates.append((base, "course_context_limit_question_only_fallback"))
+        if base.images:
+            candidates.append((replace(base, mode="markdown", fingerprint=fingerprint([base.fingerprint, "text-fallback"])),
+                               "harness_context_limit_text_fallback"))
+        for paper, adaptation in candidates:
+            if adaptation:
+                self.adaptations.append(adaptation)
             run_id = "pipe-" + fingerprint({"pipeline": self.pipeline.directory.name, "paper": self.paper_dir.name,
                                             "harness": self.variant.name, "role": role, "model": self.model,
                                             "input": paper.fingerprint, "prompt": prompt})[:64]
             await run_prepared([(self.source, paper)], [self.model], repo=self.pipeline.repo, run_id=run_id,
                 resume=(self.pipeline.repo / "results" / run_id).exists(), execution=self.pipeline.execution,
                 deployment_limits=self.pipeline.limits, input_counter=self.pipeline.counter,
-                strategy=_strategy(role, prompt))
+                strategy=_strategy(role, prompt), preserve_images=bool(self.modules))
             part = _part(self.pipeline.repo, run_id)
             record = next(self.pipeline.records(part))
             state = self.pipeline.state(part, record)
             self.parts.append(part)
             self.records.append(record)
             self.states.append(state)
-            if not (mode == "original" and record["error_category"] == "context_limit" and paper.images):
+            if record["error_category"] not in {"context_limit", "image_limit"}:
+                if self.modules:
+                    self.paper = paper
+                    for trace in self.module_traces:
+                        trace["final_input"] = ("questions_only" if "<course_reference_material>" not in paper.markdown else
+                                                "retrieved_context_text_only" if adaptation else "retrieved_context")
+                        trace["final_attached_images"] = (max(0, len(paper.images) - len(self.question_paper.images))
+                                                          if record["input_mode"] == "images" else 0)
+                        trace["visual_information_omitted"] = (trace.get("visual_information_omitted", False) or
+                            trace.get("attached_images", 0) > trace["final_attached_images"])
                 return record
-            # Same policy as question-batch recovery: a visual unit that cannot fit falls back to text.
-            paper = replace(paper, mode="markdown", fingerprint=fingerprint([paper.fingerprint, "text-fallback"]))
-            self.adaptations.append("harness_context_limit_text_fallback")
         return record
 
     async def text(self, prompt, step):
@@ -120,7 +179,7 @@ class _Calls:
         return {"answer": None, "error_category": error}
 
 
-async def solve_paper(pipeline, source, paper_dir, prepared, variant):
+async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None):
     """Run the harness for every pipeline model on one paper; returns a grade()-ready checkpoint."""
     checkpoint = paper_dir / "harness.json"
     if checkpoint.exists():
@@ -128,6 +187,7 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant):
         for record in pipeline.records(value):
             pipeline.state(value, record)
         return value
+    started = perf_counter()
     docs = pipeline.documents(prepared)
     guide_path = paper_dir / "rubric/grading.json"
     require_private(pipeline.repo, [guide_path])
@@ -136,17 +196,38 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant):
     question = replace(question, fingerprint=fingerprint([question.fingerprint, question.markdown, prepared["guide_sha256"]]))
     ids = {q["id"] for q in guide["questions"]}
     mapping = await _question_map(pipeline, source, paper_dir, prepared, question, ids)
+    unit_papers = {qid: _unit_paper(prepared, question, mapping, qid) for qid in ids}
+    preparing = [module for module in modules if callable(getattr(module, "prepare", None))]
+    if preparing:
+        try:
+            queries = await _retrieval_queries(pipeline, source, question, ids)
+        except PipelineError:
+            queries = {}
+            logger.info("Retrieval query extraction unavailable | paper=%s fallback=question_packet", paper_dir.name)
+        preparation_jobs = [{"course": prepared["course"], "qid": qid, "paper": unit_papers[qid],
+                             "query": queries.get(qid, unit_papers[qid].markdown),
+                             "query_scope": "target_question_unverified_extraction" if qid in queries else "question_packet"}
+                            for qid in sorted(ids)]
+        for module in preparing:
+            await module.prepare(preparation_jobs, pipeline.execution, **(module_resources or {}).get(module.id, {}))
     jobs, calls = [], {}
     for model in pipeline.models:
         for unit in guide["questions"]:
-            job = {"model": model, "qid": unit["id"], "qtype": unit["type"]}
+            job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "course": prepared["course"],
+                   "question_fingerprint": unit_papers[unit["id"]].fingerprint}
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
-                                                _unit_paper(prepared, question, mapping, unit["id"]))
+                unit_papers[unit["id"]], modules=modules, job=job)
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))
-    results = await run_jobs(jobs, lambda job: calls[(job["model"], job["qid"])], variant)
-    return _merge(pipeline, paper_dir, variant, guide, results, calls, mapping is None)
+    prepared_at = perf_counter()
+    results = await run_jobs(jobs, lambda job: calls[(job["model"], job["qid"])], variant,
+                             prepare_modules=bool(modules), max_concurrency=pipeline.execution.options.concurrency)
+    finished = perf_counter()
+    result = _merge(pipeline, paper_dir, variant, guide, results, calls, mapping is None)
+    write_json(paper_dir / "harness_timing.json", {"retrieval_preparation_seconds": prepared_at - started,
+        "solver_graph_seconds": finished - prepared_at, "models": len(pipeline.models), "questions": len(ids)})
+    return result
 
 
 def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
@@ -158,6 +239,9 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
                   for model, items in by_model.items()}
     run_id = "pipe-" + fingerprint([pipeline.directory.name, paper_dir.name, variant.name, "harness-aggregation"])[:64]
     config = {"derived": "langgraph_harness", "variant": variant.name, "paper": paper_dir.name, "components": components}
+    descriptors = [module.descriptor for module in next(iter(calls.values())).modules]
+    if descriptors:
+        config.update(modules=descriptors, module_plan_id=fingerprint(descriptors))
     store = RunStore(pipeline.repo, run_id, config, resume=(pipeline.repo / "results" / run_id).exists())
     trace = {"variant": variant.name, "question_map": "full_paper_context" if full_context else "mapped_pages", "models": {}}
     try:
@@ -170,9 +254,12 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             modes = {record["input_mode"] for record in records}
             omitted = any(record["input_mode"] == "markdown" and visual[item["qid"]]
                           for item, call in zip(items, unit_calls) for record in call.records)
+            omitted = omitted or any(trace.get("visual_information_omitted")
+                                     for call in unit_calls for trace in call.module_traces)
 
             def total(field):
-                values = [record[field] for record in records]
+                contributing = [r for r in records if r["attempt_count"]] if field in {"prompt_tokens", "completion_tokens"} else records
+                values = [record[field] for record in contributing]
                 return sum(values) if values and all(isinstance(v, (int, float)) for v in values) else None
 
             merged = {**records[0], "run_id": run_id, "job_id": fingerprint([run_id, model]),
@@ -195,6 +282,8 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
                                                       for item, call in zip(items, unit_calls) for record in call.records]},
                      "budget": {"budget_policy": "per_call", "input_tokens": None},
                      "request_latency_seconds": sum(s.get("request_latency_seconds") or 0 for s in states)}
+            if descriptors:
+                state["effective_settings"].update(modules=descriptors, module_plan_id=fingerprint(descriptors))
             state_path = store.directory / "states" / (merged["job_id"] + ".json")
             require_private(pipeline.repo, [state_path])
             write_json(state_path, state)
@@ -203,7 +292,11 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context):
             trace["models"][model] = [{"question_id": item["qid"], "answered": bool(item["answer"]),
                                        "error_category": item["error_category"], "calc_rounds": item["calc_rounds"],
                                        "calc_results": item["calc_results"], "steps": item["steps"],
-                                       "model_calls": len(call.records)} for item, call in zip(items, unit_calls)]
+                                       "model_calls": sum(bool(r["attempt_count"]) for r in call.records),
+                                       "request_attempts": sum(r["attempt_count"] for r in call.records),
+                                       "blocked_preflights": sum(not r["attempt_count"] for r in call.records),
+                                       **({"modules": call.module_traces} if descriptors else {})}
+                                      for item, call in zip(items, unit_calls)]
             logger.info("Harness model completed | paper=%s model=%s status=%s calls=%s", paper_dir.name,
                         model, merged["status"], len(records))
     finally:

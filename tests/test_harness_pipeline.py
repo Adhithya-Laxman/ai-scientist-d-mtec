@@ -88,7 +88,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.toolkit = toolkit_dir(self.temp.name)
         self.limits = {key: {"verified": True, "context_tokens": 32768, "max_output_tokens": 32768,
                             "source": "synthetic deployment"} for key in ("qwen3-8b", "qwen3.8-27b")}
-        self.roles, self.harness_texts = [], []
+        self.roles, self.harness_texts, self.harness_images = [], [], []
         self.fail_check_for = None
 
     def pdf(self, role, name, text):
@@ -133,9 +133,14 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         elif role == "TASK:question-map":
             response = {"shared_pages": [], "questions": [{"id": "Q1", "pages": [1], "depends_on": []},
                                                          {"id": "Q2", "pages": [1], "depends_on": []}]}
+        elif role == "TASK:retrieval-queries":
+            response = {"questions": [{"id": "Q1", "query": "Select A or B."},
+                                      {"id": "Q2", "query": "Explain your choice."}]}
         elif role.startswith("TASK:harness"):
             # Solver prompts never contain references, rubric rules or marks.
             self.harness_texts.append(text)
+            self.harness_images.append((model, sum(part["type"] == "image_url" for part in content)
+                                        if isinstance(content, list) else 0))
             qid = "Q1" if "question Q1" in text else "Q2"
             if role == "TASK:harness-solve":
                 if qid == "Q1" and "Exact calculator results" not in text:
@@ -170,7 +175,8 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def harness(self, run_id="harness", handler=None, **kwargs):
         async with self.execution(handler) as execution:
             return await run_harness(self.repo, run_id, "base", kwargs.pop("variant", "harness-v1"),
-                                     execution=execution, toolkit=self.toolkit, input_counter=lambda *args: 100, **kwargs)
+                                     execution=execution, toolkit=self.toolkit,
+                                     input_counter=kwargs.pop("input_counter", lambda *args: 100), **kwargs)
 
     def scores(self, directory, name="scores.csv"):
         with (directory / name).open(newline="") as stream:
@@ -199,6 +205,9 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         paper = next((directory / "papers").iterdir())
         trace = json.loads((paper / "harness_trace.json").read_text())
         self.assertEqual([unit["calc_rounds"] for unit in trace["models"]["qwen3.8-27b"]], [1, 0])
+        timing = json.loads((directory / "timings.json").read_text())
+        self.assertGreaterEqual(timing["papers"][0]["grading_wall_seconds"], 0)
+        self.assertGreaterEqual(timing["papers"][0]["solver_graph_seconds"], 0)
         log = (directory / "progress.log").read_text()
         for private in ("REFERENCE_SECRET", "Select A or B", "Worked solution", "invented-key"):
             self.assertNotIn(private, log)
@@ -232,6 +241,352 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.harness(run_id="nocalc", variant="harness-v1-nocalc", models=["qwen3.8-27b"])
         self.assertFalse(any("A calculator is available" in text for text in self.harness_texts))
         self.assertTrue(any(text.startswith("[TASK:harness-check]") for text in self.harness_texts))
+
+    async def test_course_module_supplies_only_matching_course_and_preserves_its_configuration(self):
+        from scripts.course_rag import main as index_courses
+
+        await self.baseline()
+        self.pdf("context", "lecture.pdf", "LECTURE_EVIDENCE: Select and explain a choice using the course method.")
+        self.pdf("context", "other.pdf", "OTHER_COURSE_SECRET: Select and explain a choice using another method.")
+        root = self.repo / "data/rag"
+        root.mkdir()
+        source = "data/organized/context/Invented Course/lecture.pdf"
+        sources = root / "sources.json"
+        sources.write_text(json.dumps({"schema_version": 1, "documents": [
+            {"course": "Invented Course", "source": source},
+            {"course": "Other Course", "source": "data/organized/context/Invented Course/other.pdf"}]}))
+        index = root / "course-index.json"
+        self.assertEqual(index_courses(["--repo", str(self.repo), "--sources-file", str(sources),
+                                        "--output", str(index)]), 0)
+        modules = root / "modules.json"
+        modules.write_text(json.dumps({"schema_version": 1, "modules": [
+            {"id": "course-rag-v1", "config": {"index": "data/rag/course-index.json", "top_k": 2}}]}))
+        directory, statuses, _ = await self.harness(run_id="rag", variant="harness-v1-splitonly",
+            models=["qwen3-8b"], modules_file=modules)
+        self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
+        self.assertTrue(all("LECTURE_EVIDENCE" in text for text in self.harness_texts))
+        self.assertTrue(all("OTHER_COURSE_SECRET" not in text for text in self.harness_texts))
+        row = self.scores(directory)[0]
+        self.assertEqual(row["strategy"], "harness-v1-splitonly+course-rag-v1")
+        settings = json.loads(row["effective_settings"])
+        self.assertEqual(settings["modules"][0]["id"], "course-rag-v1")
+        config = json.loads((directory / "config.json").read_text())
+        self.assertEqual(len(config["module_plan_id"]), 64)
+        comparison = self.scores(directory, "comparison.csv")[0]
+        self.assertEqual(comparison["harness_module_plan_id"], config["module_plan_id"])
+        self.assertEqual(json.loads(comparison["harness_module_ids"]), ["course-rag-v1"])
+        paper = next((directory / "papers").iterdir())
+        trace = json.loads((paper / "harness_trace.json").read_text())
+        retrieval = trace["models"]["qwen3-8b"][0]["modules"][0]
+        self.assertEqual(retrieval["id"], "course-rag-v1")
+        self.assertEqual(retrieval["sources"][0]["source"], source)
+        self.assertEqual(retrieval["sources"][0]["page"], 1)
+        self.assertNotIn("LECTURE_EVIDENCE", (directory / "progress.log").read_text())
+        def no_inference(request):
+            if request.method == "POST":
+                self.fail("Resume must reuse completed RAG solver calls.")
+            return self.handler(request)
+        await self.harness(run_id="rag", variant="harness-v1-splitonly", models=["qwen3-8b"],
+                           modules_file=modules, resume=True, handler=no_inference)
+        changed = json.loads(modules.read_text())
+        changed["modules"][0]["config"]["top_k"] = 1
+        modules.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(PipelineError, "same papers, models, variant, settings and code"):
+            await self.harness(run_id="rag", variant="harness-v1-splitonly", models=["qwen3-8b"],
+                               modules_file=modules, resume=True, handler=no_inference)
+        with (self.repo / source).open("ab") as stream:
+            stream.write(b"\nSOURCE_CHANGED")
+        with self.assertRaisesRegex(PipelineError, "course source changed"):
+            await self.harness(run_id="source-changed", modules_file=modules, handler=no_inference)
+
+    async def test_hybrid_retrieval_is_prepared_before_solving_and_shared_by_models(self):
+        from ai_scientist_harness.hybrid_rag import prepare_index
+
+        await self.baseline()
+        self.pdf("context", "lecture.pdf", "HYBRID_EVIDENCE: Explain your choice and select the valid option.")
+        root = self.repo / "data/rag"
+        root.mkdir()
+        sources, index, plan = (root / n for n in ("sources.json", "hybrid.json", "modules.json"))
+        sources.write_text(json.dumps({"schema_version": 1, "documents": [{"course": "Invented Course",
+            "source": "data/organized/context/Invented Course/lecture.pdf"}]}))
+        retrieval_calls = []
+
+        def handler(request):
+            endpoint = request.url.path
+            if endpoint.endswith("/embeddings"):
+                retrieval_calls.append(endpoint)
+                body = json.loads(request.content)
+                return httpx.Response(200, json={"data": [{"index": i, "embedding": [1.0, 0.0]}
+                    for i in range(len(body["input"]))]})
+            if endpoint.endswith("/rerank"):
+                retrieval_calls.append(endpoint)
+                return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": .9}]})
+            if request.url.host == "qdrant":
+                if request.method == "GET" and "/points/" in request.url.path:
+                    return httpx.Response(404)
+                return httpx.Response(200, json={"result": {"points": []} if endpoint.endswith("query") else True})
+            return self.handler(request)
+
+        async with self.execution(handler) as execution, httpx.AsyncClient(base_url="http://qdrant:6333",
+                transport=httpx.MockTransport(handler)) as vectors:
+            indexed = await prepare_index(self.repo, sources, index, execution, vectors=vectors)
+        plan.write_text(json.dumps({"schema_version": 1, "modules": [
+            {"id": "course-rag-v1", "config": {"index": indexed["base_index"]}},
+            {"id": "course-rag-v2", "config": {"index": "data/rag/hybrid.json"}}]}))
+        # All HTTP, including the local vector DB, stays at a transport seam.
+        with patch("httpx.AsyncClient", wraps=httpx.AsyncClient) as client_type:
+            real_client = httpx.AsyncClient
+            client_type.side_effect = lambda *a, **kw: client_type._mock_wraps(*a,
+                **({**kw, "transport": httpx.MockTransport(handler)} if "transport" not in kw else kw))
+            directory, statuses, _ = await self.harness(run_id="hybrid", variant="harness-v1-splitonly",
+                                                       modules_file=plan, handler=handler)
+        self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
+        self.assertTrue(all("HYBRID_EVIDENCE" in text for text in self.harness_texts))
+        self.assertEqual(sum(path.endswith("/rerank") for path in retrieval_calls), 2)
+        self.assertEqual(self.roles.count("TASK:retrieval-queries"), 1)
+
+    async def test_full_course_cycle_preserves_stage_timings_and_reuses_the_course(self):
+        from scripts.run_course_rag import execute
+
+        await self.baseline()
+        self.pdf("context", "lecture.pdf", "Select the valid option and explain your choice using course evidence.")
+        lecture = self.repo / "data/organized/context/Invented Course/lecture.pdf"
+        pdf = canvas.Canvas(str(lecture))
+        pdf.drawString(72, 720, "Select the valid option and explain your choice using course evidence.")
+        pdf.rect(72, 600, 120, 80)
+        pdf.save()
+
+        class Encoder:
+            descriptor = {"model": "invented-visual-encoder"}
+            image_calls = query_calls = 0
+
+            def embed_images(self, images):
+                self.image_calls += 1
+                return [[1., 0.] for _ in images]
+
+            def embed_queries(self, queries):
+                self.query_calls += 1
+                return [[1., 0.] for _ in queries]
+
+        encoder = Encoder()
+        retrieval = []
+
+        def handler(request):
+            if request.url.path.endswith("/embeddings"):
+                retrieval.append("embedding")
+                payload = json.loads(request.content)
+                return httpx.Response(200, json={"data": [{"index": i, "embedding": [1., 0.]}
+                    for i in range(len(payload["input"]))]})
+            if request.url.path.endswith("/rerank"):
+                retrieval.append("rerank")
+                return httpx.Response(404)
+            if request.url.path.endswith("/chat/completions") and "TASK:retrieval-rerank" in request.content.decode():
+                return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content":
+                    json.dumps({"results": [{"index": 0, "relevance_score": .9}]})}}]})
+            if request.url.host == "qdrant":
+                if request.method == "GET" and "/points/" in request.url.path:
+                    return httpx.Response(404)
+                return httpx.Response(200, json={"result": {"points": []} if request.url.path.endswith("query") else True})
+            return self.handler(request)
+
+        original = httpx.AsyncClient
+        def client(*args, **kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(handler))
+            return original(*args, **kwargs)
+
+        with patch("httpx.AsyncClient", side_effect=client), \
+                patch("builtins.input", side_effect=AssertionError("The cycle is unattended")):
+            async with self.execution(handler) as execution:
+                await execute(self.repo, "cycle", "base", execution, self.toolkit,
+                              prepare_only=True, visual_encoder=encoder)
+            async with self.execution(handler) as execution:
+                directory, statuses, _ = await execute(self.repo, "cycle", "base", execution, self.toolkit,
+                                                      input_counter=lambda *args: 100, visual_encoder=encoder,
+                                                      resume=True)
+            before = len(retrieval)
+            async with self.execution(handler) as execution:
+                await execute(self.repo, "cycle", "base", execution, self.toolkit, resume=True,
+                              input_counter=lambda *args: 100, visual_encoder=encoder)
+        self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
+        self.assertEqual(len(retrieval), before)
+        timing = json.loads((directory / "cycle_timing.json").read_text())
+        self.assertTrue(timing["course_index_reused"])
+        self.assertIn("request_statistics", timing)
+        self.assertEqual(timing["request_statistics"]["requests_started"], 0)
+        self.assertGreater(timing["previous_execution"]["request_statistics"]["requests_started"], 0)
+        self.assertTrue(all("specialized_reranker_unavailable_chat_fallback" in row["fallbacks"]
+                            for row in self.scores(directory)))
+        self.assertEqual((encoder.image_calls, encoder.query_calls), (1, 2))
+
+    async def test_retrieved_diagrams_reach_vision_models_and_text_models_report_the_omission(self):
+        from scripts.course_rag import main as index_courses
+
+        await self.baseline()
+        path = self.repo / "data/organized/context/diagram.pdf"
+        path.parent.mkdir(parents=True)
+        pdf = canvas.Canvas(str(path))
+        pdf.drawString(72, 720, "Select and explain a choice using the diagram.")
+        pdf.rect(72, 600, 120, 80)
+        pdf.save()
+        second = path.with_name("different-diagram.pdf")
+        pdf = canvas.Canvas(str(second))
+        pdf.drawString(72, 720, "Select and explain a choice using the diagram.")
+        pdf.circle(180, 600, 90)
+        pdf.save()
+        root = self.repo / "data/rag"
+        root.mkdir()
+        sources, index, plan = (root / name for name in ("sources.json", "index.json", "modules.json"))
+        sources.write_text(json.dumps({"schema_version": 1, "documents": [
+            {"course": "Invented Course", "source": str(path.relative_to(self.repo))},
+            {"course": "Invented Course", "source": str(second.relative_to(self.repo))}]}))
+        self.assertEqual(index_courses(["--repo", str(self.repo), "--sources-file", str(sources), "--output", str(index)]), 0)
+        plan.write_text(json.dumps({"schema_version": 1, "modules": [
+            {"id": "course-rag-v1", "config": {"index": "data/rag/index.json"}}]}))
+        directory, statuses, _ = await self.harness(run_id="visual-rag", variant="harness-v1-splitonly", modules_file=plan)
+        self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
+        self.assertEqual({count for model, count in self.harness_images if "Qwen3.8" in model}, {3})
+        self.assertEqual({count for model, count in self.harness_images if "Qwen3-8B" in model}, {0})
+        paper = next((directory / "papers").iterdir())
+        trace = json.loads((paper / "harness_trace.json").read_text())
+        text_trace = trace["models"]["qwen3-8b"][0]["modules"][0]
+        self.assertTrue(text_trace["visual_information_omitted"])
+        self.assertEqual(text_trace["attached_images"], 0)
+        self.assertEqual(trace["models"]["qwen3.8-27b"][0]["modules"][0]["attached_images"], 2)
+
+    async def test_oversized_course_context_falls_back_before_removing_question_images(self):
+        from scripts.course_rag import main as index_courses
+
+        await self.baseline()
+        self.pdf("context", "lecture.pdf", "Select and explain a choice using the course method.")
+        root = self.repo / "data/rag"
+        root.mkdir()
+        sources, index, plan = (root / name for name in ("sources.json", "index.json", "modules.json"))
+        sources.write_text(json.dumps({"schema_version": 1, "documents": [{"course": "Invented Course",
+            "source": "data/organized/context/Invented Course/lecture.pdf"}]}))
+        self.assertEqual(index_courses(["--repo", str(self.repo), "--sources-file", str(sources), "--output", str(index)]), 0)
+        plan.write_text(json.dumps({"schema_version": 1, "modules": [
+            {"id": "course-rag-v1", "config": {"index": "data/rag/index.json"}}]}))
+        def count(model, paper, payload, settings):
+            return 100000 if "<course_reference_material>" in paper.markdown else 100
+        directory, statuses, _ = await self.harness(run_id="rag-overflow", variant="harness-v1-splitonly",
+            models=["qwen3.8-27b"], modules_file=plan, input_counter=count)
+        self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
+        self.assertEqual({n for _, n in self.harness_images}, {1})
+        row = self.scores(directory)[0]
+        self.assertIn("course_context_limit_question_only_fallback", json.loads(row["fallbacks"]))
+        paper = next((directory / "papers").iterdir())
+        trace = json.loads((paper / "harness_trace.json").read_text())
+        self.assertEqual(trace["models"]["qwen3.8-27b"][0]["modules"][0]["final_input"], "questions_only")
+
+    async def test_provider_image_cap_removes_course_images_before_question_images(self):
+        from scripts.course_rag import main as index_courses
+
+        await self.baseline()
+        image = self.repo / "data/organized/context/Invented Course/diagram.pdf"
+        image.parent.mkdir(parents=True)
+        pdf = canvas.Canvas(str(image))
+        pdf.drawString(72, 720, "Select and explain your choice using this course diagram.")
+        pdf.circle(150, 500, 50)
+        pdf.save()
+        root = self.repo / "data/rag"
+        root.mkdir()
+        sources, index, plan = (root / name for name in ("sources.json", "index.json", "modules.json"))
+        sources.write_text(json.dumps({"schema_version": 1, "documents": [{"course": "Invented Course",
+            "source": str(image.relative_to(self.repo))}]}))
+        self.assertEqual(index_courses(["--repo", str(self.repo), "--sources-file", str(sources), "--output", str(index)]), 0)
+        plan.write_text(json.dumps({"schema_version": 1, "modules": [
+            {"id": "course-rag-v1", "config": {"index": "data/rag/index.json"}}]}))
+        accepted = []
+
+        def handler(request):
+            if request.method == "POST":
+                body = json.loads(request.content)
+                content = body["messages"][0]["content"]
+                images = sum(p["type"] == "image_url" for p in content) if isinstance(content, list) else 0
+                text = content if isinstance(content, str) else next(p["text"] for p in content if p["type"] == "text")
+                if "TASK:harness" in text:
+                    if images > 1:
+                        return httpx.Response(400, json={"error": {"message": "At most 1 image is supported; too many images"}})
+                    accepted.append(images)
+            return self.handler(request)
+
+        directory, statuses, _ = await self.harness(run_id="image-cap", variant="harness-v1-splitonly",
+            models=["qwen3.8-27b"], modules_file=plan, handler=handler)
+        self.assertEqual(set(accepted), {1})
+        self.assertEqual([s["status"] for s in statuses.values()], ["complete"])
+        paper = next((directory / "papers").iterdir())
+        trace = json.loads((paper / "harness_trace.json").read_text())
+        self.assertEqual(trace["models"]["qwen3.8-27b"][0]["modules"][0]["final_attached_images"], 0)
+
+    async def test_registered_modules_compose_in_plan_order_with_distinct_search_identities(self):
+        from dataclasses import replace
+        from ai_scientist.storage import fingerprint
+        from ai_scientist_harness.modules import REGISTRY, register
+
+        class Marker:
+            def __init__(self, module_id, config):
+                self.id = module_id
+                self.descriptor = {"id": module_id, "config": config}
+
+            def apply(self, job, paper):
+                return replace(paper, markdown=paper.markdown + "\n" + self.id,
+                               fingerprint=fingerprint([paper.fingerprint, self.id])), {"id": self.id, "status": "applied"}
+
+        await self.baseline()
+        plan = self.repo / "data/rag/modules.json"
+        plan.parent.mkdir()
+        entries = [{"id": name, "config": {}} for name in ("synthetic-first-v1", "synthetic-second-v1")]
+        with patch.dict(REGISTRY):
+            for entry in entries:
+                name = entry["id"]
+                register(name, lambda repo, config, name=name: Marker(name, config))
+            plan.write_text(json.dumps({"schema_version": 1, "modules": entries}))
+            first, _, _ = await self.harness(run_id="composition-one", variant="harness-v1-splitonly",
+                                             models=["qwen3-8b"], modules_file=plan)
+            self.assertTrue(all(text.index("synthetic-first-v1") < text.index("synthetic-second-v1")
+                                for text in self.harness_texts))
+            self.harness_texts.clear()
+            plan.write_text(json.dumps({"schema_version": 1, "modules": list(reversed(entries))}))
+            second, _, _ = await self.harness(run_id="composition-two", variant="harness-v1-splitonly",
+                                              models=["qwen3-8b"], modules_file=plan)
+            self.assertTrue(all(text.index("synthetic-second-v1") < text.index("synthetic-first-v1")
+                                for text in self.harness_texts))
+        one = json.loads((first / "config.json").read_text())
+        two = json.loads((second / "config.json").read_text())
+        self.assertNotEqual(one["module_plan_id"], two["module_plan_id"])
+        self.assertEqual([m["id"] for m in one["modules"]], ["synthetic-first-v1", "synthetic-second-v1"])
+
+    async def test_malformed_module_plans_fail_safely_before_any_request(self):
+        plan = self.repo / "data/rag/modules.json"
+        plan.parent.mkdir(parents=True)
+        def forbidden(request):
+            self.fail("An invalid module plan must not make network requests.")
+        for value in ([], {"schema_version": 1, "modules": [{"id": [], "config": {}}]},
+                      {"schema_version": 1, "modules": [{"id": "not-registered", "config": {}}]}):
+            with self.subTest(value=value):
+                plan.write_text(json.dumps(value))
+                with self.assertRaises(PipelineError):
+                    await self.harness(modules_file=plan, handler=forbidden)
+
+    async def test_renamed_copy_of_grading_reference_is_excluded_before_inference(self):
+        from scripts.course_rag import main as index_courses
+
+        await self.baseline()
+        target = self.repo / "data/organized/context/renamed-reading.pdf"
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(self.repo / "data/organized/solutions/Invented Course/paper_solutions.pdf", target)
+        root = self.repo / "data/rag"
+        root.mkdir()
+        sources, index, plan = (root / name for name in ("sources.json", "index.json", "modules.json"))
+        sources.write_text(json.dumps({"schema_version": 1, "documents": [
+            {"course": "Invented Course", "source": str(target.relative_to(self.repo))}]}))
+        self.assertEqual(index_courses(["--repo", str(self.repo), "--sources-file", str(sources), "--output", str(index)]), 0)
+        plan.write_text(json.dumps({"schema_version": 1, "modules": [
+            {"id": "course-rag-v1", "config": {"index": "data/rag/index.json"}}]}))
+        def forbidden(request):
+            self.fail("A known grading reference must never reach solver inference.")
+        with self.assertRaisesRegex(PipelineError, "question or grading-reference"):
+            await self.harness(modules_file=plan, handler=forbidden)
 
     async def test_guards_run_before_any_request(self):
         await self.baseline()

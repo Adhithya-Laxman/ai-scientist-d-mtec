@@ -1,5 +1,10 @@
 # LangGraph harness v1
 
+Optional [course RAG](COURSE_RAG.md) adds the independently identified
+`course-rag-v2` hybrid module (or legacy BM25 `course-rag-v1`) through
+`--modules-file`. The v2 wrapper prepares matching-course materials and frozen
+question evidence, preserving the baseline/grading separation.
+
 The baseline answers a whole paper in one call. The harness answers it question by
 question, lets the model use a calculator, and adds a review step. It runs **on top
 of a finished baseline pipeline run** and changes only the solver: same papers (in
@@ -84,7 +89,8 @@ global limit of 10 (max 15) request starts per minute expect many hours. Start w
 - Every model call is a normal `run_prepared` run with a deterministic ID through
   the shared `Execution`: rate limit, concurrency, budgets, retries, raw responses
   and resume behave exactly as in the pipeline.
-- Solver prompts contain question pages only, never references, rubric rules or marks.
+- Solver prompts contain question pages and, when selected, permitted course
+  excerpts/pages; never grading references, rubric rules or marks.
 - LangSmith/LangChain tracing would upload exam content, so the run refuses to start
   while `LANGSMITH_TRACING` or `LANGCHAIN_TRACING_V2` is enabled.
 

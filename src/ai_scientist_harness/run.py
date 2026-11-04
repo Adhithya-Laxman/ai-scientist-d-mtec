@@ -8,12 +8,15 @@ hash-checked), the same judge and toolkit. Only answers are produced anew, so
 
 from collections import Counter
 from contextlib import ExitStack
+from dataclasses import replace
 import csv
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
 from statistics import mean
+from time import perf_counter
 
 from ai_scientist import PipelineError
 from ai_scientist.models.registry import get_model
@@ -23,6 +26,7 @@ from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 
 from .graph import VARIANTS
+from .modules import load_modules
 from .stage import solve_paper
 
 TRACING = ("LANGSMITH_TRACING", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING")
@@ -30,7 +34,7 @@ COMPARISON_FIELDS = ("paper_id", "course", "model_key", "baseline_strategy", "ha
                      "baseline_score_percent", "harness_score_percent", "delta_points",
                      "baseline_grading_status", "harness_grading_status", "baseline_solver_status",
                      "harness_solver_status", "baseline_tokens", "harness_tokens",
-                     "baseline_elapsed_seconds", "harness_elapsed_seconds")
+                     "baseline_elapsed_seconds", "harness_elapsed_seconds", "harness_module_ids", "harness_module_plan_id")
 
 
 def _code():
@@ -91,6 +95,7 @@ def compare(directory, parent_rows, rows, variant):
             continue
         b, h = _number(before["score_percent"]), _number(row["score_percent"])
         both = before["grading_status"] == "graded" and row["grading_status"] == "graded"
+        settings = json.loads(row.get("effective_settings") or "{}")
         table.append({"paper_id": row["paper_id"], "course": row["course"] or before["course"],
                       "model_key": row["model_key"], "baseline_strategy": before["strategy"],
                       "harness_strategy": row["strategy"] or variant,
@@ -99,7 +104,9 @@ def compare(directory, parent_rows, rows, variant):
                       "baseline_grading_status": before["grading_status"], "harness_grading_status": row["grading_status"],
                       "baseline_solver_status": before["solver_status"], "harness_solver_status": row["solver_status"],
                       "baseline_tokens": _tokens(before), "harness_tokens": _tokens(row),
-                      "baseline_elapsed_seconds": before["elapsed_seconds"], "harness_elapsed_seconds": row["elapsed_seconds"]})
+                      "baseline_elapsed_seconds": before["elapsed_seconds"], "harness_elapsed_seconds": row["elapsed_seconds"],
+                      "harness_module_ids": json.dumps([m["id"] for m in settings.get("modules", [])]),
+                      "harness_module_plan_id": settings.get("module_plan_id", "")})
     _replace_csv(directory / "comparison.csv", COMPARISON_FIELDS, table)
     lines = [f"# Baseline vs {variant}", "",
              "Same papers, models, frozen grading guides and judge as the parent baseline run.",
@@ -127,7 +134,7 @@ def compare(directory, parent_rows, rows, variant):
 
 
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
-                      models=None, resume=False, input_counter=None):
+                      models=None, resume=False, input_counter=None, modules_file=None, module_resources=None):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -135,6 +142,10 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     if variant_name not in VARIANTS:
         raise PipelineError("Unknown harness variant.")
     variant = VARIANTS[variant_name]
+    modules = load_modules(repo, modules_file)
+    descriptors = [module.descriptor for module in modules]
+    if modules:
+        variant = replace(variant, name=variant.name + "+" + "+".join(module.id for module in modules))
     _identifier(run_id)
     _identifier(from_run)
     if run_id == from_run:
@@ -144,6 +155,9 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     if not (parent / "config.json").is_file():
         raise PipelineError("Select a finished baseline pipeline run with --from-run.")
     parent_config = read_json(parent / "config.json")
+    excluded = set(parent_config.get("sources", {}).values())
+    if any(excluded.intersection(getattr(module, "source_hashes", ())) for module in modules):
+        raise PipelineError("A course collection contains a question or grading-reference document from the baseline; exclude it and rebuild.")
     toolkit = Path(toolkit).resolve()
     if {name: file_hash(toolkit / name) for name in parent_config["toolkit"] if (toolkit / name).is_file()} != parent_config["toolkit"]:
         raise PipelineError("Use the same scoring toolkit checkout as the baseline run.")
@@ -164,6 +178,10 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
               "author": parent_config["author"], "judge": parent_config["judge"],
               "schema_attempts": parent_config["schema_attempts"], "limits": parent_config["limits"],
               "execution": vars(execution.options), "toolkit": parent_config["toolkit"], "code": _code()}
+    config["scheduler"] = {"independent_users": execution.credential_count,
+                           "requests_per_minute_per_user": execution.options.requests_per_minute}
+    if modules:
+        config.update(modules=descriptors, module_plan_id=fingerprint(descriptors), base_strategy=variant_name)
     if parent_config.get("catalogue") is not None:
         config["catalogue"] = parent_config["catalogue"]
     directory = repo / "results/pipelines" / run_id
@@ -190,12 +208,14 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                     run_id, from_run, variant.name, len(chosen), len(selected_models), resume)
         pipeline = Pipeline(repo, directory, selected_models, toolkit, execution, parent_config["limits"], input_counter,
                             parent_config["author"], parent_config["judge"], parent_config["schema_attempts"])
-        statuses, scores = {}, {}
+        statuses, scores, timings = {}, {}, []
         for position, (number, source) in enumerate(zip(numbers, chosen), 1):
             paper_id = fingerprint(str(source.relative_to(repo)))[:24]
             paper_dir = directory / "papers" / paper_id
             logger.info("Paper step started | paper=%s/%s number=%s id=%s step=harness", position, len(chosen), number, paper_id)
             status = "complete"
+            paper_started = perf_counter()
+            measurement = {"paper_id": paper_id}
             try:
                 parent_paper = parent / "papers" / paper_id
                 if not (parent_paper / "preprocessed.json").exists():
@@ -204,8 +224,15 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                 _inherit_frozen(pipeline, parent_paper, paper_dir)
                 prepared = _checkpoint(repo, paper_dir / "preprocessed.json")
                 pipeline.check_guide(paper_dir, prepared)
-                solved = await solve_paper(pipeline, source, paper_dir, prepared, variant)
+                phase = perf_counter()
+                solved = await solve_paper(pipeline, source, paper_dir, prepared, variant, modules=modules,
+                                           module_resources=module_resources)
+                measurement["solving_wall_seconds"] = perf_counter() - phase
+                if (paper_dir / "harness_timing.json").exists():
+                    measurement.update(read_json(paper_dir / "harness_timing.json"))
+                phase = perf_counter()
                 graded = await pipeline.grade(source, paper_dir, prepared, solved)
+                measurement["grading_wall_seconds"] = perf_counter() - phase
                 scores[paper_id] = graded["scores"]
                 if any(row["grading_status"] != "graded" or row["solver_status"] != "success" for row in graded["scores"]):
                     status = "partial"
@@ -218,6 +245,9 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                                      "model_id": get_model(key).MODEL.model_id, "strategy": variant.name,
                                      "solver_status": "unknown", "grading_status": "ungraded",
                                      "error_category": "paper_harness_failed"} for key in selected_models]
+            measurement.update(total_wall_seconds=perf_counter() - paper_started, status=statuses[paper_id]["status"])
+            timings.append(measurement)
+            write_json(directory / "timings.json", {"papers": timings})
             _checkpoint(repo, directory / "status.json", {"papers": list(statuses.values())})
             rows = [row for paper_rows in scores.values() for row in paper_rows]
             _replace_csv(directory / "scores.csv", SCORE_FIELDS, rows)
