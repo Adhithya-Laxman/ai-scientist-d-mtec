@@ -15,7 +15,7 @@ from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 from .graph import VARIANTS, Variant
 from .hybrid_rag import prepare_index, vector_client
-from .library import course_collection
+from .library import CourseContextUnavailable, course_collection
 from .run import _code, parent_papers, run_harness
 
 ORDER = ('calc+web+rag', 'calc', 'web', 'rag', 'calc+web', 'calc+rag', 'web+rag', 'none')
@@ -95,9 +95,6 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             frozen_guides[str(guide.relative_to(repo))] = file_hash(guide) if guide.exists() else None
     course_sources, course_paths = {}, {}
     if any('rag' in c.split('+') for c in selected):
-        if visual_encoder is None:
-            from .local_vision import LocalVisualEncoder
-            visual_encoder = LocalVisualEncoder()
         for job in jobs:
             path = repo / 'results/pipelines' / job['parent'] / 'papers' / job['paper_id'] / 'preprocessed.json'
             if not path.exists():
@@ -106,17 +103,21 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             if course in course_sources:
                 continue
             try:
+                if visual_encoder is None:
+                    course_collection(repo, course, exclusions)
+                    from .local_vision import LocalVisualEncoder
+                    visual_encoder = LocalVisualEncoder()
                 manifest, index, documents = course_collection(repo, course, exclusions, visual_encoder)
                 course_paths[course] = manifest, index
                 course_sources[course] = {'documents': documents, 'index': str(index.relative_to(repo))}
-            except PipelineError:
+            except CourseContextUnavailable:
                 course_sources[course] = {'status': 'no_eligible_course_materials'}
     configuration = {'schema_version': 1, 'search': 'exhaustive-subsets-v1', 'combinations': selected,
         'module_ids': MODULE_IDS, 'parents': parents, 'jobs': jobs, 'models': models or ['all'],
         'execution': vars(execution.options), 'users': execution.credential_count, 'code': _code(),
         'protocol': 'question-wise-independent-v1-no-review-no-revisions', 'qdrant_url': qdrant_url,
         'sources': source_hashes, 'frozen_preparation': frozen_guides, 'toolkit': toolkit_hashes,
-        'course_sources': course_sources, 'visual_encoder': visual_encoder.descriptor if course_sources else None}
+        'course_sources': course_sources, 'visual_encoder': visual_encoder.descriptor if visual_encoder is not None else None}
     recovery_jobs = {}
     if recover_from:
         _identifier(recover_from)
@@ -167,7 +168,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             async with course_lock:
                 if course not in indexes:
                     if course not in course_paths:
-                        raise PipelineError('No eligible matching-course retrieval sources are configured.')
+                        raise CourseContextUnavailable('No eligible matching-course retrieval sources are configured.')
                     manifest, index = course_paths[course]
                     async def prepare(client):
                         return await prepare_index(repo, manifest, index, execution, vectors=client,
@@ -232,6 +233,10 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                         outcome = next(iter(status.values()))
                         state = {**job, 'combination': combination, 'run_id': child,
                                  'status': outcome['status'], 'error_category': outcome['error_category'],
+                                 'wall_seconds': perf_counter() - started}
+                    except CourseContextUnavailable:
+                        state = {**job, 'combination': combination, 'run_id': child,
+                                 'status': 'rag_unavailable', 'error_category': 'no_eligible_course_materials',
                                  'wall_seconds': perf_counter() - started}
                     except Exception as error:
                         state = {**job, 'combination': combination, 'run_id': child, 'status': 'failed',

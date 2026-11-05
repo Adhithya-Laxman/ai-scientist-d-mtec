@@ -223,8 +223,8 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
     recent=sum(0<=elapsed-awake_at(t)<=600 for t,_ in successes if t<=ended)
     window=min(600,elapsed);rate=recent*60/window
     done=sum(s=='complete' for s in cases.values())
-    finished=sum(s in {'complete','partial','failed'} for s in cases.values())
-    unfinished={c for c in combinations if cases.get(c) not in {'complete','partial','failed'}}
+    finished=sum(s in {'complete','partial','failed','rag_unavailable'} for s in cases.values())
+    unfinished={c for c in combinations if cases.get(c) not in {'complete','partial','failed','rag_unavailable'}}
     # Extra tool calls cannot stand in for finished question units.
     remaining=max(0,questions*len(models)*len(config['jobs'])*len(unfinished)-sum(c in unfinished for c,_,_ in units))
     recent_units=sum(c in unfinished and t<=ended and 0<=elapsed-awake_at(t)<=600 for (c,_,_),t in unit_times.items())

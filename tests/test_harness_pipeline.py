@@ -269,6 +269,19 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         for text in self.harness_texts:
             self.assertNotIn('REFERENCE_SECRET', text)
 
+    async def test_missing_course_marks_rag_unavailable_and_continues_other_conditions(self):
+        from ai_scientist_harness.matrix import execute_matrix
+        await self.baseline()
+        async with self.execution() as execution:
+            directory, states = await execute_matrix(self.repo, 'missing-context', ['base'],
+                execution=execution, toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'],
+                combinations=['calc+web+rag', 'calc', 'none', 'rag'], input_counter=lambda *args: 100)
+        self.assertEqual([s['status'] for s in states], ['rag_unavailable', 'complete', 'complete', 'rag_unavailable'])
+        missing = [s for s in states if s['status'] == 'rag_unavailable']
+        self.assertEqual({s['error_category'] for s in missing}, {'no_eligible_course_materials'})
+        self.assertTrue(all(not s['artifacts'] for s in missing))
+        self.assertEqual({row['combination'] for row in self.scores(directory, 'matrix.csv')}, {'calc', 'none'})
+
     async def test_matrix_starts_independent_condition_while_another_waits(self):
         from ai_scientist_harness.matrix import execute_matrix
         await self.baseline()

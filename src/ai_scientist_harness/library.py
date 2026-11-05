@@ -9,6 +9,10 @@ from .course_rag import FORMATS, _private_path
 from .hybrid_rag import EMBEDDING_MODEL
 
 
+class CourseContextUnavailable(PipelineError):
+    """No eligible course corpus; RAG is unavailable, not a solver failure."""
+
+
 def course_collection(repo, course, excluded_hashes=(), visual_encoder=None):
     repo = Path(repo).resolve()
     root = _private_path(repo, repo / "data/organized/context" / course, "data/organized/context")
@@ -24,7 +28,7 @@ def course_collection(repo, course, excluded_hashes=(), visual_encoder=None):
         if digest not in excluded:
             documents.append({"course": course, "source": str(path.relative_to(repo)), "sha256": digest})
     if not documents:
-        raise PipelineError("No eligible matching-course materials were found; no RAG inference was started.")
+        raise CourseContextUnavailable("No eligible matching-course materials were found; no RAG inference was started.")
     bucket = repo / "data/rag/courses" / fingerprint(course)[:24]
     manifest = bucket / ("sources-" + fingerprint(documents)[:24] + ".json")
     require_private(repo, [manifest])
