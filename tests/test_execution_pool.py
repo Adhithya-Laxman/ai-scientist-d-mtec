@@ -104,3 +104,17 @@ class ExecutionPoolTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class UnequalCredentialRatesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_distinct_key_limits_are_15_15_10_and_not_uniform(self):
+        async with Execution('invented-one',api_keys=['invented-two','invented-three'],
+                             credential_rates=[15,15,10]) as execution:
+            self.assertEqual(execution.credential_rates,[15,15,10])
+            self.assertEqual([limiter.interval for _,limiter in execution._credentials],[4,4,6])
+            self.assertEqual(sum(execution.credential_rates),40)
+
+    async def test_invalid_key_rate_configuration_is_rejected(self):
+        from ai_scientist import PipelineError
+        for rates in ([15,15], [15,15,16], [15,15,0], [15,15,float('nan')]):
+            with self.subTest(rates=rates), self.assertRaises(PipelineError):
+                Execution('one',api_keys=['two','three'],credential_rates=rates)

@@ -96,21 +96,26 @@ class Execution:
     """One client and global scheduler across any number of pipeline stages."""
 
     def __init__(self, api_key, *, api_keys=(), options=RunOptions(), transport=None, sleep=asyncio.sleep,
-                 clock=time.monotonic, rate_limit_dir=None, wall_clock=time.time):
+                 clock=time.monotonic, rate_limit_dir=None, wall_clock=time.time, credential_rates=None):
         keys = [api_key, *api_keys]
         if any(not isinstance(key, str) or not key or "\n" in key or "\r" in key for key in keys):
             raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
         keys = list(dict.fromkeys(keys))
+        rates = list(credential_rates) if credential_rates is not None else [options.requests_per_minute] * len(keys)
+        if (len(rates) != len(keys) or any(type(rate) not in {int, float} or not math.isfinite(rate)
+                                         or not 0 < rate <= 15 for rate in rates)):
+            raise PipelineError('Supply one finite rate above zero and at most 15/minute per distinct credential.')
+        self.credential_rates = rates
         self.options, self.sleep, self.clock = options, sleep, clock
-        self.limiter = _StartLimiter(options.requests_per_minute, sleep, clock)
+        self.limiter = _StartLimiter(rates[0], sleep, clock)
         # Each entry must belong to an independently limited, authorized user.
         self._credentials = []
         for i, key in enumerate(keys):
             if rate_limit_dir is None:
-                limiter = self.limiter if i == 0 else _StartLimiter(options.requests_per_minute, sleep, clock)
+                limiter = self.limiter if i == 0 else _StartLimiter(rates[i], sleep, clock)
             else:
                 path = Path(rate_limit_dir) / (fingerprint(key) + ".quota")
-                limiter = _StartLimiter(options.requests_per_minute, sleep, wall_clock, path)
+                limiter = _StartLimiter(rates[i], sleep, wall_clock, path)
             self._credentials.append((key, limiter))
         self.limiter = self._credentials[0][1]
         self.credential_count = len(keys)

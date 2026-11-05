@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import heapq
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,20 @@ def _read(path):
 
 def _fields(line):
     return dict(re.findall(r'([a-z_]+)=([A-Za-z0-9_.+:/-]+)',line))
+
+
+def _rate_limits(repo, config, running):
+    execution = sum(config.get('credential_rates', [config['execution']['requests_per_minute']] * config['users']))
+    shared = execution
+    path = repo / 'results/diagnostics/api-rate-budget.json'
+    if running and path.exists():
+        try:
+            rates = _read(path)['credential_rates']
+            if rates and all(type(r) in {int, float} and math.isfinite(r) and 0 < r <= 15 for r in rates):
+                shared = max(execution, sum(rates))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return execution, shared
 
 
 # Cache only safe labels/identities; never retain prompts or drafts between refreshes.
@@ -232,6 +247,7 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
     recent_units=sum(c in unfinished and t<=ended and 0<=elapsed-awake_at(t)<=600 for (c,_,_),t in unit_times.items())
     unit_rate=recent_units*60/window
     eta=[round(remaining/unit_rate*1.15),round(remaining/unit_rate*2)] if sleeps is not None and unit_rate>0 and elapsed>=300 and remaining>0 else None
+    execution_rate, shared_rate = _rate_limits(repo, config, state['Status'] == 'running')
     return {'generated_at':now.isoformat(),'container':container,'container_status':state['Status'],'run_id':run_id,
         'elapsed_seconds':elapsed if sleeps is not None else None,'suspended_seconds':sum(b-a for a,b in sleeps) if sleeps is not None else None,
         'awake_timing_status':'journal_verified' if sleeps is not None else 'unavailable','active_case':active,'active_cases':active_cases,'finished_cases':finished,
@@ -240,7 +256,7 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         'model_count':len(models),'questions_per_paper_assumption':questions,'calls':dict(calls),'reused_calls':reused,
         'retry_reasons':dict(retry),'cooldowns':sum('API cooldown scheduled' in line for line in lines),
         'generation_starts':[awake_at(t) for t in starts],'success_per_minute_10min':round(rate,2),
-        'total_rate_limit':config['users']*config['execution']['requests_per_minute'],
+        'total_rate_limit':shared_rate,'execution_rate_limit':execution_rate,
         'configuration_details':configuration_details(combinations,models,questions*len(config['jobs']),cases,history,activities,units,grading,phases,metrics,effective_combinations),
         'eta_minutes':eta,'models':list(by_model.values()),'timeline':timeline,'events':events[-25:],
         'collection_seconds':round(time.monotonic()-began,3)}
@@ -296,7 +312,7 @@ s+='<text class="row-label" x="0" y="'+(y+13)+'" font-size="12">'+esc(label)+'</
 $('gantt').innerHTML=s+'</svg>';}gantt();$('window').onchange=()=>{try{localStorage.setItem('harness-monitor-window',$('window').value);}catch(e){}gantt();};
 let bins={};for(const t of d.generation_starts){const k=Math.floor(t/60);bins[k]=(bins[k]||0)+1;}const lastMinute=Math.floor(d.elapsed_seconds/60),firstMinute=Math.max(0,lastMinute-29),keys=Array.from({length:lastMinute-firstMinute+1},(_,i)=>firstMinute+i),step=1100/keys.length,maxCount=Math.max(d.total_rate_limit,...Object.values(bins),1);let s='<svg role="img" aria-label="New generation requests started per awake minute, with shared HTTP rate ceiling" viewBox="0 0 1200 180">';
 for(let i=0;i<=2;i++){const count=maxCount*i/2,y=135-110*i/2;s+='<text x="3" y="'+(y+4)+'" font-size="12">'+count.toFixed(0)+'</text>';}
-const ceiling=135-110*d.total_rate_limit/maxCount;s+='<path class="ceiling-line" d="M35 '+ceiling+'H1170"><title>Shared ceiling: '+d.total_rate_limit+' HTTP starts/min, including tokenization and other calls</title></path>';
+const ceiling=135-110*d.total_rate_limit/maxCount;s+='<path class="ceiling-line" d="M35 '+ceiling+'H1170"><title>Workspace ceiling: '+d.total_rate_limit+' HTTP starts/min; this execution: '+(d.execution_rate_limit??d.total_rate_limit)+'/min. Tokenization and other calls share the quota.</title></path>';
 keys.forEach((k,i)=>{const h=110*Math.min(1,(bins[k]||0)/maxCount),x=40+i*step;s+='<rect x="'+x+'" y="'+(135-h)+'" width="'+Math.max(3,step-4)+'" height="'+h+'" class="generation-bar"><title>Minute '+k+': '+(bins[k]||0)+' generation starts</title></rect><text x="'+x+'" y="155" font-size="12">'+k+'</text>';});$('rate').innerHTML=timingAvailable?s+'</svg>':'<p class="empty">Verified awake timing is unavailable.</p>';
 $('foot').textContent='Read-only snapshot collection: '+d.collection_seconds+'s. System suspend time is excluded from elapsed time, chart axes and throughput. ETA is low confidence: remaining question units divided by explicit unit completions over the last 10 awake minutes, '+d.questions_per_paper_assumption+' questions/paper, plus 15–100% allowance for slow tails and grading. ETA is unavailable without recent unit completions or while only final grading/reporting remains.';
 </script></main></body></html>'''

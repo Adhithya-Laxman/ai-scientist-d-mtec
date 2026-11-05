@@ -148,7 +148,7 @@ All Swiss endpoints share the same persistent per-key limiter, including
 tokenizers, solvers, judges, embeddings and rerankers. The agreed setting is
 15 HTTP starts/minute per independent user, concurrency30, timeout600 seconds,
 maximum verified output allowance and bounded retries. Two independent keys
-permit 30 starts/minute combined; concurrency is not a rate allowance. Do not
+permit 30 starts/minute combined; concurrency is not a rate allowance. The owner's three-key allocation is15+15+10 HTTP starts/minute (40 combined), configured with `Execution(..., credential_rates=[15,15,10])`. Distinct per-key limits are enforced by the same persistent limiter; live monitors distinguish this worker's rate from the shared workspace ceiling. Do not
 run uncoordinated processes on different machines with the same key: local quota
 files cannot coordinate separate hosts. Keep LangSmith/LangChain content tracing
 disabled.

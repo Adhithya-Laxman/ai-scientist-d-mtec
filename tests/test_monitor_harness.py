@@ -424,3 +424,15 @@ console.log('Synthetic theme persistence, blocked storage, zero-minute chart: pa
             self.assertNotIn('SECRET_KEY',stderr.getvalue())
 
 if __name__=='__main__':unittest.main()
+
+class WorkspaceRateBudgetTests(unittest.TestCase):
+    def test_shared_chart_ceiling_is_40_without_claiming_this_worker_uses_all_keys(self):
+        from ai_scientist_harness.monitor import _rate_limits
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);folder=repo/'results/diagnostics';folder.mkdir(parents=True)
+            (folder/'api-rate-budget.json').write_text(json.dumps({'credential_rates':[15,15,10]}))
+            config={'users':1,'execution':{'requests_per_minute':10}}
+            self.assertEqual(_rate_limits(repo,config,True),(10,40))
+            self.assertEqual(_rate_limits(repo,config,False),(10,10),'Historical limits stay unchanged')
+            config={'users':3,'execution':{'requests_per_minute':15},'credential_rates':[15,15,10]}
+            self.assertEqual(_rate_limits(repo,config,True),(40,40))

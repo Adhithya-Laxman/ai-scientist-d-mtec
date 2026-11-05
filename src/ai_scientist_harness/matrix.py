@@ -120,6 +120,9 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
         'missing_context_policy': 'drop-rag-when-other-tools-remain-v1', 'qdrant_url': qdrant_url,
         'sources': source_hashes, 'frozen_preparation': frozen_guides, 'toolkit': toolkit_hashes,
         'course_sources': course_sources, 'visual_encoder': visual_encoder.descriptor if visual_encoder is not None else None}
+    rates = getattr(execution, 'credential_rates', None)
+    if rates is not None and rates != [execution.options.requests_per_minute] * execution.credential_count:
+        configuration['credential_rates'] = rates
     recovery_jobs = {}
     if recover_from:
         _identifier(recover_from)
