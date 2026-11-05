@@ -164,6 +164,18 @@ frozen per-paper checkpoints and saved job records are the reproducible evidence
 
 Structured-output failures are distinct from request failures. An API response
 can be saved as `success` while subsequent JSON/semantic validation rejects it.
+The shared parser accepts presentation around a single valid JSON object (such
+as code fences or introductory prose) and defaults omitted answer `unit` and
+`limitation` fields to empty strings. If normal parsing fails, a limited string
+repair escapes literal newlines/tabs/carriage returns and nonstructural prose
+quotes inside string values. It does not repair keys or missing separators,
+choose between multiple objects, invent answers, or relax scoring/source validation.
+Ambiguous quoting can still be rejected. Extra answer metadata is ignored before
+marking; boolean, numeric, list, object and null answer values retain their types.
+Baseline and harness prompts explicitly require escaped, valid JSON strings.
+Rejection logs distinguish `json_syntax` from `schema_validation` without logging
+response contents. A model/condition marked ungraded can reflect a solver failure
+that prevented judging; it does not by itself mean the judge failed.
 `--resume` can reuse those rejected responses. A distinct recovery run gives new
 generation attempts; it does not justify bypassing question-only/reference flags.
 

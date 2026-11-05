@@ -636,6 +636,83 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         failed = next(row for row in rows if row["grading_status"] == "ungraded")
         self.assertEqual((failed["awarded_points"], failed["score_percent"], failed["max_points"]), ("", "", "10.0"))
 
+    async def test_wrapped_responses_and_empty_metadata_omissions_still_grade(self):
+        original = self.handler
+        def wrapped(request):
+            response = original(request)
+            if request.method != "POST":
+                return response
+            value = response.json()
+            body = json.loads(value["choices"][0]["message"]["content"])
+            for answer in body.get("answers", []):
+                answer.pop("unit")
+                answer.pop("limitation")
+            value["choices"][0]["message"]["content"] = "Result:\n```JSON\n" + json.dumps(body) + "\n```"
+            return httpx.Response(200, json=value)
+        self.handler = wrapped
+        directory = await self.run_pipeline()
+        with (directory / "scores.csv").open(newline="") as stream:
+            self.assertEqual([row["grading_status"] for row in csv.DictReader(stream)], ["graded", "graded"])
+        self.assertNotIn("Schema correction attempt", json.dumps(self.calls))
+        self.assertNotIn("[TASK:normalize]", json.dumps(self.calls))
+
+    async def test_invalid_transcription_stays_blocked_with_safe_failure_categories(self):
+        path = self.repo / "data/organized/questions/Invented Course/paper.pdf"
+        pdf = canvas.Canvas(str(path))
+        pdf.circle(200, 500, 50)
+        pdf.save()
+        original = self.handler
+        attempts = []
+        def invalid(request):
+            if request.method == "POST" and "[TASK:transcribe]" in request.content.decode():
+                attempts.append(1)
+                body = 'not JSON' if len(attempts) == 1 else json.dumps({
+                    "markdown": "", "uncertain_regions": [], "has_nontext_visuals": False})
+                return httpx.Response(200, json={"choices": [{"message": {"content": body}, "finish_reason": "stop"}]})
+            return original(request)
+        self.handler = invalid
+        directory = await self.run_pipeline("preprocess")
+        self.assertEqual(len(attempts), 3)
+        self.assertFalse(list(directory.glob("papers/*/preprocessed.json")))
+        self.assertFalse(list(directory.glob("papers/*/baseline.json")))
+        log = (directory / "progress.log").read_text()
+        self.assertIn("role=transcribe category=json_syntax attempt=1/3", log)
+        self.assertIn("role=transcribe category=schema_validation attempt=2/3", log)
+        self.assertNotIn("not JSON", log)
+
+    async def test_malformed_string_values_grade_without_normalization_or_extra_calls(self):
+        original = self.handler
+        def malformed(request):
+            response = original(request)
+            if request.method != "POST":
+                return response
+            payload = response.json()
+            content = payload["choices"][0]["message"]["content"]
+            body = json.loads(content)
+            if "answers" in body:
+                for answer in body["answers"]:
+                    answer["worked_solution"] = "INVENTED_STRING_REPAIR_MARKER"
+                    answer["confidence"] = 0.9
+                content = json.dumps(body).replace('"INVENTED_STRING_REPAIR_MARKER"',
+                    '"First "alpha" step.\nSecond\tstep."')
+            elif "grades" in body:
+                body["grades"][0]["explanation"] = "INVENTED_STRING_REPAIR_MARKER"
+                content = json.dumps(body).replace('"INVENTED_STRING_REPAIR_MARKER"',
+                    '"Invented "evidence."\nAnother line."')
+            payload["choices"][0]["message"]["content"] = content
+            return httpx.Response(200, json=payload)
+        self.handler = malformed
+        directory = await self.run_pipeline()
+        with (directory / "scores.csv").open(newline="") as stream:
+            self.assertEqual([row["grading_status"] for row in csv.DictReader(stream)], ["graded", "graded"])
+        requests = json.dumps(self.calls)
+        self.assertNotIn("[TASK:normalize]", requests)
+        self.assertNotIn("Schema correction attempt", requests)
+        for body in self.calls:
+            content = json.dumps(body["messages"])
+            if "[TASK:judge]" in content:
+                self.assertNotIn('confidence', content)
+
     async def test_scan_transcription_is_automatic_and_retains_the_visual_original(self):
         path = self.repo / "data/organized/questions/Invented Course/paper.pdf"
         pdf = canvas.Canvas(str(path))

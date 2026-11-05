@@ -36,10 +36,56 @@ SCORE_FIELDS = ("paper_id", "course", "model_key", "model_id", "strategy", "solv
                 "request_latency_seconds", "completion_tokens_per_request_second", "budget_policy")
 
 
+def _repair_json_strings(raw):
+    """Escape literal controls and nonstructural prose quotes in string values only."""
+    out, stack = [], []
+    in_string = value_string = escaped = False
+    previous = ""
+    for i, char in enumerate(raw):
+        if in_string:
+            if escaped:
+                out.append(char)
+                escaped = False
+                continue
+            if char == "\\":
+                out.append(char)
+                escaped = True
+                continue
+            if char == '"':
+                if value_string:
+                    j = i + 1
+                    while j < len(raw) and raw[j].isspace():
+                        j += 1
+                    if j < len(raw) and raw[j] not in ",}]":
+                        # Adjacent string tokens could be a missing comma; do not merge them.
+                        if raw[j] == '"':
+                            k = j + 1
+                            while k < len(raw) and raw[k].isspace():
+                                k += 1
+                            if k < len(raw) and raw[k] not in ",}]":
+                                return raw
+                        out.append('\\"')
+                        continue
+                in_string = False
+            elif value_string and char in "\n\r\t":
+                out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[char])
+                continue
+        elif char == '"':
+            in_string = True
+            value_string = previous == ":" or bool(stack and stack[-1] == "[")
+        elif char in "{[":
+            stack.append(char)
+        elif char in "}]" and stack:
+            stack.pop()
+        out.append(char)
+        if not in_string and not char.isspace():
+            previous = char
+    return "".join(out)
+
+
 def _strict_json(text):
+    """Allow presentation around one object; keep JSON and schema validation strict."""
     text = text.strip()
-    if text.startswith("```json\n") and text.endswith("```"):
-        text = text[8:-3]
     def pairs(values):
         result = {}
         for key, value in values:
@@ -49,7 +95,20 @@ def _strict_json(text):
         return result
     def invalid(value):
         raise ValueError("Nonfinite JSON value")
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=invalid)
+    try:
+        return json.loads(text, object_pairs_hook=pairs, parse_constant=invalid)
+    except json.JSONDecodeError:
+        # Do not repair values or pick one of several conflicting objects.
+        start, end = text.find("{"), text.rfind("}")
+        if (start < 0 or end <= start or text.startswith("[")
+                or text[:start].rstrip().endswith("[") or text[end + 1:].lstrip().startswith("]")):
+            raise
+        candidate = text[start:end + 1]
+        try:
+            return json.loads(candidate, object_pairs_hook=pairs, parse_constant=invalid)
+        except json.JSONDecodeError:
+            repaired = _repair_json_strings(candidate)
+            return json.loads(repaired, object_pairs_hook=pairs, parse_constant=invalid)
 
 
 def _strategy(name, prompt):
@@ -114,8 +173,10 @@ class Pipeline:
                                   "elapsed_seconds": record["elapsed_seconds"]})
             if record["status"] != "success":
                 raise PipelineError(f"{name} request failed: {record['error_category'] or record['status']}.")
+            category = "json_syntax"
             try:
                 value = _strict_json(record["answer_markdown"])
+                category = "schema_validation"
                 if validator:
                     value = validator(value)
                 return value
@@ -123,6 +184,8 @@ class Pipeline:
                 raise
             except (PipelineError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
                 # Bad structured output is retried independently of transport errors.
+                logger.info("Structured output rejected | role=%s category=%s attempt=%s/%s",
+                            name, category, attempt + 1, self.schema_attempts)
                 feedback = str(error) if isinstance(error, PipelineError) else "The response did not match the strict JSON contract."
                 continue
         raise PipelineError(f"{name} structured-output attempts exhausted; raw responses were preserved.")
@@ -470,14 +533,18 @@ class Pipeline:
 def _answers(value, ids):
     if not isinstance(value, dict) or set(value) != {"answers"} or not isinstance(value["answers"], list):
         raise PipelineError("Invalid structured solver answer.")
+    fields = ("question_id", "final_answer", "unit", "worked_solution", "answerable", "limitation")
     answers = {}
     for item in value["answers"]:
-        if (not isinstance(item, dict) or set(item) != {"question_id", "final_answer", "unit", "worked_solution", "answerable", "limitation"}
+        if isinstance(item, dict):
+            item = {"unit": "", "limitation": "", **item}
+        if (not isinstance(item, dict) or not set(fields).issubset(item)
                 or not isinstance(item["question_id"], str) or item["question_id"] not in ids or item["question_id"] in answers
                 or any(not isinstance(item[k], str) for k in ("unit", "worked_solution", "limitation"))
                 or type(item["answerable"]) is not bool):
             raise PipelineError("Invalid/duplicate solver question record.")
-        answers[item["question_id"]] = item
+        # Extra model metadata is tolerated but never forwarded as marking instructions.
+        answers[item["question_id"]] = {key: item[key] for key in fields}
     return answers
 
 
