@@ -31,10 +31,12 @@ const d=JSON.parse(document.getElementById('data').textContent), el=id=>document
 for(const [id,key] of [['model','model_key'],['course','course']]){
 for(const value of [...new Set(d.rows.map(r=>r[key]))].sort()){const o=document.createElement('option');o.value=value;o.textContent=value;el(id).append(o);}}
 const key=r=>JSON.stringify([r.parent,r.paper_id,r.model_key]);
+const condition=r=>r.effective_combination&&r.effective_combination!==r.combination?`${r.effective_combination} (fallback from ${r.combination}; RAG unavailable)`:r.combination;
 function render(){const rows=d.rows.filter(r=>(!el('model').value||r.model_key===el('model').value)&&(!el('course').value||r.course===el('course').value));
-const sets=d.combinations.map(c=>new Set(rows.filter(r=>r.combination===c&&r.grading_status==='graded'&&r.score_percent!=='').map(key)));
+const conditions=[...new Set([...d.combinations,...rows.map(condition)])];
+const sets=conditions.map(c=>new Set(rows.filter(r=>condition(r)===c&&r.grading_status==='graded'&&r.score_percent!=='').map(key)));
 const paired=new Set([...sets[0]||[]].filter(k=>sets.every(s=>s.has(k))));
-const groups=d.combinations.map(c=>{const all=rows.filter(r=>r.combination===c), graded=all.filter(r=>r.grading_status==='graded');
+const groups=conditions.map(c=>{const all=rows.filter(r=>condition(r)===c), graded=all.filter(r=>r.grading_status==='graded');
 const eligible=['score_percent','delta_points'].includes(el('metric').value)?graded:all;
 const values=eligible.filter(r=>!el('paired').checked||paired.has(key(r))).map(r=>r[el('metric').value]).filter(v=>v!==''&&v!=null&&Number.isFinite(Number(v))).map(Number);
 return {c,all:all.length,graded:graded.length,n:values.length,mean:values.length?values.reduce((a,b)=>a+b,0)/values.length:null};});
@@ -43,7 +45,7 @@ for(const value of [g.c,g.mean===null?'Unavailable':g.mean.toFixed(2),`${g.n} co
 const td=document.createElement('td'),bar=document.createElement('div');bar.className='bar';bar.style.width=(Math.abs(g.mean||0)/max*100)+'%';if(g.mean<0)bar.style.background='#f39898';td.append(bar);tr.append(td);el('table').append(tr);}
 el('coverage').textContent=`${paired.size} paper/model pairs are graded in every selected condition. Missing metrics are excluded and coverage is shown separately.`;}
 for(const id of ['model','course','metric','paired'])el(id).onchange=render;render();
-el('status').textContent=d.states.map(s=>`${s.combination}: ${s.status} (${s.wall_seconds.toFixed(1)}s)`).join(' · ');
+el('status').textContent=d.states.map(s=>`${s.combination}${s.effective_combination&&s.effective_combination!==s.combination?" → "+s.effective_combination+" (RAG unavailable)":""}: ${s.status} (${s.wall_seconds.toFixed(1)}s)`).join(' · ');
 for(const ref of d.references){const p=document.createElement('p');p.textContent=`Snapshot: ${ref.retrieved_at}; ${ref.status}`;el('reference').append(p);
 for(const [model,match] of Object.entries(ref.models||{})){for(const v of match.variants||[]){const p=document.createElement('p');
 p.textContent=`${model} → ${v.name}: intelligence index ${v.intelligence_index??'unavailable'}; output ${v.output_tokens_per_second??'unavailable'} tokens/s; first token ${v.time_to_first_token_seconds??'unavailable'}s`;el('reference').append(p);}}}

@@ -44,7 +44,7 @@ def recovery_history(repo, run_id, config, models):
 
 
 def configuration_details(combinations, models, expected_questions, cases, history, activities, units,
-                          grading, phases, metrics):
+                          grading, phases, metrics, effective_combinations=None):
     # The opaque unit hash joins completion events to numeric fixed-header labels.
     labels={q['unit']:q['question'] for _,q,_,_ in activities}
     grouped=defaultdict(list)
@@ -101,7 +101,7 @@ def configuration_details(combinations, models, expected_questions, cases, histo
         recovery_labels={'partial':'Recovering previous partial result','interrupted':'Continuing interrupted result',
                          'complete':'Verifying previous completed result','failed':'Recovering previous failed result'}
         display=recovery_labels[prior['status']] if recovering else status.title()
-        terminal=status in {'complete','partial','failed'}
+        terminal=status in {'complete','partial','failed','rag_unavailable'}
         stages=[{'key':'prepare','label':'Prepare / retrieve','state':'success' if phase.get('prepared') else 'running' if status=='running' else 'queued',
                  'detail':'Frozen inputs ready' if phase.get('prepared') else 'Preparation not yet confirmed'},
                 {'key':'solve','label':'Question branches','state':'success' if len(completed)>=expected else 'running' if phase.get('prepared') else 'queued',
@@ -110,7 +110,9 @@ def configuration_details(combinations, models, expected_questions, cases, histo
                  'detail':f'{grades} graded · {ungraded} ungraded · {counts["grading_active"]} active'},
                 {'key':'report','label':'Final report','state':'success' if status in {'complete','partial'} else 'failed' if terminal else 'queued',
                  'detail':status.title() if terminal else 'Awaiting case finalization'}]
-        result.append({'name':case,'status':status,'display_status':display,'history':prior,'counts':counts,
+        effective=(effective_combinations or {}).get(case,case)
+        display_name=case if effective==case else f'{case} → {effective} (RAG unavailable)'
+        result.append({'name':case,'display_name':display_name,'effective_combination':effective,'status':status,'display_status':display,'history':prior,'counts':counts,
                        'question_labels_observed':len(labels),'expected_questions':expected_questions,
                        'stages':stages,'questions':by_question})
     return result

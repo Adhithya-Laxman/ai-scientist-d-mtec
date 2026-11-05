@@ -57,3 +57,9 @@ class MatrixSelectionTests(unittest.TestCase):
             self.assertEqual(result.stdout.count('class="bar"'), 8)
             self.assertIn('1 paper/model pairs', result.stdout)
             self.assertIn('intelligence index 42', result.stdout)
+            fallback={**rows[0], 'effective_combination':'calc+web','rag_status':'unavailable'}
+            write_report(path,['calc+web+rag'],[fallback],[],[])
+            result=subprocess.run([browser,'--headless','--no-sandbox','--disable-gpu','--dump-dom',
+                (path/'report.html').as_uri()],capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,0)
+            self.assertIn('calc+web (fallback from calc+web+rag; RAG unavailable)',result.stdout)

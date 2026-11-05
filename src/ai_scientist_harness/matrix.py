@@ -20,6 +20,7 @@ from .run import _code, parent_papers, run_harness
 
 ORDER = ('calc+web+rag', 'calc', 'web', 'rag', 'calc+web', 'calc+rag', 'web+rag', 'none')
 MODULE_IDS = {'calc': 'calculator-v1', 'web': 'web-search-v1', 'rag': 'course-rag-v2'}
+CASE_FIELDS = ('effective_combination', 'rag_status')
 BASELINE_FIELDS = ('baseline_score_percent', 'delta_points', 'baseline_grading_status')
 
 
@@ -115,7 +116,8 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
     configuration = {'schema_version': 1, 'search': 'exhaustive-subsets-v1', 'combinations': selected,
         'module_ids': MODULE_IDS, 'parents': parents, 'jobs': jobs, 'models': models or ['all'],
         'execution': vars(execution.options), 'users': execution.credential_count, 'code': _code(),
-        'protocol': 'question-wise-independent-v1-no-review-no-revisions', 'qdrant_url': qdrant_url,
+        'protocol': 'question-wise-independent-v1-no-review-no-revisions',
+        'missing_context_policy': 'drop-rag-when-other-tools-remain-v1', 'qdrant_url': qdrant_url,
         'sources': source_hashes, 'frozen_preparation': frozen_guides, 'toolkit': toolkit_hashes,
         'course_sources': course_sources, 'visual_encoder': visual_encoder.descriptor if visual_encoder is not None else None}
     recovery_jobs = {}
@@ -190,7 +192,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
 
         def publish():
             _checkpoint(repo, directory / 'status.json', {'jobs': states})
-            _replace_csv(directory / 'matrix.csv', ('combination', 'parent', 'case_run', *SCORE_FIELDS, *BASELINE_FIELDS), rows)
+            _replace_csv(directory / 'matrix.csv', ('combination', *CASE_FIELDS, 'parent', 'case_run', *SCORE_FIELDS, *BASELINE_FIELDS), rows)
             def branch(position, enabled):
                 if position == len(MODULE_IDS):
                     name = '+'.join(enabled) or 'none'
@@ -222,8 +224,19 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                 if state is None or state['status'] != 'complete':
                     started = perf_counter()
                     logger.info('Matrix case started | combination=%s parent=%s paper=%s', *key)
+                    effective = combination
+                    rag_status = 'enabled' if 'rag' in parts else 'disabled'
                     try:
-                        plan = await course_plan(job) if 'rag' in parts else None
+                        try:
+                            plan = await course_plan(job) if 'rag' in parts else None
+                        except CourseContextUnavailable:
+                            rag_status = 'unavailable'
+                            effective = '+'.join(p for p in parts if p != 'rag')
+                            if not effective:
+                                raise
+                            plan = None
+                            logger.info('Matrix case fallback | combination=%s effective=%s reason=no_eligible_course_materials',
+                                        combination, effective)
                         resources = {'course-rag-v2': {'visual_encoder': visual_encoder, 'vectors': vectors},
                                      'web-search-v1': {'transport': web_transport}}
                         _, status, _ = await run_harness(repo, child, job['parent'], strategy, execution=execution,
@@ -241,6 +254,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                     except Exception as error:
                         state = {**job, 'combination': combination, 'run_id': child, 'status': 'failed',
                                  'error_category': type(error).__name__, 'wall_seconds': perf_counter() - started}
+                    state.update(effective_combination=effective, rag_status=rag_status)
                     child_dir = repo / 'results/pipelines' / child
                     state['artifacts'] = {str(path.relative_to(repo)): file_hash(path)
                         for name in ('config.json', 'scores.csv', 'comparison.csv', 'status.json', 'timings.json')
@@ -258,7 +272,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                         with comparison_file.open(newline='', encoding='utf-8') as stream:
                             comparison = {(r['paper_id'], r['model_key']): r for r in csv.DictReader(stream)}
                     with score_file.open(newline='', encoding='utf-8') as stream:
-                        rows.extend({'combination': combination, 'parent': job['parent'], 'case_run': child, **row,
+                        rows.extend({'combination': combination, 'parent': job['parent'], 'case_run': child, **{k: state[k] for k in CASE_FIELDS}, **row,
                                      **{key: comparison.get((row['paper_id'], row['model_key']), {}).get(key, '')
                                         for key in BASELINE_FIELDS}}
                                     for row in csv.DictReader(stream))

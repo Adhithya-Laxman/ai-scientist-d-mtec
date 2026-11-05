@@ -225,14 +225,15 @@ teammate assignment have matching frozen course indexes. Six papers (1,3–7) re
 reserved for the owner. The four other canonical papers lack a terminal baseline
 and are not available for this continuation.
 
-The code records `status: rag_unavailable` with
-`error_category: no_eligible_course_materials` for every configuration containing
-RAG when its course corpus is absent. It continues the other configurations and
-papers. It never substitutes another course, disables RAG inside a named RAG
-configuration, or invents a zero score. Other errors remain failures. A terminal
-run with unavailable configurations returns a partial/nonzero result for honest
-coverage reporting. Existing frozen runs keep their original status/provenance;
-this rule applies to new runs using the supplied source.
+When matching course context is absent, the requested `calc+web+rag` case runs
+with calculator and web only. Its state and CSV keep the requested `combination`
+and record `effective_combination: calc+web`, `rag_status: unavailable`.
+Reports split these fallback results from true RAG results, and the live dashboard
+shows the requested → effective configuration. Other mixed RAG cases retain their
+remaining tools as well. A RAG-only case remains `rag_unavailable`, without an
+invented score. Provider failures or invalid indexes do not trigger this fallback.
+The configuration freezes `missing_context_policy`; changed policy requires a new
+run ID. Existing runs and historical results are preserved.
 
 The first CPU-only check proved **query-cache readiness only** for25 sets; the
 corrected full preflight also validates course-index hashes and local vector

@@ -48,6 +48,28 @@ class HarnessMonitorTests(unittest.TestCase):
             self.assertIsNone(data['eta_minutes'],'Pending grading/reporting has no measured unit-based ETA')
             self.assertEqual(data['graded_model_conditions'],0)
 
+    def test_missing_rag_fallback_is_explicit_in_live_pipeline(self):
+        import os
+        from ai_scientist_harness.monitor import main
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            matrix=repo/'results/matrices/invented';matrix.mkdir(parents=True)
+            (matrix/'config.json').write_text(json.dumps({'combinations':['calc+web+rag'],'models':['model-a'],
+                'jobs':[{'parent':'base','paper_id':'opaque'}],'users':1,'execution':{'requests_per_minute':15}}))
+            (matrix/'progress.log').write_text('2026-11-04T10:00:01+00:00 | Matrix case started | combination=calc+web+rag\n'
+                '2026-11-04T10:00:02+00:00 | Matrix case fallback | combination=calc+web+rag effective=calc+web reason=no_eligible_course_materials')
+            real=subprocess.run
+            def process(cmd,**kwargs):
+                if cmd[0]=='journalctl':return subprocess.CompletedProcess(cmd,0,'','')
+                return real(cmd,**kwargs)
+            with patch('subprocess.run',side_effect=process):
+                self.assertEqual(main(['--repo',str(repo),'--run-id','invented','--process-id',str(os.getpid()),
+                    '--started-at','2026-11-04T10:00:00+00:00','--once']),0)
+            data=json.loads((matrix/'snapshot.json').read_text())
+            self.assertEqual(data['effective_combinations'],{'calc+web+rag':'calc+web'})
+            self.assertIn('calc+web (RAG unavailable)',data['configuration_details'][0]['display_name'])
+
     def test_automatic_monitor_lifecycle_updates_and_finishes_beside_report(self):
         import time
         from ai_scientist_harness.monitor import live_dashboard

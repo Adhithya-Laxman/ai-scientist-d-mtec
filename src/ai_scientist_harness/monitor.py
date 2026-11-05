@@ -137,7 +137,7 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         parent=config['jobs'][0]['parent']
         models=_read(repo/'results/pipelines'/parent/'config.json')['models']
     origins,history=recovery_history(repo,run_id,config,models)
-    phases={};grading={};metrics={}
+    phases={};grading={};metrics={};effective_combinations={}
     active='Preparing';cases={};calls=Counter();retry=Counter();reused=0;starts=[];successes=[];events=[];units={};unit_times={}
     by_model={model:{'model':model,'success':0,'reused':0,'started':0,'grading':'pending','grading_by_case':{},'last_status':'waiting'} for model in models}
     for line in lines:
@@ -147,6 +147,8 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         if 'Matrix case started' in line:
             active=fields.get('combination','Preparing');cases.setdefault(active,'running')
             for model_row in by_model.values():model_row['grading_by_case'].setdefault(active,'pending')
+        elif 'Matrix case fallback' in line:
+            effective_combinations[fields['combination']]=fields['effective']
         elif 'Matrix case completed' in line:
             cases[fields.get('combination','unknown')]=fields.get('status','unknown')
         event_case=fields.get('case',fields.get('combination',active))
@@ -234,12 +236,12 @@ def snapshot(repo, run_id, container, questions, *, process_id=None, started_at=
         'elapsed_seconds':elapsed if sleeps is not None else None,'suspended_seconds':sum(b-a for a,b in sleeps) if sleeps is not None else None,
         'awake_timing_status':'journal_verified' if sleeps is not None else 'unavailable','active_case':active,'active_cases':active_cases,'finished_cases':finished,
         'completed_question_units':len(units),'answered_question_units':sum(status=='answered' for status in units.values()),
-        'graded_model_conditions':sum(status=='graded' for row in by_model.values() for status in row['grading_by_case'].values()),'combinations':combinations,'cases':cases,'completed_cases':done,
+        'graded_model_conditions':sum(status=='graded' for row in by_model.values() for status in row['grading_by_case'].values()),'combinations':combinations,'effective_combinations':effective_combinations,'cases':cases,'completed_cases':done,
         'model_count':len(models),'questions_per_paper_assumption':questions,'calls':dict(calls),'reused_calls':reused,
         'retry_reasons':dict(retry),'cooldowns':sum('API cooldown scheduled' in line for line in lines),
         'generation_starts':[awake_at(t) for t in starts],'success_per_minute_10min':round(rate,2),
         'total_rate_limit':config['users']*config['execution']['requests_per_minute'],
-        'configuration_details':configuration_details(combinations,models,questions*len(config['jobs']),cases,history,activities,units,grading,phases,metrics),
+        'configuration_details':configuration_details(combinations,models,questions*len(config['jobs']),cases,history,activities,units,grading,phases,metrics,effective_combinations),
         'eta_minutes':eta,'models':list(by_model.values()),'timeline':timeline,'events':events[-25:],
         'collection_seconds':round(time.monotonic()-began,3)}
 

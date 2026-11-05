@@ -269,18 +269,35 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         for text in self.harness_texts:
             self.assertNotIn('REFERENCE_SECRET', text)
 
-    async def test_missing_course_marks_rag_unavailable_and_continues_other_conditions(self):
+    async def test_missing_course_falls_back_to_calc_web_and_keeps_rag_only_unavailable(self):
         from ai_scientist_harness.matrix import execute_matrix
         await self.baseline()
-        async with self.execution() as execution:
+        web_requests=[]
+        def web(request):
+            web_requests.append(request)
+            return httpx.Response(200,text='<a class="result__a" href="https://example.org/definition">Invented definition</a>')
+        def api(request):
+            body=json.loads(request.content) if request.method=='POST' else {}
+            text=str(body.get('messages',[{}])[0].get('content',''))
+            if '[TASK:harness-solve]' in text and '```search' in text and '<<<SEARCH_RESULTS' not in text:
+                return httpx.Response(200,json={'choices':[{'message':{'content':'```search\npublic invented definition\n```'},'finish_reason':'stop'}],
+                    'usage':{'prompt_tokens':100,'completion_tokens':20}})
+            return self.handler(request)
+        async with self.execution(api) as execution:
             directory, states = await execute_matrix(self.repo, 'missing-context', ['base'],
                 execution=execution, toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'],
-                combinations=['calc+web+rag', 'calc', 'none', 'rag'], input_counter=lambda *args: 100)
-        self.assertEqual([s['status'] for s in states], ['rag_unavailable', 'complete', 'complete', 'rag_unavailable'])
+                combinations=['calc+web+rag', 'calc', 'none', 'rag'], web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100)
+        self.assertEqual([s['status'] for s in states], ['complete', 'complete', 'complete', 'rag_unavailable'])
+        self.assertEqual(states[0]['effective_combination'], 'calc+web')
+        self.assertEqual(states[0]['rag_status'], 'unavailable')
         missing = [s for s in states if s['status'] == 'rag_unavailable']
         self.assertEqual({s['error_category'] for s in missing}, {'no_eligible_course_materials'})
         self.assertTrue(all(not s['artifacts'] for s in missing))
-        self.assertEqual({row['combination'] for row in self.scores(directory, 'matrix.csv')}, {'calc', 'none'})
+        rows=self.scores(directory, 'matrix.csv')
+        self.assertEqual({row['combination'] for row in rows}, {'calc+web+rag', 'calc', 'none'})
+        self.assertEqual(next(row for row in rows if row['combination']=='calc+web+rag')['effective_combination'], 'calc+web')
+        self.assertNotIn('TASK:retrieval-queries', self.roles)
+        self.assertTrue(web_requests, 'Missing RAG must retain the real web tool')
 
     async def test_matrix_starts_independent_condition_while_another_waits(self):
         from ai_scientist_harness.matrix import execute_matrix
