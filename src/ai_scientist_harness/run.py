@@ -182,6 +182,9 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
               "execution": vars(execution.options), "toolkit": parent_config["toolkit"], "code": _code()}
     config["scheduler"] = {"independent_users": execution.credential_count,
                            "requests_per_minute_per_user": execution.options.requests_per_minute}
+    rates = getattr(execution, 'credential_rates', None)
+    if rates is not None and rates != [execution.options.requests_per_minute] * execution.credential_count:
+        config['scheduler']['credential_rates'] = rates
     if modules:
         config.update(modules=descriptors, module_plan_id=fingerprint(descriptors), base_strategy=variant_name)
     if parent_config.get("catalogue") is not None:

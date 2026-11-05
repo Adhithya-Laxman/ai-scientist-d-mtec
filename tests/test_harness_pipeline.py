@@ -351,6 +351,23 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(PipelineError,'ancestor configuration'):
             await self.harness('invalid-ancestry',recover_from='after-scheduling-fix')
 
+    async def test_matrix_recovery_can_change_only_credential_capacity_and_reuse_answers(self):
+        from ai_scientist_harness.matrix import execute_matrix
+        await self.baseline()
+        async with self.execution() as execution:
+            original, _ = await execute_matrix(self.repo, 'one-key', ['base'], execution=execution,
+                toolkit=self.toolkit, combinations=['none'], input_counter=lambda *a: 100)
+        count = len(self.roles)
+        async def sleep(delay): pass
+        async with Execution('invented-one', api_keys=['invented-two','invented-three'],
+                             credential_rates=[15,15,10], transport=httpx.MockTransport(self.handler), sleep=sleep) as execution:
+            directory, states = await execute_matrix(self.repo, 'three-keys', ['base'], execution=execution,
+                toolkit=self.toolkit, combinations=['none'], input_counter=lambda *a: 100, recover_from='one-key')
+        self.assertEqual(len(self.roles), count, 'Capacity changes must reuse verified existing calls and grades')
+        self.assertEqual([s['status'] for s in states], ['complete'])
+        self.assertEqual(json.loads((directory/'config.json').read_text())['credential_rates'], [15,15,10])
+        self.assertEqual(json.loads((original/'config.json').read_text())['users'], 1)
+
     async def test_recovery_preserves_legacy_hash_ordered_grades(self):
         from ai_scientist.storage import read_json, write_json, fingerprint
         await self.baseline()

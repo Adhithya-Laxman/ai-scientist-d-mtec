@@ -8,13 +8,21 @@ from ai_scientist.provider_budget import remember
 from ai_scientist.storage import read_json, require_private, file_hash, fingerprint, write_json
 
 
+def _experiment(config):
+    value = {k: v for k, v in config.items() if k not in {'code', 'recovery'}}
+    if 'scheduler' in value:
+        value['scheduler'] = {k: v for k, v in value['scheduler'].items()
+                              if k not in {'independent_users', 'credential_rates'}}
+    return value
+
+
 class RecoveryCalls:
     def __init__(self, repo, parent, directory, expected):
         self.repo,self.parent,self.directory=repo,parent,directory
         path=repo/'results/pipelines'/parent/'config.json'
         require_private(repo,[path])
         old=read_json(path)
-        if {k:v for k,v in old.items() if k not in {'code','recovery'}} != {k:v for k,v in expected.items() if k not in {'code','recovery'}}:
+        if _experiment(old) != _experiment(expected):
             raise PipelineError('Recovery requires unchanged papers, references, models, modules and execution settings.')
         self.expected_execution=expected['execution']
         self.descriptor={'run_id':parent,'config_sha256':file_hash(path),'code':old['code']}
@@ -33,7 +41,7 @@ class RecoveryCalls:
             if file_hash(path)!=link['config_sha256']:
                 raise PipelineError('A recovery ancestor configuration changed.')
             old=read_json(path)
-            if old['code']!=link['code'] or {k:v for k,v in old.items() if k not in {'code','recovery'}} != {k:v for k,v in expected.items() if k not in {'code','recovery'}}:
+            if old['code']!=link['code'] or _experiment(old) != _experiment(expected):
                 raise PipelineError('A recovery ancestor no longer matches the frozen experiment.')
         self.manifest=directory/'reused_calls.json'
         self.reused=read_json(self.manifest) if self.manifest.exists() else {}

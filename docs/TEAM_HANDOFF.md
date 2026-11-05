@@ -276,7 +276,7 @@ and tokenizer failures do not trigger this content repair.
 to a completed harness pipeline under a fresh run ID. It verifies saved component
 hashes, reparses accepted historical responses first, preserves successful grades,
 repairs only rejected saved final responses, and regrades newly complete model
-submissions. It never runs the solver again or overwrites the parent. A paper
+submissions. It never runs the solver again or overwrites the parent. A fresh benchmark recovery may change independent credentials and their rate allocations while still requiring matching sources, cohort, prompts, rubric and other execution settings. A paper
 with unresolved missing answers still remains ungraded under the existing policy.
 
 Matrix runs publish `api-phase.json` with `complete: true` after all selected

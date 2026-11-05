@@ -131,8 +131,10 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
         prior_path = repo / 'results/matrices' / recover_from / 'config.json'
         require_private(repo, [prior_path])
         prior = read_json(prior_path)
-        current = {k:v for k,v in configuration.items() if k != 'code'}
-        if {k:v for k,v in prior.items() if k not in {'code','recovery'}} != current:
+        # Independent credential capacity changes scheduling, never frozen experimental inputs.
+        capacity = {'users', 'credential_rates'}
+        current = {k:v for k,v in configuration.items() if k not in {'code', *capacity}}
+        if {k:v for k,v in prior.items() if k not in {'code','recovery', *capacity}} != current:
             raise PipelineError('Budget recovery requires unchanged parents, cohort, cases, sources and settings.')
         configuration['recovery'] = {'run_id': recover_from, 'config_sha256': file_hash(prior_path), 'code': prior['code']}
         for combination in selected:
