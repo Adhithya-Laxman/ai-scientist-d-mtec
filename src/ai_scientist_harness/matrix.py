@@ -208,6 +208,13 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             from .matrix_report import write_report
             write_report(directory, selected, rows, states, references)
 
+        api_completed = set()
+        def api_complete(key):
+            api_completed.add(key)
+            write_json(directory / 'api-phase.json', {'completed_cases': len(api_completed),
+                'expected_cases': len(selected) * len(jobs),
+                'complete': len(api_completed) == len(selected) * len(jobs)})
+
         async def run_case(combination, job):
             parts = combination.split('+')
             strategy = 'matrix-' + combination.replace('+', '-')
@@ -242,7 +249,8 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                         _, status, _ = await run_harness(repo, child, job['parent'], strategy, execution=execution,
                             toolkit=toolkit, papers=[job['number']], models=models,
                             resume=(repo / 'results/pipelines' / child).exists(), modules_file=plan,
-                            module_resources=resources, input_counter=input_counter, recover_from=recovery_jobs.get(key))
+                            module_resources=resources, input_counter=input_counter, recover_from=recovery_jobs.get(key),
+                            on_api_complete=lambda: api_complete(key))
                         outcome = next(iter(status.values()))
                         state = {**job, 'combination': combination, 'run_id': child,
                                  'status': outcome['status'], 'error_category': outcome['error_category'],
@@ -260,6 +268,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                         for name in ('config.json', 'scores.csv', 'comparison.csv', 'status.json', 'timings.json')
                         if (path := child_dir / name).is_file()}
                     logger.info('Matrix case completed | combination=%s parent=%s paper=%s status=%s', *key, state['status'])
+                api_complete(key)
                 states.append(state)
                 states.sort(key=lambda item: (selected.index(item["combination"]), from_runs.index(item["parent"]), item["number"]))
                 score_file = repo / 'results/pipelines' / child / 'scores.csv'

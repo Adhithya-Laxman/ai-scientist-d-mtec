@@ -36,6 +36,24 @@ def _part(repo, run_id):
             "states": {p.name: file_hash(p) for p in sorted((output / "states").glob("*.json"))}}
 
 
+async def repair_answer(pipeline, source, text, qid):
+    """Repackage an existing candidate with the designated judge; never re-solve it."""
+    if not text.strip():
+        raise PipelineError('No saved candidate text is available for format repair.')
+    payload = json.dumps({'question_ids': [qid], 'candidate_text': text})
+    digest = fingerprint(payload)
+    packet = PreparedPaper(digest, 'markdown', payload, (), digest)
+
+    def validate(value):
+        answers = _answers(value, {qid})
+        if set(answers) != {qid}:
+            raise PipelineError('Format repair must preserve exactly the supplied question answer.')
+        return answers[qid]
+
+    return await pipeline.call(source, packet, pipeline.judge, 'answer-format-repair',
+                               pipeline_prompts.NORMALIZE, validate)
+
+
 async def _question_map(pipeline, source, paper_dir, prepared, question, ids):
     path = paper_dir / "question_map.json"
     count = len(prepared["page_texts"]["questions"])
@@ -216,6 +234,16 @@ class _Calls:
             except (PipelineError, ValueError, KeyError, TypeError) as problem:
                 feedback = str(problem) if isinstance(problem, PipelineError) else "The response did not match the strict JSON contract."
                 error = "invalid_harness_answer"
+        if text.strip():
+            logger.info('Harness answer repair started | model=%s', self.model)
+            try:
+                answer = await repair_answer(self.pipeline, self.source, text, self.qid)
+            except (PipelineError, ValueError, KeyError, TypeError):
+                logger.info('Harness answer repair completed | model=%s status=failed', self.model)
+            else:
+                self.adaptations.append('answer_format_repaired_by_designated_normalizer')
+                logger.info('Harness answer repair completed | model=%s status=success', self.model)
+                return {'answer': answer, 'error_category': ''}
         return {"answer": None, "error_category": error, "text": text}
 
     async def search(self, blocks):

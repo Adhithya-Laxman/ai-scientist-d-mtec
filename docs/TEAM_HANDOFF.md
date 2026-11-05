@@ -260,6 +260,30 @@ other conditions. A nonzero exit means another preparation gap or integrity fail
 content-free result to the owner; do not rebuild every course index or change
 encoder revision on your own.
 
+### Automatic answer-format recovery
+
+When a harness solver exhausts its structured-answer attempts, the pipeline now
+sends its last received candidate text and allowed question ID to the frozen
+judge as a formatter. This is enabled by default. It uses the existing bounded
+schema attempts and shared API limiter; formatting requests are recorded
+separately as `answer-format-repair`. The formatter receives no question pages,
+course material, solutions or grading rubric. It must preserve the candidate's
+answer, reasoning and citations, including incorrect answers. Missing answers,
+conflicting question IDs and invalid repaired output remain failures. Transport
+and tokenizer failures do not trigger this content repair.
+
+`ai_scientist_harness.format_recovery.recover_formats` applies the same operation
+to a completed harness pipeline under a fresh run ID. It verifies saved component
+hashes, reparses accepted historical responses first, preserves successful grades,
+repairs only rejected saved final responses, and regrades newly complete model
+submissions. It never runs the solver again or overwrites the parent. A paper
+with unresolved missing answers still remains ungraded under the existing policy.
+
+Matrix runs publish `api-phase.json` with `complete: true` after all selected
+cases have finished their API work. Queue launchers may then start the next
+paper while local PDF/report compilation finishes. Container exit still marks
+full completion; an API-phase marker does not prove a finished report.
+
 When preflight succeeds, run all four conditions:
 
 ```bash

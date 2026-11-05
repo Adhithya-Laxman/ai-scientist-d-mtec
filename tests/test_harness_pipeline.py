@@ -125,6 +125,8 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                                      "answerable": True, "limitation": ""},
                                     {"question_id": "Q2", "final_answer": "Reason", "unit": "", "worked_solution": "Invented.",
                                      "answerable": True, "limitation": ""}]}
+        elif role == "TASK:normalize":
+            reply = 'not json'  # Existing failure fixtures have no recoverable candidate answer.
         elif role == "TASK:judge":
             grades = [{"rubric_item": "Q2.reason", "rubric_name": "Explanation", "max_points": 7,
                        "awarded_points": 3.5, "explanation": "Synthetic semantic decision."}]
@@ -571,6 +573,70 @@ if pathlib.Path({str(enabled)!r}).exists():
         self.assertEqual(rows["qwen3.8-27b"]["grading_status"], "graded")
         self.assertEqual(summary["ALL MODELS"]["pairs"], 1)
         self.assertEqual([s["status"] for s in statuses.values()], ["partial"])
+
+    async def test_saved_format_recovery_only_calls_frozen_formatter_and_judge_and_keeps_parent(self):
+        from ai_scientist_harness.format_recovery import recover_formats
+        from ai_scientist.storage import file_hash
+        await self.baseline()
+        self.fail_check_for = 'SwissAI-Research/Qwen/Qwen3-8B'
+        old, _, _ = await self.harness('bad-format')
+        hashes = {str(p.relative_to(self.repo)): file_hash(p) for p in (self.repo / 'results').rglob('*') if p.is_file()}
+        before = len(self.harness_texts)
+        normalized = []
+        def api(request):
+            if request.method == 'POST':
+                body = json.loads(request.content)
+                content = body['messages'][0]['content']
+                text = content if isinstance(content, str) else next(p['text'] for p in content if p['type'] == 'text')
+                if '[TASK:normalize]' in text:
+                    normalized.append(text)
+                    self.assertNotIn('REFERENCE_SECRET', text)
+                    self.assertNotIn('Credit a valid explanation', text)
+                    # The original fixture deliberately returned no recoverable answer.
+                    response = {'answers': []}
+                    return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(response)}, 'finish_reason': 'stop'}]})
+                self.assertIn('[TASK:judge]', text)
+            return self.handler(request)
+        phases = []
+        async with self.execution(api) as execution:
+            recovered, summary = await recover_formats(self.repo, 'bad-format', 'format-recovered', execution=execution,
+                toolkit=self.toolkit, input_counter=lambda *a: 100, on_api_complete=lambda: phases.append(len(normalized)))
+        self.assertEqual(len(self.harness_texts), before)
+        self.assertTrue(normalized)
+        self.assertEqual(summary[0]['preserved_grades'], 1)
+        self.assertEqual(summary[0]['graded'], 1)
+        self.assertEqual(summary[0]['ungraded'], 1)
+        self.assertEqual(phases, [len(normalized)])
+        for name, digest in hashes.items():
+            self.assertEqual(file_hash(self.repo / name), digest)
+
+    async def test_default_format_repair_recovers_existing_wrong_answer_without_reference_context(self):
+        await self.baseline()
+        seen = []
+        def api(request):
+            if request.method == 'POST':
+                body = json.loads(request.content)
+                content = body['messages'][0]['content']
+                text = content if isinstance(content, str) else next(p['text'] for p in content if p['type'] == 'text')
+                if '[TASK:harness-check]' in text:
+                    qid = 'Q1' if 'question Q1' in text else 'Q2'
+                    reply = f'Existing {qid} answer: WRONG. Existing reasoning.'
+                    return httpx.Response(200, json={'choices': [{'message': {'content': reply}, 'finish_reason': 'stop'}]})
+                if '[TASK:normalize]' in text:
+                    seen.append(text)
+                    self.assertNotIn('REFERENCE_SECRET', text)
+                    qid = 'Q1' if 'Existing Q1' in text else 'Q2'
+                    value = {'answers': [{'question_id': qid, 'final_answer': 'WRONG', 'unit': '',
+                        'worked_solution': 'Existing reasoning.', 'answerable': True, 'limitation': ''}]}
+                    return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(value)}, 'finish_reason': 'stop'}]})
+            return self.handler(request)
+        phases = []
+        directory, statuses, _ = await self.harness('default-format-repair', handler=api,
+            on_api_complete=lambda: phases.append(len(self.roles)))
+        self.assertTrue(seen)
+        self.assertEqual({r['grading_status'] for r in self.scores(directory)}, {'graded'})
+        self.assertEqual([v['status'] for v in statuses.values()], ['complete'])
+        self.assertEqual(phases, [len(self.roles)], 'Local finalization must not make more API calls')
 
     async def test_v2_grades_paper_with_failed_question_unanswered(self):
         await self.baseline()

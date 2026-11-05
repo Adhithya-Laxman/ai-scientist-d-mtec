@@ -135,7 +135,8 @@ def compare(directory, parent_rows, rows, variant):
 
 
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
-                      models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None):
+                      models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None,
+                      on_api_complete=None):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -261,6 +262,12 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                     _checkpoint(repo, directory / "status.json", {"papers": list(statuses.values())})
                     logger.info("Paper step completed | paper=%s/%s id=%s step=harness status=solved", position, len(chosen), paper_id)
                     continue
+                # A replayed harness checkpoint may not have streamed grading tasks.
+                await pipeline.grade(source, paper_dir, prepared, solved, finalize=False)
+                # Finalization now reuses grades and only compiles local artifacts.
+                if on_api_complete is not None:
+                    on_api_complete()
+                logger.info('Harness API phase completed | paper=%s', paper_id)
                 graded = await pipeline.grade(source, paper_dir, prepared, solved)
                 measurement["grading_finalize_wall_seconds"] = perf_counter() - phase
                 measurement["grading_wall_seconds"] = perf_counter() - (grading_started or phase)
