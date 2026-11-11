@@ -59,7 +59,7 @@ async def _question_map(pipeline, source, paper_dir, prepared, question, ids):
     count = len(prepared["page_texts"]["questions"])
     recovery=getattr(pipeline,'recovery',None)
     if not path.exists() and recovery:
-        saved=recovery.question_map(paper_dir.name)
+        saved=await recovery.question_map_async(paper_dir.name)
         if saved is not None:
             _map(saved,ids,count)
             _checkpoint(pipeline.repo,path,{k:v for k,v in saved.items() if k!='fingerprint'})
@@ -179,10 +179,10 @@ class _Calls:
             recovery = getattr(self.pipeline, 'recovery', None)
             reused = None
             if recovery:
-                reused = recovery.find(self.source,paper,self.model,role,prompt,self.paper_dir.name,self.variant.name)
+                reused = await recovery.find_async(self.source,paper,self.model,role,prompt,self.paper_dir.name,self.variant.name)
             if reused:
                 old_id, record, state = reused
-                part = _part(self.pipeline.repo, old_id)
+                part = await asyncio.to_thread(_part, self.pipeline.repo, old_id)
                 self.adaptations.append('reused_verified_pre_repair_call')
                 logger.info('Harness call reused | model=%s role=%s', self.model, role)
             else:

@@ -5,9 +5,48 @@ import subprocess
 import tempfile
 import os
 import shutil
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 from ai_scientist import PipelineError
+
+
+class MatrixPreparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_rag_setup_finishes_before_blocking_checkpoint_replay(self):
+        from ai_scientist.storage import fingerprint, file_hash
+        from ai_scientist.pipeline import _checkpoint
+        import ai_scientist_harness.matrix as matrix
+        from ai_scientist.runner import RunOptions
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',folder],check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            source=repo/'data/organized/questions/invented.pdf';source.parent.mkdir(parents=True);source.write_bytes(b'invented fixture; never parsed')
+            relative=str(source.relative_to(repo));paper=fingerprint(relative)[:24]
+            parent=repo/'results/pipelines/base';parent.mkdir(parents=True)
+            (parent/'config.json').write_text(json.dumps({'models':['invented'],'explicit':[relative],'sources':{relative:file_hash(source)},'toolkit':{}}))
+            (parent/'scores.csv').write_text('model_key,grading_status\n')
+            prepared=parent/'papers'/paper/'preprocessed.json';prepared.parent.mkdir(parents=True)
+            _checkpoint(repo,prepared,{'course':'Invented course'})
+            events=[]
+            async def prepare(*args,**kwargs):
+                began=time.monotonic();await asyncio.sleep(.001)
+                if time.monotonic()-began>.05:raise PipelineError('Synthetic async health check starved by checkpoint replay')
+                events.append('rag_ready');return {}
+            async def harness(repo,child,parent,strategy,**kwargs):
+                if strategy in ('matrix-calc','matrix-web'):
+                    events.append('checkpoint_replay');time.sleep(.06)
+                return None,{'invented':{'status':'complete','error_category':''}},None
+            execution=SimpleNamespace(options=RunOptions(),credential_count=1)
+            with patch.object(matrix,'course_collection',return_value=(repo/'data/sources.json',repo/'data/index.json',[])), \
+                 patch.object(matrix,'prepare_index',prepare),patch.object(matrix,'run_harness',harness):
+                _,states=await matrix.execute_matrix(repo,'synthetic',['base'],execution=execution,toolkit=repo,
+                    combinations=['calc+web+rag','calc','web','rag'],visual_encoder=SimpleNamespace(descriptor={'synthetic':True}),vectors=object())
+            self.assertEqual([s['status'] for s in states],['complete']*4)
+            self.assertLess(events.index('rag_ready'),events.index('checkpoint_replay'))
 
 
 class MatrixSelectionTests(unittest.TestCase):

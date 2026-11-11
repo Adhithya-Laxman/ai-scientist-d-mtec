@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from .storage import fingerprint, read_json, require_private, write_json
+from .storage import file_hash, fingerprint, read_json, require_private, write_json
 
 FIELDS = (
     "run_id", "job_id", "document_id", "source_path", "model_key", "model_id", "strategy",
@@ -99,12 +99,20 @@ class RunStore:
         prefix = self.directory / "attempts" / job_id / str(number)
         require_private(self.repo, [prefix.with_suffix(".response.json"), prefix.with_suffix(".metadata.json")])
         prefix.parent.mkdir(parents=True, exist_ok=True)
+        if 'wire_response_body' in attempt:
+            wire = prefix.with_suffix('.stream.sse')
+            require_private(self.repo, [wire])
+            with wire.open('xb') as stream:
+                stream.write(attempt['wire_response_body'])
+                stream.flush()
+                os.fsync(stream.fileno())
+            attempt = {**attempt, 'wire_response_sha256': file_hash(wire)}
         if "body" in attempt:
             with prefix.with_suffix(".response.json").open("xb") as stream:
                 stream.write(attempt["body"])
                 stream.flush()
                 os.fsync(stream.fileno())
-        write_json(prefix.with_suffix(".metadata.json"), {key: value for key, value in attempt.items() if key != "body"})
+        write_json(prefix.with_suffix(".metadata.json"), {key: value for key, value in attempt.items() if key not in {"body", 'wire_response_body'}})
 
     def save(self, record):
         job_id = record["job_id"]

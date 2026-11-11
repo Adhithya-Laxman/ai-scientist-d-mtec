@@ -1,11 +1,35 @@
 """Read-only reuse of matching successful calls across an explicit budget repair."""
 from dataclasses import asdict
+import asyncio
 import re
+import weakref
 from ai_scientist import PipelineError
 from ai_scientist.models.registry import get_model
 from ai_scientist.runner import BASE_URL, _context_counts
 from ai_scientist.provider_budget import remember
 from ai_scientist.storage import read_json, require_private, file_hash, fingerprint, write_json
+
+_REPLAY_LOCKS = weakref.WeakKeyDictionary()
+
+
+async def _verify_off_loop(method, *args):
+    # Preserve the prior serial writer order, including shared budget proofs,
+    # while allowing response reads and timeout handling to keep progressing.
+    loop = asyncio.get_running_loop()
+    reference = _REPLAY_LOCKS.get(loop)
+    lock = reference() if reference is not None else None
+    if lock is None:
+        lock = asyncio.Lock()
+        _REPLAY_LOCKS[loop] = weakref.ref(lock)
+    async with lock:
+        worker = asyncio.create_task(asyncio.to_thread(method, *args))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # A cancelled to_thread await does not stop its file writer.
+            # Finish that writer before admitting another or completing shutdown.
+            await worker
+            raise
 
 
 def _experiment(config):
@@ -17,6 +41,15 @@ def _experiment(config):
 
 
 class RecoveryCalls:
+    async def find_async(self, *args):
+        return await _verify_off_loop(self.find, *args)
+
+    async def grade_async(self, *args):
+        return await _verify_off_loop(self.grade, *args)
+
+    async def question_map_async(self, *args):
+        return await _verify_off_loop(self.question_map, *args)
+
     def __init__(self, repo, parent, directory, expected):
         self.repo,self.parent,self.directory=repo,parent,directory
         path=repo/'results/pipelines'/parent/'config.json'

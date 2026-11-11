@@ -106,6 +106,72 @@ if __name__ == "__main__":
     unittest.main()
 
 class UnequalCredentialRatesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_workers_do_not_queue_every_call_on_one_credential(self):
+        now, starts, sleepers = [0.0], [], []
+
+        async def sleep(seconds):
+            future = asyncio.get_running_loop().create_future()
+            sleepers.append((now[0] + seconds, future))
+            await future
+
+        async def handler(request):
+            starts.append((request.headers['authorization'], now[0]))
+            await sleep(5)
+            return httpx.Response(200)
+
+        with tempfile.TemporaryDirectory() as folder:
+            options = dict(api_keys=['invented-two', 'invented-three'], credential_rates=[15, 15, 10],
+                rate_limit_dir=Path(folder), options=RunOptions(concurrency=30, requests_per_minute=15),
+                transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: now[0], wall_clock=lambda: now[0])
+            async with Execution('invented-one', **options) as first, Execution('invented-one', **options) as second:
+                tasks = [asyncio.create_task((first if n % 2 else second).post({}, lambda: None,
+                    'tokenize' if n % 3 else 'chat/completions')) for n in range(120)]
+                for _ in range(1000):
+                    for _ in range(10):
+                        await asyncio.sleep(0)
+                    if all(task.done() for task in tasks):
+                        break
+                    pending = [(stamp, future) for stamp, future in sleepers if not future.done()]
+                    self.assertTrue(pending, 'Scheduler is blocked without a timed wake-up')
+                    now[0] = min(stamp for stamp, _ in pending)
+                    for stamp, future in pending:
+                        if stamp <= now[0]:
+                            future.set_result(None)
+                self.assertTrue(all(task.done() for task in tasks))
+                await asyncio.gather(*tasks)
+
+        self.assertEqual(len(starts), 120)
+        self.assertLessEqual(starts[-1][1], 180)
+        for key, interval in [('invented-one', 4), ('invented-two', 4), ('invented-three', 6)]:
+            times = sorted(stamp for credential, stamp in starts if credential == 'Bearer ' + key)
+            self.assertTrue(all(b - a >= interval for a, b in zip(times, times[1:])))
+
+    async def test_unequal_limits_use_full_capacity_across_shared_workers_and_endpoints(self):
+        now, starts = [0.0], []
+
+        async def sleep(seconds):
+            now[0] += seconds
+
+        def handler(request):
+            starts.append((request.headers['authorization'], now[0]))
+            return httpx.Response(200)
+
+        with tempfile.TemporaryDirectory() as folder:
+            options = dict(api_keys=['invented-two', 'invented-three'], credential_rates=[15, 15, 10],
+                rate_limit_dir=Path(folder), options=RunOptions(concurrency=30, requests_per_minute=15),
+                transport=httpx.MockTransport(handler), sleep=sleep, clock=lambda: now[0], wall_clock=lambda: now[0])
+            async with Execution('invented-one', **options) as first, Execution('invented-one', **options) as second:
+                for number in range(120):
+                    worker = first if number % 2 else second
+                    await worker.post({}, lambda: None, 'tokenize' if number % 3 else 'chat/completions')
+
+        self.assertLessEqual(starts[-1][1], 180)
+        for key, interval in [('invented-one', 4), ('invented-two', 4), ('invented-three', 6)]:
+            times = [stamp for credential, stamp in starts if credential == 'Bearer ' + key]
+            self.assertTrue(all(b - a >= interval for a, b in zip(times, times[1:])))
+        self.assertEqual([sum(key == 'Bearer ' + name for key, _ in starts)
+                          for name in ['invented-one', 'invented-two', 'invented-three']], [45, 45, 30])
+
     async def test_distinct_key_limits_are_15_15_10_and_not_uniform(self):
         async with Execution('invented-one',api_keys=['invented-two','invented-three'],
                              credential_rates=[15,15,10]) as execution:

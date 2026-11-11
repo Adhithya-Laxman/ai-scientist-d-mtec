@@ -395,7 +395,7 @@ class Pipeline:
             identity = fingerprint([record, guide["fingerprint"], self.judge])
             recovery=getattr(self,'recovery',None)
             if not target.exists() and recovery:
-                reused=recovery.grade(paper_dir.name,record['strategy'],record['model_key'],record,guide['fingerprint'],self.judge)
+                reused=await recovery.grade_async(paper_dir.name,record['strategy'],record['model_key'],record,guide['fingerprint'],self.judge)
                 if reused:_checkpoint(self.repo,target,reused)
             if target.exists():
                 saved = _checkpoint(self.repo, target)

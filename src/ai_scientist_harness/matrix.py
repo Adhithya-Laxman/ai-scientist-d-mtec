@@ -4,6 +4,7 @@ from ai_scientist import PipelineError
 import csv
 import asyncio
 import fcntl
+import traceback
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -220,6 +221,8 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                 'expected_cases': len(selected) * len(jobs),
                 'complete': len(api_completed) == len(selected) * len(jobs)})
 
+        prepared_plans = {}
+
         async def run_case(combination, job):
             parts = combination.split('+')
             strategy = 'matrix-' + combination.replace('+', '-')
@@ -240,7 +243,9 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                     rag_status = 'enabled' if 'rag' in parts else 'disabled'
                     try:
                         try:
-                            plan = await course_plan(job) if 'rag' in parts else None
+                            plan = prepared_plans[(job['parent'], job['paper_id'])] if 'rag' in parts else None
+                            if isinstance(plan, Exception):
+                                raise plan
                         except CourseContextUnavailable:
                             rag_status = 'unavailable'
                             effective = '+'.join(p for p in parts if p != 'rag')
@@ -297,6 +302,24 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
             parts = combination.split('+')
             strategy = 'matrix-' + combination.replace('+', '-')
             VARIANTS[strategy] = Variant(strategy, 'calc' in parts, False, websearch='web' in parts)
+        # Check shared RAG resources before synchronous checkpoint verification
+        # in another case can starve its asynchronous vector health checks.
+        preparation = []
+        for job in jobs:
+            if not any('rag' in c.split('+') and completed.get((c, job['parent'], job['paper_id']), {}).get('status') != 'complete'
+                       for c in selected):
+                continue
+            key = (job['parent'], job['paper_id'])
+            try:
+                prepared_plans[key] = await course_plan(job)
+                preparation.append({'status':'ready'})
+            except Exception as error:
+                prepared_plans[key] = error
+                preparation.append({'status':'unavailable' if isinstance(error, CourseContextUnavailable) else 'failed',
+                    'error_category':type(error).__name__, 'source_frames':[
+                        {'module':Path(frame.filename).name, 'line':frame.lineno}
+                        for frame in traceback.extract_tb(error.__traceback__)]})
+        write_json(directory / 'rag-preparation.json', {'jobs':preparation})
         tasks = [asyncio.create_task(run_case(combination, job)) for combination in selected for job in jobs]
         try:
             await asyncio.gather(*tasks)

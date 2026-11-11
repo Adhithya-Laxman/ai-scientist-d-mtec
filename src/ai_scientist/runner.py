@@ -50,6 +50,7 @@ class _StartLimiter:
         self.interval, self.sleep, self.clock = 60 / rate, sleep, clock
         self.next_start = 0.0
         self.lock = asyncio.Lock()
+        self.waiting = 0
         self.state_file = state_file
         self.cooldown = 0.0
 
@@ -67,29 +68,45 @@ class _StartLimiter:
             fcntl.flock(stream, fcntl.LOCK_EX)
             write_json(self.state_file.with_suffix('.cooldown'), max(self.cooldown_until(), deadline))
 
+    def ready_at(self):
+        next_start = self.next_start
+        if self.state_file is not None:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.state_file.open('a+') as stream:
+                fcntl.flock(stream, fcntl.LOCK_SH)
+                stream.seek(0)
+                saved = stream.read().strip()
+                next_start = float(saved) if saved else 0
+        queued = max(0, self.waiting - int(self.lock.locked()))
+        return max(next_start, self.clock(), self.cooldown_until()) + queued * self.interval
+
     async def wait(self):
-        async with self.lock:
-            while True:
-                now = self.clock()
-                if self.state_file is not None:
-                    self.state_file.parent.mkdir(parents=True, exist_ok=True)
-                    with self.state_file.open("a+") as stream:
-                        fcntl.flock(stream, fcntl.LOCK_EX)
-                        stream.seek(0)
-                        saved = stream.read().strip()
-                        slot = max(float(saved) if saved else 0, now, self.cooldown_until())
-                        stream.seek(0)
-                        stream.truncate()
-                        stream.write(str(slot + self.interval))
-                        stream.flush()
-                else:
-                    slot = max(self.next_start, now, self.cooldown_until())
-                    self.next_start = slot + self.interval
-                if slot > now:
-                    await self.sleep(slot - now)
-                # A different request/process can impose a cooldown after this slot was reserved.
-                if slot >= self.cooldown_until():
-                    return
+        self.waiting += 1
+        try:
+            async with self.lock:
+                while True:
+                    now = self.clock()
+                    if self.state_file is not None:
+                        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                        with self.state_file.open("a+") as stream:
+                            fcntl.flock(stream, fcntl.LOCK_EX)
+                            stream.seek(0)
+                            saved = stream.read().strip()
+                            slot = max(float(saved) if saved else 0, now, self.cooldown_until())
+                            stream.seek(0)
+                            stream.truncate()
+                            stream.write(str(slot + self.interval))
+                            stream.flush()
+                    else:
+                        slot = max(self.next_start, now, self.cooldown_until())
+                        self.next_start = slot + self.interval
+                    if slot > now:
+                        await self.sleep(slot - now)
+                    # A different request/process can impose a cooldown after this slot was reserved.
+                    if slot >= self.cooldown_until():
+                        return
+        finally:
+            self.waiting -= 1
 
 
 class Execution:
@@ -106,6 +123,7 @@ class Execution:
                                          or not 0 < rate <= 15 for rate in rates)):
             raise PipelineError('Supply one finite rate above zero and at most 15/minute per distinct credential.')
         self.credential_rates = rates
+        self.transport_descriptor = getattr(transport, 'descriptor', None)
         self.options, self.sleep, self.clock = options, sleep, clock
         self.limiter = _StartLimiter(rates[0], sleep, clock)
         # Each entry must belong to an independently limited, authorized user.
@@ -138,8 +156,7 @@ class Execution:
         async with self.semaphore:
             start = self._credential_index % len(self._credentials)
             candidates = self._credentials[start:] + self._credentials[:start]
-            key, limiter = next((entry for entry in candidates if entry[1].cooldown_until() <= entry[1].clock()),
-                                min(candidates, key=lambda entry: entry[1].cooldown_until()))
+            key, limiter = min(candidates, key=lambda entry: entry[1].ready_at())
             self._credential_index += 1
             await limiter.wait()
             started()
@@ -448,6 +465,8 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
     }
     if catalogue is not None:
         config["catalogue"] = catalogue
+    if execution is not None and getattr(execution, 'transport_descriptor', None):
+        config['transport'] = execution.transport_descriptor
     def job_identity(paper, model):
         return fingerprint({"paper": paper.fingerprint, "model": asdict(model.MODEL),
                             "strategy": strategy.NAME, "prompt": strategy.PROMPT,
@@ -508,6 +527,10 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                     try:
                         response = await execution.post(payload, request_started)
                         entry.update(status_code=response.status_code, body=response.content, request_id=response.headers.get("x-request-id"))
+                        if 'transport_trace' in response.extensions:
+                            entry['transport_trace'] = response.extensions['transport_trace']
+                        if 'wire_response_body' in response.extensions:
+                            entry['wire_response_body'] = response.extensions['wire_response_body']
                         if response.is_success:
                             try:
                                 record.update(_answer(response.json()))
@@ -551,6 +574,9 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                     except httpx.RequestError as error:
                         record.update(status="error", error_category="transport_error")
                         entry["transport_error"] = type(error).__name__
+                        if hasattr(error, 'wire_response_body'):
+                            entry['wire_response_body'] = error.wire_response_body
+                            entry['transport_trace'] = error.transport_trace
                         retry = True
                     entry["elapsed_seconds"] = clock() - attempt_start
                     entry["request_latency_seconds"] = clock() - sent[0] if sent else None
