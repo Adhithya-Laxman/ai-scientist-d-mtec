@@ -1,6 +1,7 @@
 """Tests for the harness web search and passage extraction tool."""
 
 import json
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from ai_scientist_harness.graph import Variant, _unit_graph
 from ai_scientist_harness.web_search import (
     DuckDuckGoParser,
     WebSearcher,
+    MAX_WEB_CONTEXT_CHARACTERS,
     _clean_url,
     _extract_date,
     extract_blocks,
@@ -19,6 +21,8 @@ from ai_scientist_harness.web_search import (
     parse_duckduckgo_html,
     run_search_blocks,
 )
+
+PUBLIC_DNS = [(2, 1, 6, '', ('93.184.216.34', 443))]
 
 SAMPLE_DDG_HTML = """
 <!DOCTYPE html>
@@ -46,6 +50,91 @@ SAMPLE_DDG_HTML = """
 
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # All HTTP is mocked; page validation must not resolve real hosts either.
+        patcher = patch('socket.getaddrinfo', return_value=PUBLIC_DNS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_search_fetches_two_pages_and_returns_clean_content(self):
+        requests = []
+        search_html = SAMPLE_DDG_HTML + '''
+          <a class="result__a" href="https://third.example/unused">Third</a>
+          <div class="result__snippet">Third search summary</div>'''
+        page = '''<html><head><title>Ignore title</title></head><body>
+          <nav>MENU JUNK</nav><p>Outside article</p>
+          <main><h1>Discounting</h1><p>Actual page evidence absent from the snippet.</p>
+          <table><tr><th>Year</th><th>Cash flow</th></tr><tr><td>1</td><td>110</td></tr></table>
+          <script>SCRIPT JUNK</script><div hidden>HIDDEN JUNK</div></main>
+          <footer>FOOTER JUNK</footer></body></html>'''
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, text=search_html if request.method == 'POST' else page,
+                                  headers={'content-type': 'text/html'})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            results = await WebSearcher(client=client).search('public discounting definition')
+        self.assertEqual(len([r for r in requests if r.method == 'GET']), 2)
+        self.assertEqual([r['page_status'] for r in results], ['fetched', 'fetched', 'not_selected'])
+        text = await run_search_blocks(['public discounting definition'], AsyncMock(return_value=results))
+        self.assertIn('Actual page evidence absent from the snippet.', text)
+        self.assertIn('Year | Cash flow', text)
+        self.assertIn('1 | 110', text)
+        for junk in ['MENU JUNK', 'SCRIPT JUNK', 'HIDDEN JUNK', 'FOOTER JUNK', 'Outside article']:
+            self.assertNotIn(junk, text)
+        self.assertIn('https://www.efd.admin.ch/tax-rates', text)
+        self.assertIn('Fetched webpage', text)
+        for request in requests:
+            if request.method == 'GET':
+                self.assertEqual(request.url.host, '93.184.216.34')
+                self.assertIn(request.headers['host'], ['www.efd.admin.ch', 'example.org'])
+                self.assertEqual(request.extensions['sni_hostname'], request.headers['host'])
+
+    async def test_page_failure_is_a_snippet_fallback_and_is_retried_from_cached_search(self):
+        healthy = False
+        requests = []
+        def handler(request):
+            requests.append(request)
+            if request.method == 'POST':
+                return httpx.Response(200, text=SAMPLE_DDG_HTML)
+            return httpx.Response(200, text='Actual full source evidence', headers={'content-type': 'text/plain'}) if healthy else httpx.Response(503)
+        with tempfile.TemporaryDirectory() as folder:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                searcher = WebSearcher(cache_dir=Path(folder), client=client)
+                results = await searcher.search('public concept')
+                text = await run_search_blocks(['public concept'], AsyncMock(return_value=results))
+                self.assertIn('Search snippet only; page http_503', text)
+                healthy = True
+                results = await searcher.search('public concept')
+        self.assertTrue(all(r['page_status'] == 'fetched' for r in results))
+        self.assertTrue(all('page_error' not in r for r in results))
+        self.assertEqual(sum(r.method == 'POST' for r in requests), 1)
+        self.assertEqual(sum(r.method == 'GET' for r in requests), 4)
+
+    async def test_old_snippet_cache_is_preserved_but_not_used_as_page_evidence(self):
+        query = 'public definition'
+        with tempfile.TemporaryDirectory() as folder:
+            old = Path(folder)/(hashlib.sha256(query.encode()).hexdigest() + '.json')
+            old.write_text(json.dumps([{'url': 'https://old.example/', 'snippet': 'Old snippet'}]))
+            before = old.read_bytes()
+            requests = []
+            def handler(request):
+                requests.append(request)
+                return httpx.Response(200, text=SAMPLE_DDG_HTML if request.method == 'POST' else 'Page evidence',
+                                      headers={'content-type': 'text/html'})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                results = await WebSearcher(cache_dir=Path(folder), client=client).search(query)
+            self.assertEqual(old.read_bytes(), before)
+            self.assertTrue(all(r['page_status'] == 'fetched' for r in results))
+            self.assertEqual(len(list(Path(folder).glob('web-pages-v1-*.json'))), 1)
+            self.assertEqual(sum(r.method == 'POST' for r in requests), 1)
+
+    async def test_web_evidence_context_has_an_explicit_total_bound(self):
+        results = [{'title': 'Source', 'url': 'https://source.example/', 'passage': 'x' * 6000,
+                    'page_status': 'fetched'} for _ in range(3)]
+        text = await run_search_blocks(['query one', 'query two', 'query three'], AsyncMock(return_value=results))
+        self.assertLessEqual(len(text), MAX_WEB_CONTEXT_CHARACTERS)
+        self.assertTrue(text.endswith('[Web evidence truncated at context limit.]'))
+
     def test_extract_blocks(self):
         text = (
             "Let me look up the tax rates.\n"

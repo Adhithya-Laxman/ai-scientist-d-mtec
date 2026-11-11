@@ -1,10 +1,12 @@
-"""Web search and passage extraction for model-written ```search blocks.
+"""Web search and top-two page retrieval for model-written ```search blocks.
 
 Uses DuckDuckGo HTML search without API keys. Queries are bounded, sanitized,
-and results are cached deterministically by query fingerprint. Results format
-relevant passages with URLs and dates.
+and results are cached by query fingerprint and retrieval version. Failed page
+reads remain labelled snippet fallbacks and can be retried on a later search.
 """
 
+import asyncio
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
@@ -16,10 +18,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
+from .web_pages import fetch_page, MAX_PAGE_CHARACTERS
+
 MAX_SEARCH_BLOCKS = 3
 MAX_QUERY_LENGTH = 300
 MAX_RESULTS_PER_QUERY = 3
 MAX_PASSAGE_LENGTH = 800
+MAX_FETCHED_PAGES = 2
+MAX_WEB_CONTEXT_CHARACTERS = 18_000
+RETRIEVAL_VERSION = 'web-pages-v1'
 
 SEARCH_BLOCK = re.compile(r"```search[ \t]*\r?\n(.*?)```", re.DOTALL)
 DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
@@ -140,13 +147,19 @@ def extract_blocks(text: str) -> List[str]:
 
 def format_result(result: Dict[str, str], retrieved_date: str) -> str:
     title = result.get("title") or "Untitled"
-    url = result.get("url") or ""
-    snippet = result.get("snippet") or result.get("passage") or "No passage available."
-    if len(snippet) > MAX_PASSAGE_LENGTH:
-        snippet = snippet[:MAX_PASSAGE_LENGTH].rstrip() + "..."
-    pub_date = _extract_date(snippet)
+    fetched = result.get('page_status') == 'fetched'
+    url = result.get('page_url') or result.get("url") or ""
+    snippet = (result.get('passage') if fetched else result.get("snippet")) or "No passage available."
+    limit = MAX_PAGE_CHARACTERS if fetched else MAX_PASSAGE_LENGTH
+    if len(snippet) > limit:
+        snippet = snippet[:limit].rstrip() + "..."
+    # A date mentioned in body text is not necessarily the page's publication date.
+    pub_date = _extract_date(result.get('snippet', ''))
+    retrieved_date = result.get('page_retrieved_date') or retrieved_date
     date_str = f"{pub_date} (Retrieved: {retrieved_date})" if pub_date else f"Retrieved: {retrieved_date}"
-    return f"- Title: {title}\n  URL: {url}\n  Date: {date_str}\n  Passage: {snippet}"
+    evidence = ('Fetched webpage text' + (' (truncated)' if result.get('page_truncated') else '')
+                if fetched else 'Search snippet only; page ' + result.get('page_error', result.get('page_status', 'not fetched')))
+    return f"- Title: {title}\n  URL: {url}\n  Date: {date_str}\n  Evidence: {evidence}\n  Passage: {snippet}"
 
 
 class WebSearcher:
@@ -163,7 +176,7 @@ class WebSearcher:
         if not self.cache_dir:
             return None
         digest = hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()
-        return self.cache_dir / f"{digest}.json"
+        return self.cache_dir / f"{RETRIEVAL_VERSION}-{digest}.json"
 
     async def search(self, query: str) -> List[Dict[str, str]]:
         query = " ".join((query or "").strip().split())[:MAX_QUERY_LENGTH]
@@ -171,11 +184,12 @@ class WebSearcher:
             return []
 
         cache_path = self._cache_path(query)
+        results = None
         if cache_path and cache_path.is_file():
             try:
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
                 if isinstance(cached, list) and all(isinstance(r, dict) and r.get('url') for r in cached):
-                    return cached
+                    results = cached[:MAX_RESULTS_PER_QUERY]
             except Exception:
                 pass
 
@@ -196,21 +210,22 @@ class WebSearcher:
             return resp_lite.text
 
         try:
-            if self.client:
-                html = await _fetch(self.client)
-            else:
-                async with httpx.AsyncClient(follow_redirects=True, transport=self.transport) as client:
-                    html = await _fetch(client)
-
-            parsed = parse_duckduckgo_html(html)
-            results = []
-            for item in parsed[:MAX_RESULTS_PER_QUERY]:
-                results.append({
-                    "title": item.get("title", ""),
-                    "url": item.get("url", ""),
-                    "snippet": item.get("snippet", ""),
-                    "retrieved_date": today,
-                })
+            async with AsyncExitStack() as stack:
+                client = self.client or await stack.enter_async_context(
+                    httpx.AsyncClient(follow_redirects=True, trust_env=False, transport=self.transport,
+                                      headers={'User-Agent': USER_AGENT}))
+                if results is None:
+                    parsed = parse_duckduckgo_html(await _fetch(client))
+                    results = [{"title": item.get("title", ""), "url": item.get("url", ""),
+                                "snippet": item.get("snippet", ""), "retrieved_date": today}
+                               for item in parsed[:MAX_RESULTS_PER_QUERY]]
+                pending = [item for item in results[:MAX_FETCHED_PAGES] if item.get('page_status') != 'fetched']
+                pages = await asyncio.gather(*(fetch_page(item['url'], client) for item in pending))
+                for item, page in zip(pending, pages):
+                    item.pop('page_error', None)
+                    item.update(page)
+                for item in results[MAX_FETCHED_PAGES:]:
+                    item['page_status'] = 'not_selected'
         except Exception as error:
             return [{
                 "title": "Search error",
@@ -241,4 +256,8 @@ async def run_search_blocks(blocks: List[str], search_fn: Callable) -> str:
         else:
             formatted = "\n".join(format_result(r, r.get("retrieved_date", today)) for r in results[:MAX_RESULTS_PER_QUERY])
             sections.append(f'Search query: "{query}"\n{formatted}')
-    return "\n\n".join(sections)
+    text = "\n\n".join(sections)
+    if len(text) > MAX_WEB_CONTEXT_CHARACTERS:
+        suffix = '\n[Web evidence truncated at context limit.]'
+        text = text[:MAX_WEB_CONTEXT_CHARACTERS - len(suffix)] + suffix
+    return text
