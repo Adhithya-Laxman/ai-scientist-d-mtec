@@ -19,6 +19,9 @@ def render_submission(markdown: str, destination: Path, submission_id: str) -> d
     import pypdfium2 as pdfium
 
     executable = shutil.which("google-chrome") or shutil.which("chromium")
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if not executable and mac_chrome.is_file():  # macOS installs Chrome as an app bundle, not on PATH
+        executable = str(mac_chrome)
     if not executable:
         raise PipelineError("Local Chrome/Chromium is required to render submission PDFs.")
     issues, math_count = set(), [0]
