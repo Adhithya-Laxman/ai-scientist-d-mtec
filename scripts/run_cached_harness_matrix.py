@@ -148,7 +148,7 @@ async def run(args):
         async with Execution(keys[0],api_keys=keys[1:],options=RunOptions(**settings),rate_limit_dir=repo/'data/rag/rate_limits') as execution:
             _, states = await execute_matrix(repo,run_id,parents,execution=execution,
                 toolkit=(repo/args.toolkit).resolve(),combinations=combinations,papers=papers,
-                models=['all'],resume=args.resume,recover_from=args.recover_from,
+                models=args.models,resume=args.resume,recover_from=args.recover_from,
                 visual_encoder=encoder,qdrant_url=args.qdrant_url,monitor=True)
             terminal.extend(states)
     return 0 if all(s['status']=='complete' for s in terminal) else 2
@@ -171,6 +171,7 @@ def main():
     parser.add_argument('--qdrant-url',default=os.environ.get('QDRANT_URL','http://localhost:6333'))
     parser.add_argument('--toolkit',type=Path,default=Path('../command_line_scoring'))
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--models',nargs='+',default=['all'],help='all (frozen parent cohort) or a subset of its model keys')
     parser.add_argument('--recover-from')
     parser.add_argument('--preflight',action='store_true')
     args = parser.parse_args()
