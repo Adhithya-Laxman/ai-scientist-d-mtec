@@ -108,7 +108,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
 
     async def direct(state):
         job = state["job"]
-        result = await calls.final(prompts.fill(prompts.DIRECT, qid=job["qid"], qtype=job["qtype"]), "direct")
+        result = await calls.final(prompts.fill(prompts.DIRECT, qid=job["qid"], qtype=job["qtype"], outline=prompts.outline(job)), "direct")
         return {"answer": result["answer"], "error_category": result["error_category"],
                 "steps": [{"step": "direct", "error_category": result["error_category"]}]}
 
@@ -124,7 +124,8 @@ def _unit_graph(calls, variant, prepare_modules=False):
         if variant.calculator and calc_rounds < MAX_CALC_ROUNDS:
             tools.append(prompts.CALCULATOR)
 
-        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"], tools="".join(tools))
+        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"], tools="".join(tools),
+                              outline=prompts.outline(job))
         if total_rounds:
             sections = []
             calc_res = state.get("calc_results", [])
@@ -214,7 +215,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
     async def solve_v2(state):
         job, revisions, cycle = state["job"], state.get("revisions", 0), state.get("cycle_rounds", 0)
         usable = variant.tools if _budget_left(state) else []
-        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"],
+        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"], outline=prompts.outline(job),
                               tools="".join(tool.instructions for tool in usable))
         if revisions and not cycle:
             prompt += prompts.fill(prompts.REVISE, qid=job["qid"], draft=state["draft"],
