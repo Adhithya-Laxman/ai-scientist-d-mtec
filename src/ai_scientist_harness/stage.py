@@ -18,12 +18,14 @@ from ai_scientist import PipelineError
 from ai_scientist import pipeline_prompts
 from ai_scientist.batching import _map
 from ai_scientist.documents import PreparedPaper
+from ai_scientist.models.registry import get_model
 from ai_scientist.pipeline import _answers, _checkpoint, _strategy, _strict_json
 from ai_scientist.progress import logger
 from ai_scientist.results import RunStore
 from ai_scientist.runner import run_prepared
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 
+from . import prompts as harness_prompts
 from .checks import cited_ids, parse_lenient, unanswered
 from .graph import MODEL_FAILURES, run_jobs
 from .web_search import WebSearcher, run_search_blocks
@@ -109,6 +111,121 @@ async def _extract_retrieval_queries(pipeline, source, question, ids):
               'Cover these IDs exactly once: ' + json.dumps(sorted(ids)))
     value = await pipeline.call(source, question, pipeline.author, "retrieval-queries", prompt, validate)
     return {q["id"]: q["query"] for q in validate(_checkpoint(pipeline.repo, path, value))["questions"]}
+
+
+FULL_PAPER_PAGES = 6
+
+
+def _ambiguous_label(unit_id, ids):
+    return any(other != unit_id and other.startswith(unit_id) for other in ids)
+
+
+def _plain(text):
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _locate(value, order, paper_text):
+    """Check the quoted first words of every question: all labels, found in the paper, in paper order."""
+    questions = value.get("questions") if isinstance(value, dict) else None
+    if (not isinstance(questions, list) or len(questions) != len(order)
+            or any(not isinstance(q, dict) or not isinstance(q.get("id"), str) or not isinstance(q.get("quote"), str)
+                   for q in questions) or {q["id"] for q in questions} != set(order)):
+        raise PipelineError("Return every listed question ID exactly once, each with a quote.")
+    quotes = {q["id"]: " ".join(q["quote"].split()) for q in questions}
+    text, position = _plain(paper_text), 0
+    for qid in order:
+        needle = _plain(quotes[qid])[:40]
+        if len(needle) < 12:
+            raise PipelineError(f"The quote for {qid} is too short; copy its first 8 to 15 printed words.")
+        found = text.find(needle, position)
+        if found < 0:
+            raise PipelineError(f"The quote for {qid} was not found in the paper after the previous question. "
+                                "Copy the exact printed first words of each question, in paper order.")
+        position = found + 1
+    return {"questions": [{"id": qid, "quote": quotes[qid][:200]} for qid in order]}
+
+
+async def _question_locators(pipeline, source, paper_dir, question, units):
+    """{label: first printed words}. Empty when the author model cannot give verifiable quotes.
+
+    Stored once per paper under data/cache, so every later run (and every recovery run) shows the
+    solvers the same words and does not depend on the author model being reachable again.
+    """
+    labels = [[unit["id"], unit["type"]] for unit in units]
+    path = pipeline.repo / "data/cache/question_locators" / (fingerprint([question.markdown, labels, "first-words-v1"]) + ".json")
+    require_private(pipeline.repo, [path])
+    order = [unit["id"] for unit in units]
+    if path.exists():
+        return {q["id"]: q["quote"] for q in _locate(_checkpoint(pipeline.repo, path), order, question.markdown)["questions"]}
+    prompt = harness_prompts.QUESTION_LOCATOR + json.dumps(labels)
+    try:
+        value = await pipeline.call(source, question, pipeline.author, "question-locator", prompt,
+                                    lambda value: _locate(value, order, question.markdown))
+    except PipelineError:
+        logger.info("Harness question locators unavailable | paper=%s fallback=label_outline_only", paper_dir.name)
+        return {}
+    logger.info("Harness question locators ready | paper=%s questions=%s", paper_dir.name, len(order))
+    return {q["id"]: q["quote"] for q in _checkpoint(pipeline.repo, path, value)["questions"]}
+
+
+def _check_figures(value, pages):
+    figures = value.get("figures") if isinstance(value, dict) else None
+    if not isinstance(figures, list):
+        raise PipelineError('Return {"figures":[...]} with one record per figure.')
+    out = []
+    for item in figures:
+        if (not isinstance(item, dict) or type(item.get("page")) is not int or not 1 <= item["page"] <= pages
+                or not isinstance(item.get("description"), str) or len(item["description"].strip()) < 30):
+            raise PipelineError(f"Each figure needs a page number from 1 to {pages} and a full description.")
+        out.append({"page": item["page"], "description": " ".join(item["description"].split())[:4000]})
+    return {"figures": sorted(out, key=lambda f: f["page"])}
+
+
+async def _figure_descriptions(pipeline, source, paper_dir, question, pages):
+    """Text descriptions of the paper's figures, made once per paper by the author model from the page images."""
+    path = pipeline.repo / "data/cache/figure_descriptions" / (fingerprint([question.markdown, "figures-v1"]) + ".json")
+    require_private(pipeline.repo, [path])
+    if path.exists():
+        return _check_figures(_checkpoint(pipeline.repo, path), pages)["figures"]
+    if not question.images:
+        return []
+    try:
+        value = await pipeline.call(source, question, pipeline.author, "figure-descriptions",
+                                    harness_prompts.FIGURE_DESCRIPTIONS, lambda value: _check_figures(value, pages))
+    except PipelineError:
+        logger.info("Harness figure descriptions unavailable | paper=%s fallback=none", paper_dir.name)
+        return []
+    logger.info("Harness figure descriptions ready | paper=%s figures=%s", paper_dir.name, len(value["figures"]))
+    return _checkpoint(pipeline.repo, path, value)["figures"]
+
+
+def _with_figures(paper, figures):
+    """Adds the figure descriptions to a question packet for a model that cannot read images."""
+    if not figures:
+        return paper
+    text = "\n".join(f"Page {f['page']}: {f['description']}" for f in figures)
+    markdown = paper.markdown + harness_prompts.fill(harness_prompts.FIGURE_SECTION, figures=text)
+    return replace(paper, markdown=markdown, fingerprint=fingerprint([paper.fingerprint, "figures-v1", figures]))
+
+
+def _problem(unit_id):
+    """Problem group = the label up to its first number: Q1c -> Q1, OQ1_a -> OQ1, P2Q4b -> P2, 1.1b -> 1."""
+    match = re.match(r"\D*\d+", unit_id)
+    return match.group(0) if match else None
+
+
+def _with_problem_pages(mapping, ordered_ids):
+    if mapping is None:
+        return None
+    earlier, seen = {}, {}
+    for unit_id in ordered_ids:
+        problem = _problem(unit_id)
+        if problem is not None:
+            earlier[unit_id] = list(seen.setdefault(problem, []))
+            seen[problem].append(unit_id)
+    return {**mapping, "questions": [
+        {**unit, "depends_on": list(dict.fromkeys([*unit["depends_on"], *earlier.get(unit["id"], [])]))}
+        for unit in mapping["questions"]]}
 
 
 def _unit_paper(prepared, question, mapping, unit_id):
@@ -209,8 +326,20 @@ class _Calls:
                 return record
         return record
 
+    async def _complete(self, role, prompt):
+        """One more attempt when the reply came back empty or cut off, asking for a shorter answer."""
+        record = await self._request(role, prompt)
+        if record["error_category"] != "incomplete_answer":
+            return record
+        logger.info("Harness incomplete answer retried | model=%s role=%s", self.model, role)
+        retry = await self._request(role + "-retry", prompt + harness_prompts.RETRY_INCOMPLETE)
+        if retry["status"] == "success" or len(retry["answer_markdown"] or "") > len(record["answer_markdown"] or ""):
+            self.adaptations.append("incomplete_answer_retried")
+            return retry
+        return record
+
     async def text(self, prompt, step):
-        record = await self._request(f"{self.variant.name}:{step}", prompt)
+        record = await self._complete(f"{self.variant.name}:{step}", prompt)
         return {"status": record["status"], "text": record["answer_markdown"], "error_category": record["error_category"]}
 
     async def final(self, prompt, step):
@@ -221,7 +350,7 @@ class _Calls:
         for attempt in range(attempts):
             request = prompt + (f"\nSchema correction attempt {attempt + 1}: {feedback} "
                                 "Return a complete valid response to the original contract." if attempt else "")
-            record = await self._request(f"{self.variant.name}:{step}", request)
+            record = await self._complete(f"{self.variant.name}:{step}", request)
             text = record["answer_markdown"] or text
             if record["status"] != "success":
                 return {"answer": None, "error_category": record["error_category"] or record["status"], "text": text}
@@ -285,6 +414,21 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     ids = {q["id"] for q in guide["questions"]}
     mapping = await _question_map(pipeline, source, paper_dir, prepared, question, ids)
     unit_papers = {qid: _unit_paper(prepared, question, mapping, qid) for qid in ids}
+    # A label that is the start of another label (Q1 beside Q1a) is easily mapped to the
+    # wrong pages, so its solver reads the whole paper. Retrieval keeps the mapped unit.
+    # A later part of a problem (Q1c) often needs the problem text, tables and earlier parts
+    # that are printed on previous pages, so its solver also reads the pages of the earlier
+    # parts of the same problem. The whole-paper baseline sees these pages as well.
+    problem_mapping = _with_problem_pages(mapping, [unit["id"] for unit in guide["questions"]])
+    # A short paper is given whole to every question, like the whole-paper baseline: other
+    # pages often hold shared context or hints, and page-map mistakes then cannot hide a question.
+    whole = len(prepared["page_texts"]["questions"]) <= FULL_PAPER_PAGES
+    solver_papers = {qid: question if whole or _ambiguous_label(qid, ids)
+                     else _unit_paper(prepared, question, problem_mapping, qid) for qid in ids}
+    labels = [[unit["id"], unit["type"]] for unit in guide["questions"]]
+    locators = await _question_locators(pipeline, source, paper_dir, question, guide["questions"])
+    figures = await _figure_descriptions(pipeline, source, paper_dir, question, len(prepared["page_texts"]["questions"]))
+    text_papers = {qid: _with_figures(paper, figures) for qid, paper in solver_papers.items()}
     preparing = [module for module in modules if callable(getattr(module, "prepare", None))]
     if preparing:
         try:
@@ -308,9 +452,12 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     for unit in guide["questions"]:
         for model in pipeline.models:
             job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "course": prepared["course"],
-                   "question_ids": sorted(ids), "question_fingerprint": unit_papers[unit["id"]].fingerprint}
+                   "question_ids": sorted(ids), "question_fingerprint": unit_papers[unit["id"]].fingerprint,
+                   "labels": labels, "locator": locators.get(unit["id"], "")}
+            # Models that read images see the figures themselves; the others get their descriptions.
+            sees_images = get_model(model).MODEL.vision is True
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
-                unit_papers[unit["id"]], modules=modules, job=job, searcher=searcher)
+                (solver_papers if sees_images else text_papers)[unit["id"]], modules=modules, job=job, searcher=searcher)
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))
