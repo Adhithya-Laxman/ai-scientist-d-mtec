@@ -195,6 +195,42 @@ INVALID = {"answer": None, "error_category": "invalid_harness_answer"}
 
 
 class LoopTests(unittest.TestCase):
+    def test_calculator_variables_and_results_survive_solver_rounds(self):
+        for variant in ('harness-v1-nocheck', 'harness-v2-format'):
+            with self.subTest(variant=variant):
+                calls = FakeCalls(['```calc\na = 2 * 3\n```',
+                                   '```calc\nb = a + 1\n```',
+                                   'Final answer: 7'], [answer(final='7', worked='6 + 1 = 7')])
+                result = run(calls, variant)
+                self.assertIn('b = 7', result['calc_results'][1])
+                self.assertIn('a = 6', calls.prompts[2])
+                self.assertIn('b = 7', calls.prompts[2])
+
+    def test_calculator_state_is_isolated_between_concurrent_questions(self):
+        async def exercise(variant):
+            jobs = [{'model': 'm', 'qid': qid, 'qtype': 'numeric'} for qid in ('Q1', 'Q2')]
+            calls = {'Q1': FakeCalls(['```calc\na = 6\n```', 'Final answer: 6'], [answer(final='6')]),
+                     'Q2': FakeCalls(['```calc\na + 1\n```', 'Final answer: unknown'], [answer(final='unknown')])}
+            return await run_jobs(jobs, lambda job: calls[job['qid']], VARIANTS[variant])
+        for variant in ('harness-v1-nocheck', 'harness-v2-format'):
+            with self.subTest(variant=variant):
+                rows = asyncio.run(exercise(variant))
+                self.assertIn('a = 6', rows[0]['calc_results'][0])
+                self.assertIn("unknown name 'a'", rows[1]['calc_results'][0])
+
+    def test_combined_keeps_calculations_and_both_web_rounds(self):
+        class Calls(FakeCalls):
+            async def search(self, queries):
+                return 'Source alpha' if queries == ['alpha'] else 'Source beta'
+        calls = Calls(['```calc\na = 6\n```\n```search\nalpha\n```',
+                       '```calc\nb = a + 1\n```\n```search\nbeta\n```',
+                       'Final answer: 7'], [answer(final='7')])
+        row = run(calls, 'harness-web-nocheck')
+        self.assertEqual((row['calc_rounds'], row['search_rounds']), (2, 2))
+        self.assertIn('b = 7', row['calc_results'][1])
+        for evidence in ('a = 6', 'b = 7', 'Source alpha', 'Source beta'):
+            self.assertIn(evidence, calls.prompts[2])
+
     def test_clean_answer_needs_no_revision(self):
         calls = FakeCalls(["6 * 7 = 42\nFinal answer: 42"], [answer(final="42", worked="6 * 7 = 42")])
         result = run(calls)

@@ -136,7 +136,7 @@ def compare(directory, parent_rows, rows, variant):
 
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
                       models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None,
-                      on_api_complete=None):
+                      on_api_complete=None, harness_c3=False):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -144,6 +144,8 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     if variant_name not in VARIANTS:
         raise PipelineError("Unknown harness variant.")
     variant = VARIANTS[variant_name]
+    if harness_c3:
+        variant = replace(variant, name=variant.name + "-c3", c3=True)
     modules = load_modules(repo, modules_file)
     descriptors = [module.descriptor for module in modules]
     if modules:

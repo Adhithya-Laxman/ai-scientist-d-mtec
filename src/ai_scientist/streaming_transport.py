@@ -21,7 +21,7 @@ def _merge(target, delta):
                 _merge(calls.setdefault(index, {}), {k:v for k,v in call.items() if k != 'index'})
         elif isinstance(value, dict):
             _merge(target.setdefault(key, {}), value)
-        elif isinstance(value, str) and key != 'role':
+        elif isinstance(value, str) and key not in {'role', 'type'}:
             target[key] = target.get(key, '') + value
         elif key in target and target[key] != value:
             raise ValueError('Conflicting streamed message field')

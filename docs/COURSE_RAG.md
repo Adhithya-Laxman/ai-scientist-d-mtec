@@ -36,6 +36,13 @@ fallback uses the approved Qwen3.8-27B chat adapter to rank candidate passages.
 If that also fails, fused retrieval ordering is retained. Private evidence
 records contain the actual reranker and fallback labels.
 
+The `reject-zero-reranker-v1` policy removes text passages explicitly scored zero
+by a successful reranker. It records scores and rejected chunk IDs; all rejected
+candidates yield `no_matches` and question-only input. The policy is part of the
+retrieval identity, so older selected-context caches cannot bypass it. Positive
+scores are not calibrated probabilities: stronger thresholds require development
+validation. Unscored image candidates and RRF fallback remain explicitly unverified.
+
 ## Preprocessing and reuse
 
 The one-paper wrapper derives the course from the selected baseline paper. It

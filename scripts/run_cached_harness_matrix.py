@@ -148,7 +148,7 @@ async def run(args):
         async with Execution(keys[0],api_keys=keys[1:],options=RunOptions(**settings),rate_limit_dir=repo/'data/rag/rate_limits') as execution:
             _, states = await execute_matrix(repo,run_id,parents,execution=execution,
                 toolkit=(repo/args.toolkit).resolve(),combinations=combinations,papers=papers,
-                models=['all'],resume=args.resume,recover_from=args.recover_from,
+                models=args.models,resume=args.resume,recover_from=args.recover_from,harness_c3=args.harness_c3,
                 visual_encoder=encoder,qdrant_url=args.qdrant_url,monitor=True)
             terminal.extend(states)
     return 0 if all(s['status']=='complete' for s in terminal) else 2
@@ -164,6 +164,8 @@ def main():
     parser.add_argument('--papers',nargs='+',type=int)
     parser.add_argument('--global-papers',nargs='+',type=int)
     parser.add_argument('--combinations',nargs='+',default=['calc+web+rag','calc','web','rag'])
+    parser.add_argument('--models',nargs='+',default=['all'],help='subset of the frozen parent model cohort')
+    parser.add_argument('--harness-c3',action='store_true',help='use separately recorded C3 literal question targeting')
     parser.add_argument('--api-key-count',type=int,default=1)
     parser.add_argument('--concurrency',type=int,default=30)
     parser.add_argument('--requests-per-minute-per-user',type=float,default=15)

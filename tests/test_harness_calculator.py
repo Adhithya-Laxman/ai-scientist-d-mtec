@@ -69,6 +69,11 @@ class CalculatorTests(unittest.TestCase):
         self.assertIn("block 2: error", text)
         self.assertIn("x = 4", text)
 
+    def test_incompatible_comparison_is_a_tool_error_and_later_blocks_continue(self):
+        text = run_blocks(["[1, 2] < 0", "2 + 3"])
+        self.assertIn("block 1: error", text)
+        self.assertIn("2 + 3 = 5", text)
+
     def test_blocks_are_extracted_only_from_calc_fences(self):
         reply = "Work:\n```calc\na = 2 * 3\n```\nnot this:\n```python\nimport os\n```\n```calc\nb = a + 1\n```"
         self.assertEqual(extract_blocks(reply), ["a = 2 * 3", "b = a + 1"])

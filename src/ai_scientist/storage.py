@@ -38,6 +38,8 @@ def require_private(repo: Path, paths) -> None:
 
 
 def write_json(path: Path, value) -> None:
+    from .image_store import compact
+    value = compact(path, value)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -54,4 +56,5 @@ def write_json(path: Path, value) -> None:
 
 
 def read_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    from .image_store import hydrate
+    return hydrate(path, json.loads(path.read_text(encoding="utf-8")))

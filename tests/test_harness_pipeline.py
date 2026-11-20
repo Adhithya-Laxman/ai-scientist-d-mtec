@@ -184,6 +184,65 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                                      execution=execution, toolkit=self.toolkit,
                                      input_counter=kwargs.pop("input_counter", lambda *args: 100), **kwargs)
 
+    async def test_c3_is_recorded_separately_and_reuses_literal_preparation(self):
+        self.pdf("questions", "paper.pdf", "Q1. Select the correct blue token after the invented sequence. "
+                 "Q2. Explain the red token sequence using your own invented words.")
+        await self.baseline()
+        def handler(request):
+            if request.method == "POST" and "[TASK:question-locator]" in request.content.decode():
+                self.roles.append("TASK:question-locator")
+                locators = {"questions": [
+                    {"id": "Q1", "quote": "Select the correct blue token after the invented sequence."},
+                    {"id": "Q2", "quote": "Explain the red token sequence using your own invented words."}]}
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(locators)},
+                    "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+            return self.handler(request)
+        directory, states, _ = await self.harness(run_id="c3", first=1, harness_c3=True, handler=handler)
+        self.assertEqual({s["status"] for s in states.values()}, {"complete"})
+        self.assertEqual(json.loads((directory / "config.json").read_text())["harness"], "harness-v1-c3")
+        self.assertTrue(any("Q1 (single_mcq); Q2 (text)" in text for text in self.harness_texts))
+        self.assertTrue(any("target starts with these literal question words" in text for text in self.harness_texts))
+        self.assertTrue(any('"final_answer":"Your complete answer in words"' in text for text in self.harness_texts))
+        self.assertFalse(any("REFERENCE_SECRET" in text for text in self.harness_texts))
+        count = self.roles.count("TASK:question-locator")
+        self.assertEqual(count, 1)
+        await self.harness(run_id="c3-again", first=1, harness_c3=True, handler=handler)
+        self.assertEqual(self.roles.count("TASK:question-locator"), count)
+        async with self.execution() as execution:
+            with self.assertRaisesRegex(PipelineError, "Resume"):
+                await run_harness(self.repo, "c3", "base", "harness-v1", execution=execution,
+                    toolkit=self.toolkit, first=1, resume=True, input_counter=lambda *args: 100)
+
+    async def test_c3_matrix_caches_exhausted_preparation_and_rejects_mixed_recovery(self):
+        from ai_scientist_harness.matrix import execute_matrix
+        await self.baseline()
+        def handler(request):
+            if request.method == "POST" and "[TASK:question-locator]" in request.content.decode():
+                self.roles.append("TASK:question-locator")
+                return httpx.Response(200, json={"choices": [{"message": {"content": '{"questions":[]}'},
+                    "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
+            return self.handler(request)
+        options = dict(toolkit=self.toolkit, papers=[1], combinations=["calc", "none"],
+                       models=["qwen3.8-27b"], input_counter=lambda *args: 100)
+        async with self.execution(handler) as execution:
+            directory, states = await execute_matrix(self.repo, "matrix-c3", ["base"], execution=execution,
+                harness_c3=True, **options)
+            self.assertEqual([s["status"] for s in states], ["complete", "complete"])
+            self.assertEqual(json.loads((directory / "config.json").read_text())["question_context"], "c3-literal-v2")
+            for state in states:
+                config = json.loads((self.repo / "results/pipelines" / state["run_id"] / "config.json").read_text())
+                self.assertTrue(config["harness"].endswith("-c3"))
+            self.assertEqual(self.roles.count("TASK:question-locator"), 3)
+            await execute_matrix(self.repo, "matrix-c3-again", ["base"], execution=execution, harness_c3=True, **options)
+            before = len(self.roles)
+            self.assertEqual(self.roles.count("TASK:question-locator"), 3)
+            with self.assertRaisesRegex(PipelineError, "Resume"):
+                await execute_matrix(self.repo, "matrix-c3", ["base"], execution=execution, resume=True, **options)
+            with self.assertRaisesRegex(PipelineError, "unchanged"):
+                await execute_matrix(self.repo, "legacy-recovery", ["base"], execution=execution,
+                    recover_from="matrix-c3", **options)
+            self.assertEqual(len(self.roles), before)
+
     def scores(self, directory, name="scores.csv"):
         with (directory / name).open(newline="") as stream:
             return list(csv.DictReader(stream))

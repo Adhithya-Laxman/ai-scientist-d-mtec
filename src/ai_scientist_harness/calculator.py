@@ -12,6 +12,8 @@ import math
 import operator
 import re
 
+from .scientific_calculator import FUNCTIONS as SCIENTIFIC_FUNCTIONS
+
 MAX_SOURCE = 4000
 MAX_STATEMENTS = 200
 MAX_STEPS = 50_000
@@ -89,6 +91,7 @@ def _range(*args):
 
 
 FUNCTIONS = {
+    **SCIENTIFIC_FUNCTIONS,
     "abs": abs, "round": round, "min": min, "max": max, "len": len,
     "sum": lambda values, start=0: sum(_numbers(values), start),
     "range": _range, "enumerate": lambda values, start=0: list(enumerate(values, int(start))),
@@ -108,7 +111,7 @@ COMPARE = {ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.G
 
 class _Interpreter:
     def __init__(self, variables):
-        self.variables, self.steps = variables, 0
+        self.variables, self.steps, self.scientific_calls = variables, 0, 0
 
     def tick(self):
         self.steps += 1
@@ -156,6 +159,10 @@ class _Interpreter:
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in FUNCTIONS or node.keywords:
                 raise CalculatorError("only the listed functions (positional arguments) are allowed")
+            if node.func.id in SCIENTIFIC_FUNCTIONS:
+                self.scientific_calls += 1
+                if self.scientific_calls > 8:
+                    raise CalculatorError("at most eight scientific operations per calc block")
             arguments = [self.value(argument, scope) for argument in node.args]
             try:
                 result = FUNCTIONS[node.func.id](*arguments)
@@ -223,7 +230,7 @@ def evaluate(source, variables=None):
                 report.append((ast.unparse(statement.value), interpreter.value(statement.value)))
             else:
                 raise CalculatorError(f"{type(statement).__name__} is not allowed")
-    except (ArithmeticError, RecursionError) as error:
+    except (ArithmeticError, RecursionError, TypeError) as error:
         raise CalculatorError(type(error).__name__) from None
     return report
 
@@ -241,9 +248,10 @@ def extract_blocks(text):
     return [block.strip() for block in BLOCK.findall(text or "")]
 
 
-def run_blocks(blocks):
+def run_blocks(blocks, variables=None):
     """Evaluate blocks with shared variables; errors are reported, never raised."""
-    variables, lines = {}, []
+    variables = {} if variables is None else variables
+    lines = []
     for number, block in enumerate(blocks[:MAX_BLOCKS], 1):
         try:
             for label, value in evaluate(block, variables):

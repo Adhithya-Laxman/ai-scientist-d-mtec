@@ -1,5 +1,7 @@
 """Invented completions only; no real documents, credentials or HTTP traffic."""
 import asyncio
+import gzip
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +12,7 @@ import httpx
 
 from ai_scientist.runner import Execution, RunOptions, _answer, run_prepared
 from ai_scientist.documents import PreparedPaper
+from ai_scientist.results import RunStore
 from ai_scientist.storage import file_hash
 from ai_scientist.streaming_transport import SSEChatTransport, completion_from_sse
 
@@ -19,6 +22,29 @@ def events(*chunks, done=True):
 
 
 class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_partial_stream_keeps_exact_evidence_and_spent_attempt_on_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',folder],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            job='a'*64;body=b'data: synthetic partial token\n\n'*1000
+            store=RunStore(repo,'partial-wire',{})
+            try:
+                store.event(dict(event='request_started',job_id=job,attempt=1))
+                store.save_attempt(job,1,dict(wire_response_body=body,transport_error='ReadTimeout'))
+            finally:store.close()
+            resumed=RunStore(repo,'partial-wire',{},resume=True)
+            try:
+                self.assertEqual(resumed.started[job],1)
+                self.assertFalse(resumed.records)
+                wire=resumed.directory/'attempts'/job/'1.stream.sse.gz'
+                self.assertEqual(gzip.decompress(wire.read_bytes()),body)
+                self.assertLess(wire.stat().st_size,len(body)//10)
+                meta=json.loads(wire.with_name('1.metadata.json').read_text())
+                self.assertEqual(meta['transport_error'],'ReadTimeout')
+                self.assertEqual(meta['wire_response_sha256'],hashlib.sha256(body).hexdigest())
+                self.assertEqual(meta['wire_response_stored_sha256'],file_hash(wire))
+            finally:resumed.close()
+
     async def test_real_http_read_timeout_uses_chunk_progress_without_increasing_timeout(self):
         async def serve(reader,writer):
             try:
@@ -59,8 +85,13 @@ class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
                 directory=await run_prepared([(source,paper)],['qwen3-8b'],repo=repo,run_id='synthetic-stream',execution=execution,
                     deployment_limits={'qwen3-8b':{'verified':True,'context_tokens':32768,'max_output_tokens':24000,'source':'synthetic'}},input_counter=lambda *args:10)
             metadata=next((directory/'attempts').glob('*/*.metadata.json'));d=json.loads(metadata.read_text())
-            wire=metadata.with_name(metadata.name.replace('.metadata.json','.stream.sse'))
-            self.assertEqual(wire.read_bytes(),body);self.assertEqual(d['wire_response_sha256'],file_hash(wire))
+            wire=metadata.with_name(metadata.name.replace('.metadata.json','.stream.sse.gz'))
+            self.assertEqual(gzip.decompress(wire.read_bytes()),body)
+            self.assertEqual(d['wire_response_sha256'],hashlib.sha256(body).hexdigest())
+            self.assertEqual(d['wire_response_stored_sha256'],file_hash(wire))
+            self.assertEqual(d['wire_response_compression'],'gzip')
+            self.assertFalse(wire.with_suffix('').exists())
+            self.assertLess(wire.stat().st_size,len(body))
             self.assertTrue(d['transport_trace']['stream_received'])
             self.assertEqual(json.loads(next((directory/'jobs').glob('*.json')).read_text())['answer_markdown'],'Four.')
             self.assertEqual(json.loads((directory/'config.json').read_text())['transport']['mode'],'sse-chat-v1')
@@ -115,6 +146,17 @@ class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StreamAssemblyTests(unittest.TestCase):
+    def test_repeated_tool_type_is_stable_while_name_and_arguments_are_fragments(self):
+        def body(second_type):
+            return events({'choices':[{'index':0,'delta':{'tool_calls':[{'index':0,'type':'function',
+                'function':{'name':'ad','arguments':'{"x":'}}]},'finish_reason':None}]},
+                {'choices':[{'index':0,'delta':{'tool_calls':[{'index':0,'type':second_type,
+                'function':{'name':'d','arguments':'4}'}}]},'finish_reason':'tool_calls'}]})
+        call=completion_from_sse(body('function'))['choices'][0]['message']['tool_calls'][0]
+        self.assertEqual(call,{'type':'function','function':{'name':'add','arguments':'{"x":4}'}})
+        with self.assertRaisesRegex(ValueError,'Conflicting streamed message field'):
+            completion_from_sse(body('custom'))
+
     def test_tool_fragments_unicode_usage_and_finish_reason_preserved(self):
         body=events({'id':'synthetic','choices':[{'index':0,'delta':{'role':'assistant','content':'é',
             'tool_calls':[{'index':0,'id':'call','type':'function','function':{'name':'add','arguments':'{"x":'}}]},'finish_reason':None}]},

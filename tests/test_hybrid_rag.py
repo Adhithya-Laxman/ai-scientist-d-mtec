@@ -61,6 +61,34 @@ class HybridRagTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[:before].count('/v1/embeddings'), self.requests.count('/v1/embeddings'))
         self.assertEqual(first["embedding_model"], "RCP-AIaaS/Qwen/Qwen3-Embedding-8B")
 
+    async def test_existing_index_survives_transient_local_health_failure_without_reembedding(self):
+        from ai_scientist_harness.hybrid_rag import prepare_index
+        async with Execution('invented', transport=httpx.MockTransport(self.handler)) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(self.handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            before=self.index.read_bytes();remote_before=len([p for p in self.requests if p.endswith('/embeddings')])
+            checks=[]
+            def recovering(request):
+                checks.append(request.url.path)
+                if len(checks)<3:raise httpx.ReadTimeout('synthetic outage',request=request)
+                return self.handler(request)
+            async with httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(recovering)) as recovering_vectors:
+                await prepare_index(self.repo, self.sources, self.index, execution, vectors=recovering_vectors)
+            self.assertEqual(len(checks),3)
+            self.assertEqual(self.index.read_bytes(),before)
+            self.assertEqual(len([p for p in self.requests if p.endswith('/embeddings')]),remote_before)
+            for status,expected_attempts in [(503,3),(403,1)]:
+                failed_checks=[]
+                def unavailable(request):
+                    failed_checks.append(request.url.path)
+                    return httpx.Response(status)
+                async with httpx.AsyncClient(base_url='http://qdrant:6333',transport=httpx.MockTransport(unavailable)) as failed_vectors:
+                    with self.assertRaisesRegex(Exception,f'qdrant_health_http_{status}'):
+                        await prepare_index(self.repo,self.sources,self.index,execution,vectors=failed_vectors)
+                self.assertEqual(len(failed_checks),expected_attempts)
+                self.assertEqual(self.index.read_bytes(),before)
+                self.assertEqual(len([p for p in self.requests if p.endswith('/embeddings')]),remote_before)
+
     async def test_course_preparation_embeds_all_pending_chunks_in_one_request(self):
         from ai_scientist_harness.hybrid_rag import prepare_index
 
@@ -319,6 +347,77 @@ class HybridRagTests(unittest.IsolatedAsyncioTestCase):
             _, trace = module.apply({**job, "model": "qwen3-8b"}, paper)
         self.assertEqual(trace["reranker_actual_model"], "SwissAI-Research/Qwen/Qwen3.8-27B")
         self.assertIn("specialized_reranker_unavailable_chat_fallback", trace["adaptations"])
+
+    async def test_zero_relevance_passages_are_not_injected(self):
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index
+
+        def handler(request):
+            if request.url.path.endswith('/rerank'):
+                return httpx.Response(200, json={'results': [{'index': 0, 'relevance_score': 0.0}]})
+            return self.handler(request)
+
+        paper = PreparedPaper('invented', 'markdown', 'Explain planetary orbital resonance.', (), 'orbit', ())
+        job = {'course': 'Invented', 'qid': 'Q1', 'paper': paper}
+        async with Execution('invented', transport=httpx.MockTransport(handler), sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            module = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            await module.prepare([job], execution, vectors=vectors)
+            enriched, trace = module.apply({**job, 'model': 'qwen3-8b'}, paper)
+        self.assertEqual(trace['status'], 'no_matches')
+        self.assertEqual(trace['chunk_ids'], [])
+        self.assertNotIn('Depreciation allocates', enriched.markdown)
+        self.assertIn(paper.markdown, enriched.markdown)
+
+    async def test_relevance_filter_keeps_positive_passages(self):
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index
+
+        source = self.repo / 'data/organized/context/Invented/lecture.md'
+        source.write_text(' '.join(f'invented{i}' for i in range(700)))
+        def handler(request):
+            if request.url.path.endswith('/rerank'):
+                documents = json.loads(request.content)['documents']
+                return httpx.Response(200, json={'results': [
+                    {'index': i, 'relevance_score': 0.9 if i == 1 else 0.0} for i in range(len(documents))]})
+            return self.handler(request)
+        paper = PreparedPaper('invented', 'markdown', 'Explain invented1.', (), 'mixed', ())
+        job = {'course': 'Invented', 'qid': 'Q1', 'paper': paper}
+        async with Execution('invented', transport=httpx.MockTransport(handler), sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            module = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            await module.prepare([job], execution, vectors=vectors)
+            _, trace = module.apply({**job, 'model': 'qwen3-8b'}, paper)
+        self.assertEqual(trace['status'], 'matched')
+        self.assertEqual(len(trace['chunk_ids']), 1)
+        self.assertEqual(trace['relevance_scores'][trace['chunk_ids'][0]], 0.9)
+        self.assertGreater(len(trace['rejected_chunk_ids']), 0)
+
+    async def test_legacy_evidence_is_preserved_but_not_reused_for_new_relevance_policy(self):
+        from copy import deepcopy
+        from ai_scientist.storage import fingerprint, file_hash
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, prepare_index, sealed
+
+        def handler(request):
+            if request.url.path.endswith('/rerank'):
+                return httpx.Response(200, json={'results': [{'index': 0, 'relevance_score': 0.0}]})
+            return self.handler(request)
+        paper = PreparedPaper('invented', 'markdown', 'Orbital resonance.', (), 'legacy', ())
+        job = {'course': 'Invented', 'qid': 'Q1', 'paper': paper}
+        async with Execution('invented', transport=httpx.MockTransport(handler), sleep=lambda _: _done()) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            module = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            legacy_descriptor = deepcopy(module.descriptor)
+            legacy_descriptor['config'].pop('relevance_policy', None)
+            identity = fingerprint([legacy_descriptor, ('Invented', 'Q1', paper.fingerprint), paper.markdown])
+            path = self.index.parent / 'evidence' / (identity + '.json')
+            sealed(path, {'identity': identity, 'chunk_ids': [module.chunks[0]['chunk_id']], 'status': 'matched'})
+            before = file_hash(path)
+            await module.prepare([job], execution, vectors=vectors)
+            _, trace = module.apply({**job, 'model': 'qwen3-8b'}, paper)
+        self.assertEqual(trace['chunk_ids'], [])
+        self.assertEqual(file_hash(path), before)
 
     async def test_interrupted_vector_publication_resumes_without_reembedding(self):
         from ai_scientist_harness.hybrid_rag import prepare_index

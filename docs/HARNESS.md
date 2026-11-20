@@ -3,6 +3,9 @@
 Use the [experiment matrix](HARNESS_MATRIX.md) for the integrated calculator,
 web and course-RAG combinations, independent answers, paired reports and resume.
 
+Optional [C3 question targeting](HARNESS_C3.md) uses `--harness-c3` for a new,
+separately recorded configuration; it does not change an active frozen run.
+
 Optional [course RAG](COURSE_RAG.md) adds the independently identified
 `course-rag-v2` hybrid module (or legacy BM25 `course-rag-v1`) through
 `--modules-file`. The v2 wrapper prepares matching-course materials and frozen
@@ -61,6 +64,17 @@ better/same/worse counts), `comparison.csv` (one row per paper and model),
 - **calculate**: the model writes ```` ```calc ```` blocks; `calculator.py` evaluates them
   (arithmetic, lists, comprehensions, `npv`, `irr`, annuity helpers). It walks the
   syntax tree itself and never uses `eval`/`exec`. At most 3 rounds per question.
+  Variables persist across rounds within one question and are isolated between
+  questions. Continuation prompts retain all bounded calculator and Web results.
+  The scientific calculator additionally supports `poly_roots`, `poly_diff`,
+  `poly_integral`, `linear_solve`, `normal_cdf` and `normal_ppf` using positional
+  numeric arguments. Polynomial coefficients are highest degree first (degree
+  at most 8); square systems are at most 8 by 8. Scientific calls run in a
+  separate process with an 8-second wall timeout, 4-second CPU limit and 512 MiB
+  address-space limit, with at most eight scientific calls per block. Results
+  are numerical approximations; feasibility and statistical assumptions still
+  require reasoning. SymPy is pinned in the `harness` extra. No arbitrary Python
+  or symbolic string parsing is exposed to the model.
 - **web search**: the model writes ```` ```search ```` blocks; `web_search.py` performs DuckDuckGo
   searches (HTML/Lite without API keys), returning titles, URLs, publication/retrieval
   dates, and relevant passages. Queries are cached deterministically by query fingerprint under
@@ -177,6 +191,12 @@ global limit of 10 (max 15) request starts per minute expect many hours. Start w
 - Every model call is a normal `run_prepared` run with a deterministic ID through
   the shared `Execution`: rate limit, concurrency, budgets, retries, raw responses
   and resume behave exactly as in the pipeline.
+- New raw wire traces use lossless `.stream.sse.gz` storage. Attempt metadata
+  records `wire_response_compression`, the original-byte `wire_response_sha256`
+  and compressed-file `wire_response_stored_sha256`; incomplete streams retain
+  the same evidence and spent attempts. Historical traces and frozen runtimes
+  retain their original format. Request images already use verified SHA-256
+  references to one compressed local object per unique image.
 - Solver prompts contain question pages and, when selected, permitted course
   excerpts/pages; never grading references, rubric rules or marks.
 - LangSmith/LangChain tracing would upload exam content, so the run refuses to start
@@ -186,3 +206,17 @@ Tests: `tests/test_harness_calculator.py` and `tests/test_harness_pipeline.py`
 (baseline run, then harness run, grading and comparison, with mocked HTTP and
 invented papers). The latter uses `../command_line_scoring` when present, otherwise
 a minimal offline stand-in for the two toolkit entry points, and needs local Chrome.
+
+Retrieval preparation failures block unsolved RAG/Combined cells explicitly as
+`retrieval_blocked`; they are not missing-corpus conditions, graded zeros, or
+solver failures. Pre-seeded checkpoints are reconciled before queue admission.
+Calculator can continue, and a saved solver answer can still be graded without
+retrieving again. The overall run reports `blocked` if preparation prevents
+completion. Local collection health checks retry transient failures at most three
+times and retain a content-free transport/status category on exhaustion.
+
+An explicitly authorized executor repair may retain `execution_namespace` in a
+new manifest so compatible successful intermediate calls keep their identities.
+The repair must copy checkpoints, preserve terminal outcomes and references, and
+retain spent attempts when moving an unfinished request to a new identity; this
+field does not authorize resetting request budgets or replaying graded answers.

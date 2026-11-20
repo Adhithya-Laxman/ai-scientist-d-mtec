@@ -13,6 +13,7 @@ so all transport, budgets, retries and persistence stay in the shared runner.
 """
 
 from dataclasses import dataclass, replace
+import asyncio
 import operator
 import re
 from typing import Annotated, TypedDict
@@ -45,6 +46,7 @@ class Variant:
     max_revisions: int = 0
     extra_tools: tuple = ()  # REGISTRY names, e.g. the teammates' web and RAG tools
     websearch: bool = False
+    c3: bool = False
 
     @property
     def direct(self):
@@ -82,6 +84,7 @@ class _UnitState(TypedDict, total=False):
     last_status: str
     calc_rounds: int
     calc_results: list
+    calc_variables: dict
     search_rounds: int
     search_results: list
     answer: dict
@@ -108,7 +111,8 @@ def _unit_graph(calls, variant, prepare_modules=False):
 
     async def direct(state):
         job = state["job"]
-        result = await calls.final(prompts.fill(prompts.DIRECT, qid=job["qid"], qtype=job["qtype"]), "direct")
+        result = await calls.final(prompts.fill(prompts.DIRECT, qid=job["qid"], qtype=job["qtype"],
+                                  c3=variant.c3, outline=prompts.outline(job)), "direct")
         return {"answer": result["answer"], "error_category": result["error_category"],
                 "steps": [{"step": "direct", "error_category": result["error_category"]}]}
 
@@ -124,17 +128,18 @@ def _unit_graph(calls, variant, prepare_modules=False):
         if variant.calculator and calc_rounds < MAX_CALC_ROUNDS:
             tools.append(prompts.CALCULATOR)
 
-        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"], tools="".join(tools))
+        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"], tools="".join(tools),
+                              c3=variant.c3, outline=prompts.outline(job))
         if total_rounds:
             sections = []
             calc_res = state.get("calc_results", [])
             if calc_res:
                 sections.append("Exact calculator results for the calc blocks in that draft:\n<<<RESULTS\n"
-                                + calc_res[-1] + "\nRESULTS>>>")
+                                + "\n\n".join(calc_res) + "\nRESULTS>>>")
             search_res = state.get("search_results", [])
             if search_res:
                 sections.append("Relevant web search results for the search blocks in that draft:\n<<<SEARCH_RESULTS\n"
-                                + search_res[-1] + "\nSEARCH_RESULTS>>>")
+                                + "\n\n".join(search_res) + "\nSEARCH_RESULTS>>>")
 
             can_calc = variant.calculator and calc_rounds < MAX_CALC_ROUNDS
             can_search = variant.websearch and search_rounds < MAX_SEARCH_ROUNDS
@@ -176,12 +181,14 @@ def _unit_graph(calls, variant, prepare_modules=False):
         return "finalize"
 
     def calculate(state):
+        variables = dict(state.get('calc_variables', {}))
         return {"calc_rounds": state.get("calc_rounds", 0) + 1,
-                "calc_results": [*state.get("calc_results", []), run_calc_blocks(extract_calc_blocks(state["draft"]))]}
+                "calc_variables": variables,
+                "calc_results": [*state.get("calc_results", []), run_calc_blocks(extract_calc_blocks(state["draft"]), variables)]}
 
     async def search(state):
         queries = extract_search_blocks(state["draft"])
-        calculated = (calculate(state) if variant.calculator
+        calculated = (await asyncio.to_thread(calculate, state) if variant.calculator
                       and state.get('calc_rounds', 0) < MAX_CALC_ROUNDS
                       and extract_calc_blocks(state['draft']) else {})
         results_text = await calls.search(queries)
@@ -196,6 +203,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
         calc_note = " (the calculator results below are exact)" if calc_res else ""
         search_note = " (cite relevant web sources with URL and date)" if search_res else ""
         prompt = prompts.fill(template, qid=job["qid"], qtype=job["qtype"],
+                              c3=variant.c3, outline=prompts.outline(job) if variant.c3 else "",
                               calc_note=calc_note,
                               search_note=search_note,
                               draft=state["draft"],
@@ -215,12 +223,13 @@ def _unit_graph(calls, variant, prepare_modules=False):
         job, revisions, cycle = state["job"], state.get("revisions", 0), state.get("cycle_rounds", 0)
         usable = variant.tools if _budget_left(state) else []
         prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"],
+                              c3=variant.c3, outline=prompts.outline(job),
                               tools="".join(tool.instructions for tool in usable))
         if revisions and not cycle:
             prompt += prompts.fill(prompts.REVISE, qid=job["qid"], draft=state["draft"],
                                    issues="\n".join("- " + issue.message for issue in state["issues"]))
         elif cycle:
-            prompt += prompts.fill(prompts.TOOL_RESULTS, qid=job["qid"], draft=state["draft"], results=state["calc_results"][-1],
+            prompt += prompts.fill(prompts.TOOL_RESULTS, qid=job["qid"], draft=state["draft"], results="\n\n".join(state["calc_results"]),
                                    more=prompts.MORE_CALC if usable else prompts.NO_MORE_CALC)
         prompt += prompts.source_section(state.get("ledger", []))
         step = f"revise-{revisions}-{cycle}" if revisions else f"solve-{cycle}"
@@ -245,8 +254,11 @@ def _unit_graph(calls, variant, prepare_modules=False):
 
     async def act(state):
         ledger = list(state.get("ledger", []))
-        results, problems = await run_requests(requests_in(state["draft"], variant.tools), state["job"], ledger)
+        variables = dict(state.get('calc_variables', {}))
+        results, problems = await run_requests(requests_in(state["draft"], variant.tools),
+            {**state["job"], '_calculator_variables': variables}, ledger)
         return {"calc_rounds": state.get("calc_rounds", 0) + 1, "cycle_rounds": state.get("cycle_rounds", 0) + 1,
+                "calc_variables": variables,
                 "calc_results": [*state.get("calc_results", []), results], "ledger": ledger,
                 "tool_problems": [*state.get("tool_problems", []), *problems]}
 
@@ -254,6 +266,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
         job, results = state["job"], state.get("calc_results", [])
         template = prompts.CHECK if variant.check else prompts.FORMAT
         prompt = prompts.fill(template, qid=job["qid"], qtype=job["qtype"],
+                              c3=variant.c3, outline=prompts.outline(job) if variant.c3 else "",
                               calc_note=" (the calculator results below are exact)" if results else "", draft=state["draft"],
                               calc_section=prompts.calc_section(results) + prompts.source_section(state.get("ledger", [])))
         step = ("check" if variant.check else "format") + (f"-{state['revisions']}" if state.get("revisions") else "")
@@ -265,6 +278,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
         if answer is None and variant.check and category in MODEL_FAILURES and reviewed:
             # The review came back as prose: transfer it into the contract once.
             prompt = prompts.fill(prompts.FORMAT, qid=job["qid"], qtype=job["qtype"], draft=reviewed,
+                                  c3=variant.c3, outline=prompts.outline(job) if variant.c3 else "",
                                   calc_section=prompts.calc_section(results) + prompts.source_section(state.get("ledger", [])))
             retry = await calls.final(prompt, step + "-transfer")
             answer, category = retry["answer"], retry["error_category"]

@@ -167,14 +167,20 @@ async def qdrant(client, method, path, payload=None):
 async def collection_exists(client, collection):
     if not collection:
         return True
-    try:
-        response = await client.get(f"/collections/{collection}")
-        if response.status_code == 404:
-            return False
-        response.raise_for_status()
-        return True
-    except httpx.HTTPError:
-        raise PipelineError("The local Qdrant health check failed.") from None
+    for attempt in range(3):
+        try:
+            response = await client.get(f"/collections/{collection}")
+            if response.status_code == 404:
+                return False
+            response.raise_for_status()
+            return True
+        except httpx.HTTPError as error:
+            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+            transient = status is None or status in {408, 425, 429, 500, 502, 503, 504}
+            if not transient or attempt == 2:
+                category = f"http_{status}" if status else type(error).__name__
+                raise PipelineError(f"qdrant_health_{category}") from None
+            await asyncio.sleep(.2 * (attempt + 1))
 
 
 async def prepare_index(repo, sources_file, output, execution, *, vectors, excluded_hashes=(), visual_encoder=None,
@@ -322,7 +328,8 @@ class HybridCourseRAG(CourseRAG):
             "index_sha256": file_hash(index), "index_fingerprint": saved["fingerprint"],
             "method": "hybrid_rrf_rerank", "embedding_model": EMBEDDING_MODEL, "reranker_model": RERANKER_MODEL,
             "reranker_fallback_model": get_model("qwen3.8-27b").MODEL.model_id,
-            "reranker_policy": "specialized-then-chat-v1", "top_k": self.limit, "max_context_chars": self.context_limit}}
+            "reranker_policy": "specialized-then-chat-v1", "relevance_policy": "reject-zero-reranker-v1",
+            "top_k": self.limit, "max_context_chars": self.context_limit}}
         self.evidence = {}
         self._rerank_available = None
         self._rerank_lock = asyncio.Lock()
@@ -452,6 +459,7 @@ class HybridCourseRAG(CourseRAG):
             ordered = sorted(fusion, key=lambda c: (-fusion[c], c))[:20]
             text_ordered = [c for c in ordered if chunks[c]["text"].strip()]
             actual_reranker = "none"
+            relevance_scores, rejected = {}, []
             if text_ordered:
                 try:
                     reply, actual_reranker = await self.rerank(query, [chunks[c]["text"] for c in text_ordered], execution)
@@ -461,9 +469,16 @@ class HybridCourseRAG(CourseRAG):
                     indices = [r["index"] for r in results]
                     if (len(indices) != len(text_ordered) or len(set(indices)) != len(indices) or
                             any(type(i) is not int or not 0 <= i < len(text_ordered) for i in indices) or
-                            any(not math.isfinite(r["relevance_score"]) for r in results)):
+                            any(type(r['relevance_score']) not in (int, float) or
+                                not math.isfinite(r['relevance_score']) or not 0 <= r['relevance_score'] <= 1
+                                for r in results)):
                         raise ValueError
-                    reranked = iter([text_ordered[r["index"]] for r in sorted(results, key=lambda r: -r["relevance_score"])])
+                    relevance_scores = {text_ordered[r['index']]: r['relevance_score'] for r in results}
+                    # Only reject explicit irrelevance; a stronger cutoff needs development calibration.
+                    rejected = [c for c in text_ordered if relevance_scores[c] == 0]
+                    ordered = [c for c in ordered if c not in rejected]
+                    reranked = iter([text_ordered[r["index"]] for r in sorted(results, key=lambda r: -r["relevance_score"])
+                                     if r['relevance_score'] > 0])
                     ordered = [next(reranked, c) if c in text_ordered else c for c in ordered]
                 except (PipelineError, ValueError, KeyError, TypeError):
                     adaptations.append("reranker_failed_rrf_fallback")
@@ -482,6 +497,8 @@ class HybridCourseRAG(CourseRAG):
                                  for c in selected], "adaptations": adaptations,
                      "visual_retrieval": visual_status, "visual_query_mode": "text_to_image",
                      "reranker_actual_model": actual_reranker,
+                     "relevance_scores": relevance_scores, "rejected_chunk_ids": rejected,
+                     "unscored_chunk_ids": [c for c in selected if c not in relevance_scores],
                      "context_chars": used, "elapsed_seconds": perf_counter() - started}
             self.evidence[key] = sealed(path, value)
             logger.info("Question retrieval prepared | question=%s chunks=%s fallbacks=%s", fingerprint(job["qid"])[:12],

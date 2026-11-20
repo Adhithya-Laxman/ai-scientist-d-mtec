@@ -151,6 +151,22 @@ class Pipeline:
         self.author, self.judge, self.schema_attempts = author, judge, schema_attempts
         self._call_locks = {}
 
+    def request_id(self, original):
+        mapped = getattr(self.execution, 'technical_recovery_runs', {}).get(original)
+        if mapped:
+            return mapped
+        version = getattr(self.execution, 'technical_recovery_pipelines', {}).get(self.directory.name)
+        if not version:
+            return original
+        jobs = list((self.repo/'results'/original/'jobs').glob('*.json'))
+        if jobs and all(read_json(path)['status'] == 'success' for path in jobs):
+            return original
+        replacement = 'pipe-'+fingerprint([version, original])
+        write_json(self.directory/'technical-request-ids'/(original+'.json'),
+                   dict(original=original, replacement=replacement, version=version,
+                        old_attempt_budget_reset=False))
+        return replacement
+
     async def call(self, source, paper, model, name, prompt, validator=None):
         feedback = ""
         for attempt in range(self.schema_attempts):

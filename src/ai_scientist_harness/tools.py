@@ -78,7 +78,7 @@ class Calculator:
     instructions = prompts.CALCULATOR
 
     def run(self, requests, job):
-        return ToolOutput(text=run_blocks(requests))
+        return ToolOutput(text=run_blocks(requests, job.get('_calculator_variables')))
 
 
 REGISTRY = {"calculator": Calculator()}

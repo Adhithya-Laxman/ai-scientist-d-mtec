@@ -25,6 +25,7 @@ from ai_scientist.runner import run_prepared
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 
 from .checks import cited_ids, parse_lenient, unanswered
+from . import prompts as harness_prompts
 from .graph import MODEL_FAILURES, run_jobs
 from .web_search import WebSearcher, run_search_blocks
 
@@ -111,9 +112,92 @@ async def _extract_retrieval_queries(pipeline, source, question, ids):
     return {q["id"]: q["query"] for q in validate(_checkpoint(pipeline.repo, path, value))["questions"]}
 
 
-def _unit_paper(prepared, question, mapping, unit_id):
-    if mapping is None:
-        return question
+FULL_PAPER_PAGES = 6
+
+
+def _locate(value, order, paper_text):
+    questions = value.get("questions") if isinstance(value, dict) else None
+    if (not isinstance(questions, list) or len(questions) != len(order) or
+            any(not isinstance(q, dict) or set(q) != {"id", "quote"} or
+                not isinstance(q["id"], str) or not isinstance(q["quote"], str) for q in questions) or
+            {q["id"] for q in questions} != set(order)):
+        raise PipelineError("Locators must quote every question ID exactly once.")
+    quotes = {q["id"]: " ".join(q["quote"].split()) for q in questions}
+    text, position = " ".join(paper_text.split()).casefold(), 0
+    for qid in order:
+        quote = quotes[qid]
+        if not 8 <= len(quote.split()) <= 15 or len(quote) > 200:
+            raise PipelineError("A locator must contain 8 to 15 literal words, at most 200 characters.")
+        found = text.find(quote.casefold(), position)
+        if found < 0:
+            raise PipelineError("The complete locator quote was not found in question order.")
+        position = found + len(quote.casefold())
+    return {"questions": [{"id": qid, "quote": quotes[qid]} for qid in order]}
+
+
+async def _question_locators(pipeline, source, paper_dir, question, labels):
+    prompt = harness_prompts.QUESTION_LOCATOR + json.dumps(labels)
+    key = fingerprint([question.fingerprint, question.markdown, labels, pipeline.author, prompt, "literal-locators-v2"])
+    locks = getattr(pipeline.execution, "_question_locator_locks", None)
+    if locks is None:
+        locks = pipeline.execution._question_locator_locks = {}
+    async with locks.setdefault(key, asyncio.Lock()):
+        path = pipeline.repo / "data/cache/question_locators" / (key + ".json")
+        require_private(pipeline.repo, [path])
+        order = [qid for qid, _ in labels]
+        def validate(value):
+            return _locate(value, order, question.markdown)
+        if path.exists():
+            value = _checkpoint(pipeline.repo, path)
+            return {} if value.get("unavailable") is True else {q["id"]: q["quote"] for q in validate(value)["questions"]}
+        try:
+            value = validate(await pipeline.call(source, question, pipeline.author, "question-locator", prompt, validate))
+        except PipelineError:
+            # Persist the fallback too: parallel cases must not repeatedly spend preparation attempts.
+            _checkpoint(pipeline.repo, path, {"unavailable": True})
+            logger.info("Harness locators unavailable | paper=%s fallback=label_outline_only", paper_dir.name)
+            return {}
+        _checkpoint(pipeline.repo, path, value)
+        return {q["id"]: q["quote"] for q in value["questions"]}
+
+
+def _problem(unit_id):
+    # shortcut: infer sibling context from labels; irregular labels still need explicit map dependencies.
+    match = re.fullmatch(r"(.*\d)(?:[_.]?[A-Za-z]+)?", unit_id)
+    return match[1] if match else None
+
+
+def _solver_papers(prepared, question, mapping, order, locators=None, context=None):
+    locators, context = locators or {}, context if context is not None else {}
+    page_count = len(prepared["page_texts"]["questions"])
+    previous, dependencies = {}, {}
+    for qid in order:
+        group = _problem(qid)
+        dependencies[qid] = list(previous.get(group, ())) if group else []
+        if group:
+            previous.setdefault(group, []).append(qid)
+    expanded = {**mapping, "questions": [
+        {**q, "depends_on": list(dict.fromkeys([*q["depends_on"], *dependencies.get(q["id"], [])]))}
+        for q in mapping["questions"]]} if mapping else None
+    packets = {}
+    for qid in order:
+        policy = ("full_paper_map_unavailable" if mapping is None else
+                  "full_short_paper" if page_count <= FULL_PAPER_PAGES else
+                  "full_ambiguous_label" if any(other != qid and other.startswith(qid) for other in order) else
+                  "expanded_problem_pages")
+        packet = _unit_paper(prepared, question, expanded, qid) if policy == "expanded_problem_pages" else question
+        quote = locators.get(qid, "")
+        if quote and " ".join(quote.split()).casefold() not in " ".join(packet.markdown.split()).casefold():
+            packet, policy = question, "locator_full_paper_fallback"
+        packets[qid] = packet
+        context[qid] = dict(policy=policy, pages=_unit_pages(expanded, qid) if policy == "expanded_problem_pages"
+                            else list(range(1, page_count + 1)), solver_question_fingerprint=packet.fingerprint,
+                            locator_present=bool(quote) and " ".join(quote.split()).casefold() in
+                            " ".join(packet.markdown.split()).casefold())
+    return packets
+
+
+def _unit_pages(mapping, unit_id):
     units = {q["id"]: q for q in mapping["questions"]}
     selected, visited, pending = set(mapping["shared_pages"]), set(), [unit_id]
     while pending:
@@ -122,7 +206,13 @@ def _unit_paper(prepared, question, mapping, unit_id):
             visited.add(current)
             selected.update(units[current]["pages"])
             pending.extend(units[current]["depends_on"])
-    pages = sorted(selected)
+    return sorted(selected)
+
+
+def _unit_paper(prepared, question, mapping, unit_id):
+    if mapping is None:
+        return question
+    pages = _unit_pages(mapping, unit_id)
     markdown = "\n\n---\n\n".join(prepared["page_texts"]["questions"][n - 1] for n in pages)
     images = tuple(question.images[n - 1] for n in pages) if question.images else ()
     data = tuple(question.image_data[n - 1] for n in pages) if question.images else ()
@@ -176,6 +266,7 @@ class _Calls:
             run_id = "pipe-" + fingerprint({"pipeline": self.pipeline.directory.name, "paper": self.paper_dir.name,
                                             "harness": self.variant.name, "role": role, "model": self.model,
                                             "input": paper.fingerprint, "prompt": prompt})[:64]
+            run_id = self.pipeline.request_id(run_id)
             recovery = getattr(self.pipeline, 'recovery', None)
             reused = None
             if recovery:
@@ -285,6 +376,10 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     ids = {q["id"] for q in guide["questions"]}
     mapping = await _question_map(pipeline, source, paper_dir, prepared, question, ids)
     unit_papers = {qid: _unit_paper(prepared, question, mapping, qid) for qid in ids}
+    labels = [[unit["id"], unit["type"]] for unit in guide["questions"]] if variant.c3 else []
+    locators = await _question_locators(pipeline, source, paper_dir, question, labels) if variant.c3 else {}
+    context = {}
+    solver_papers = _solver_papers(prepared, question, mapping, [qid for qid, _ in labels], locators, context) if variant.c3 else unit_papers
     preparing = [module for module in modules if callable(getattr(module, "prepare", None))]
     if preparing:
         try:
@@ -309,8 +404,10 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
         for model in pipeline.models:
             job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "course": prepared["course"],
                    "question_ids": sorted(ids), "question_fingerprint": unit_papers[unit["id"]].fingerprint}
+            if variant.c3:
+                job.update(labels=labels, locator=locators.get(unit["id"], ""), question_context=context[unit["id"]])
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
-                unit_papers[unit["id"]], modules=modules, job=job, searcher=searcher)
+                solver_papers[unit["id"]], modules=modules, job=job, searcher=searcher)
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))
@@ -376,7 +473,8 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context, *,
     run_id=store.run_id
     descriptors=[module.descriptor for module in next(iter(calls.values())).modules]
     final = {"variant": variant.name, "models": {}}
-    trace = {"variant": variant.name, "question_map": "full_paper_context" if full_context else "mapped_pages", "models": {}}
+    trace = {"variant": variant.name, "question_map": "c3_per_question_context" if variant.c3 else
+             "full_paper_context" if full_context else "mapped_pages", "models": {}}
     try:
         for model, items in by_model.items():
             unit_calls = [calls[(model, item["qid"])] for item in items]
@@ -448,6 +546,7 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context, *,
                                        "revisions": item.get("revisions", 0), "issues": item.get("issues", []),
                                        "salvaged": item.get("salvaged", False), "repairs": item.get("repairs", []),
                                        "tool_problems": item.get("tool_problems", []), "counted_unanswered": item["qid"] in unanswered_ids,
+                                       **({"question_context": call.job["question_context"]} if variant.c3 else {}),
                                        **({"modules": call.module_traces} if descriptors else {})}
                                       for item, call in zip(items, unit_calls)]
             if variant.explicit_checks:

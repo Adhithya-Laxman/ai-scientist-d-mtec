@@ -46,7 +46,7 @@ def select_combinations(values):
 async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combinations=None,
                          papers=None, models=None, resume=False, visual_encoder=None, vectors=None,
                          qdrant_url='http://qdrant:6333', web_transport=None, input_counter=None, recover_from=None,
-                         monitor=False):
+                         monitor=False, harness_c3=False):
     """Exhaustive three-feature search; every leaf has independent answers and fixed grading."""
     started_at=datetime.now(timezone.utc).isoformat()
     repo = Path(repo).resolve()
@@ -121,6 +121,8 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
         'missing_context_policy': 'drop-rag-when-other-tools-remain-v1', 'qdrant_url': qdrant_url,
         'sources': source_hashes, 'frozen_preparation': frozen_guides, 'toolkit': toolkit_hashes,
         'course_sources': course_sources, 'visual_encoder': visual_encoder.descriptor if visual_encoder is not None else None}
+    if harness_c3:
+        configuration['question_context'] = 'c3-literal-v2'
     rates = getattr(execution, 'credential_rates', None)
     if rates is not None and rates != [execution.options.requests_per_minute] * execution.credential_count:
         configuration['credential_rates'] = rates
@@ -260,7 +262,7 @@ async def execute_matrix(repo, run_id, from_runs, *, execution, toolkit, combina
                             toolkit=toolkit, papers=[job['number']], models=models,
                             resume=(repo / 'results/pipelines' / child).exists(), modules_file=plan,
                             module_resources=resources, input_counter=input_counter, recover_from=recovery_jobs.get(key),
-                            on_api_complete=lambda: api_complete(key))
+                            on_api_complete=lambda: api_complete(key), harness_c3=harness_c3)
                         outcome = next(iter(status.values()))
                         state = {**job, 'combination': combination, 'run_id': child,
                                  'status': outcome['status'], 'error_category': outcome['error_category'],

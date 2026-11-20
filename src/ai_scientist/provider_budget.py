@@ -64,6 +64,16 @@ def remember(repo, base_url, payload, response_path, *, context=None, output=Non
         _save(path,saved)
 
 
+def context_ceiling(repo, model):
+    """An unknown upstream ceiling needs hash-verified evidence from this deployment."""
+    if model.MODEL.context_tokens:return model.MODEL.context_tokens
+    from .runner import BASE_URL
+    limit=_load(repo,_path(repo,'limits',fingerprint([BASE_URL,model.MODEL.model_id])),
+                {'base_url':BASE_URL,'model':model.MODEL.model_id}) or {}
+    context=limit.get('context')
+    return context if type(context) is int and context>0 else None
+
+
 async def plan(execution, model, payload, repo):
     from .runner import BASE_URL
     from .budgets import BudgetError
@@ -72,8 +82,10 @@ async def plan(execution, model, payload, repo):
     key=fingerprint([BASE_URL,identity(payload)])
     admission=_load(repo,_path(repo,'admissions',key),{'identity':identity(payload),'base_url':BASE_URL}) or {}
     constraints=admission.get('constraints',[])
-    maximum=min(model.MODEL.context_tokens,model.MODEL.published_output_tokens or model.MODEL.context_tokens,
-                limit.get('context',model.MODEL.context_tokens),limit.get('output',model.MODEL.context_tokens),
+    context=context_ceiling(repo,model)
+    if context is None:raise BudgetError('unverified_context_limit')
+    maximum=min(context,model.MODEL.published_output_tokens or context,
+                limit.get('context',context),limit.get('output',context),
                 *(c['remaining'] for c in constraints))
     if maximum<=0:raise BudgetError('context_limit')
     counts={c['input'] for c in constraints}
@@ -81,7 +93,7 @@ async def plan(execution, model, payload, repo):
                 'provider_validated' if constraints else 'provider_enforced',maximum)
     return {'budget_policy':'provider_validated' if constraints else 'provider_enforced',
             'input_tokens':next(iter(counts)) if len(counts)==1 else None,
-            'context_tokens':limit.get('context',model.MODEL.context_tokens),'max_output_tokens':maximum,
+            'context_tokens':limit.get('context',context),'max_output_tokens':maximum,
             'source':'Observed admission constraints for this exact payload and deployment ceilings; published ceilings otherwise.',
             'request_identity':key,'validation_constraints':constraints,
             'evidence':admission.get('proofs',[])+limit.get('proofs',[]),

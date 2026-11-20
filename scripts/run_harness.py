@@ -31,6 +31,7 @@ def main(argv=None):
     parser.add_argument("--list-modules", action="store_true", help="list registered module IDs without reading data")
     parser.add_argument("--modules-file", type=Path, help="ordered module ID/configuration plan inside data/rag")
     parser.add_argument("--strategy", choices=sorted(VARIANTS), default="harness-v1")
+    parser.add_argument("--harness-c3", action="store_true", help="use separately recorded C3 literal question targeting")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--first", type=int, help="the first N papers of the baseline run")
     selection.add_argument("--papers", nargs="+", type=int, help="paper numbers in the baseline run's order, e.g. 1 2 3")
@@ -72,7 +73,8 @@ def main(argv=None):
             async with Execution(keys[0], api_keys=keys[1:], options=RunOptions(**options), rate_limit_dir=limits) as execution:
                 return await run_harness(repo, args.run_id, args.from_run, args.strategy, execution=execution,
                                          toolkit=toolkit, papers=args.papers, first=args.first,
-                                         models=args.models, resume=args.resume, modules_file=args.modules_file, solve_only=args.solve_only)
+                                         models=args.models, resume=args.resume, modules_file=args.modules_file, solve_only=args.solve_only,
+                                         harness_c3=args.harness_c3)
 
         print(f"Harness {args.run_id} ({args.strategy}) on baseline run {args.from_run}; unattended execution starting.", flush=True)
         directory, statuses, summary = asyncio.run(execute())

@@ -3,6 +3,8 @@
 from ai_scientist import PipelineError
 import csv
 import fcntl
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -100,13 +102,19 @@ class RunStore:
         require_private(self.repo, [prefix.with_suffix(".response.json"), prefix.with_suffix(".metadata.json")])
         prefix.parent.mkdir(parents=True, exist_ok=True)
         if 'wire_response_body' in attempt:
-            wire = prefix.with_suffix('.stream.sse')
+            legacy = prefix.with_suffix('.stream.sse')
+            if legacy.exists() or legacy.is_symlink():
+                raise FileExistsError('Raw wire evidence already exists for this attempt.')
+            wire = prefix.with_suffix('.stream.sse.gz')
             require_private(self.repo, [wire])
             with wire.open('xb') as stream:
-                stream.write(attempt['wire_response_body'])
+                stream.write(gzip.compress(attempt['wire_response_body'], compresslevel=1, mtime=0))
                 stream.flush()
                 os.fsync(stream.fileno())
-            attempt = {**attempt, 'wire_response_sha256': file_hash(wire)}
+            attempt = {**attempt,
+                       'wire_response_sha256': hashlib.sha256(attempt['wire_response_body']).hexdigest(),
+                       'wire_response_stored_sha256': file_hash(wire),
+                       'wire_response_compression': 'gzip'}
         if "body" in attempt:
             with prefix.with_suffix(".response.json").open("xb") as stream:
                 stream.write(attempt["body"])

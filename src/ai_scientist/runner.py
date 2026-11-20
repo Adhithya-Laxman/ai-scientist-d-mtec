@@ -206,6 +206,8 @@ class Execution:
 
     async def _budget(self, model, paper, payload, repo, run_id):
         """Use the deployed chat renderer rather than guessing local asset compatibility."""
+        from .provider_budget import context_ceiling
+        fallback_context = context_ceiling(repo, model) if self.options.provider_budget_fallback else None
         identity = fingerprint({"base_url": BASE_URL, "model": model.MODEL.model_id, "payload": payload})
         target = repo / "results" / (run_id + "-preflight") / (identity + ".json")
         require_private(repo, [target])
@@ -217,7 +219,7 @@ class Execution:
         else:
             saved = {"identity": identity, "attempts": []}
             proof = self._tokenizer_capabilities.get(model.MODEL.model_id)
-            if isinstance(proof, dict) and self.options.provider_budget_fallback and model.MODEL.context_tokens:
+            if isinstance(proof, dict) and self.options.provider_budget_fallback and fallback_context:
                 saved['capability_reused_from'] = proof
                 write_json(target, {**saved, 'fingerprint': fingerprint(saved)})
         proof = saved.get('capability_reused_from')
@@ -254,7 +256,7 @@ class Execution:
             last = saved["attempts"][-1]
         if last["status_code"] != 200:
             unavailable = _tokenizer_unavailable(model, last)
-            if self.options.provider_budget_fallback and unavailable and model.MODEL.context_tokens:
+            if self.options.provider_budget_fallback and unavailable and fallback_context:
                 self._tokenizer_capabilities[model.MODEL.model_id] = proof or {
                     'path': str(target.relative_to(repo)), 'sha256': file_hash(target),
                     'base_url': BASE_URL, 'model_id': model.MODEL.model_id}

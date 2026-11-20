@@ -39,6 +39,63 @@ class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(PipelineError):
                     await run_prepared([(repo/'data/paper.pdf',paper)],['apertus-meditronfo'],repo=repo,run_id='second',resume=True,execution=execution)
 
+    async def test_meditron_unsupported_tokenizer_uses_only_observed_deployment_context(self):
+        from ai_scientist.provider_budget import remember
+        from ai_scientist.models.registry import get_model
+        from ai_scientist.runner import BASE_URL
+        model=get_model('meditron3-70b')
+        self.assertIsNone(model.MODEL.context_tokens)
+        calls=[]
+        def api(request):
+            calls.append(request.url.path)
+            if request.url.path.endswith('/tokenize'):return httpx.Response(404)
+            self.assertEqual(json.loads(request.content)['max_tokens'],30000)
+            return httpx.Response(200,json={'choices':[{'message':{'content':'Invented answer'},'finish_reason':'stop'}]})
+        async def sleep(_):await asyncio.sleep(0)
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            source=repo/'results/synthetic-provider-context.json';source.parent.mkdir()
+            source.write_text('Synthetic provider rejects max_tokens above max_model_len=30000')
+            remember(repo,BASE_URL,{'model':model.MODEL.model_id},source,context=30000)
+            async with Execution('invented',options=RunOptions(remote_tokenizer=True,provider_budget_fallback=True),transport=httpx.MockTransport(api),sleep=sleep) as execution:
+                for name in ('first','second'):
+                    paper=PreparedPaper(name,'markdown',name+' invented question',(),name)
+                    directory=await run_prepared([(repo/'data/paper.pdf',paper)],['meditron3-70b'],repo=repo,run_id=name,execution=execution)
+                    record=json.loads(next((directory/'jobs').glob('*.json')).read_text())
+                    self.assertEqual(record['status'],'success',record.get('error_category'))
+            self.assertEqual(calls.count('/v1/tokenize'),1)
+            self.assertEqual(calls.count('/v1/chat/completions'),2)
+            source.write_text('changed context proof')
+            async with Execution('invented') as execution:
+                from ai_scientist.provider_budget import context_ceiling
+                with self.assertRaises(PipelineError):context_ceiling(repo,model)
+
+    async def test_unknown_upstream_context_fails_closed_and_refresh_reuses_observed_cap(self):
+        from ai_scientist.models.registry import get_model
+        from ai_scientist.provider_budget import remember,context_ceiling
+        from ai_scientist_harness.benchmark_refresh import RefreshExecution
+        from ai_scientist.runner import BASE_URL
+        from ai_scientist.budgets import BudgetError
+        model=get_model('meditron3-70b')
+        def api(request):return httpx.Response(503)
+        async def sleep(_):await asyncio.sleep(0)
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            self.assertIsNone(context_ceiling(repo,model))
+            paper=PreparedPaper('invented','markdown','Invented question.',(),'invented')
+            payload=model.build_request(paper,'Solve.')
+            async with RefreshExecution('invented',options=RunOptions(remote_tokenizer=True,provider_budget_fallback=True,max_attempts=1),transport=httpx.MockTransport(api),sleep=sleep) as execution:
+                with self.assertRaises(BudgetError):await execution.budget(model,paper,payload,repo,'no-proof')
+                source=repo/'results/synthetic-context.json';source.parent.mkdir(exist_ok=True);source.write_text('Synthetic max_model_len=30000')
+                remember(repo,BASE_URL,payload,source,context=30000)
+                budget=await execution.budget(model,paper,payload,repo,'with-proof')
+                self.assertEqual(budget['max_output_tokens'],30000)
+                self.assertIn('exhausted_tokenizer_retry_provider_admission',budget['adaptations'])
+                execution.options=RunOptions(remote_tokenizer=True,provider_budget_fallback=False,max_attempts=1)
+                with self.assertRaises(BudgetError):await execution.budget(model,paper,payload,repo,'strict')
+
     async def test_valid_cache_cannot_be_reused_under_a_different_input_identity(self):
         from ai_scientist.provider_budget import remember,plan
         from ai_scientist.models.registry import get_model

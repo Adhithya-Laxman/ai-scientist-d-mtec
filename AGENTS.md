@@ -223,6 +223,20 @@ run, attribute the source and date, and send no exam, answer, rubric, score or
 institutional data to that service. Keep external model-family variants and
 hosting metrics separate from our experiment scores and Swiss AI measurements.
 
+For harness presentation plots and dashboards, Artificial Analysis reference data
+is REQUIRED (explicit user instruction, 14 November 2026). Attribute its dated
+snapshot, expose model-family/reasoning-variant matches and unmatched models, and
+keep its external indices separate from local exam scores. Plot validated grades;
+compare configurations on identical model–paper–question pairs, showing sample
+counts. Merge compatible accepted grades into their actual configuration; label
+all baseline grades Baseline, regardless of collection date (explicit user
+correction, 14 November 2026). Keep provenance internally; exclude unanswered
+policy-zero placeholders. Group datasets by verified course, with equal course
+weight within each model, and use matched scores in the matrix. Lead with tool
+ablations and course effects, with named dataset drilldowns; place the full
+model/configuration matrix in a secondary
+view. Use peer presentations to improve communication, not to rank unlike exams.
+
 Report synthetic checks separately from real-data execution. Consult the
 supervisor's exam-scoring toolkit and `docs/ADAPT_AN_EXAM.md` when implementing
 scoring compatibility; do not infer its schema or run its demo on real data.

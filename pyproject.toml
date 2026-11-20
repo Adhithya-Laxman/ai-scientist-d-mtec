@@ -25,7 +25,7 @@ dependencies = [
 test = ["reportlab>=4.4,<5"]
 toolkit = ["openai>=2,<4", "python-dotenv>=1.0.1,<2"]
 vision = ["transformers>=5.20.1,<6", "torch>=2.6,<3", "torchvision>=0.21,<1"]
-harness = ["langgraph>=1.2,<2"]
+harness = ["langgraph>=1.2,<2", "sympy==1.14.0"]
 rag-vision = ["torch>=2.6,<3", "torchvision>=0.21,<1"]
 
 [tool.uv]
@@ -48,4 +48,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 ai_scientist = ["templates/*.html"]
-ai_scientist_harness = ["monitor_assets/*", "paper_dashboard.html"]
+ai_scientist_harness = ["monitor_assets/*", "paper_dashboard.html", "benchmark_dashboard.html"]
