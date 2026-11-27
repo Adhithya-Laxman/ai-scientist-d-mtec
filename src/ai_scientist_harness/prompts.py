@@ -164,6 +164,26 @@ Rewrite the complete solution for question <<QID>>, fixing these problems. If a 
 report is wrong, keep your solution and say why in one sentence. Do not change correct
 work. Do not write calculator blocks unless more calculations are still needed."""
 
+TEXTGRAD_CRITIQUE = """[TASK:harness-critique]
+Critique the draft solution for question <<QID>> (type: <<QTYPE>>) below against the question requirements.
+Your goal is to provide a concise, rigorous, objective critique (textual gradient) diagnosing any errors:
+1. Did the draft solve the exact target question asked?
+2. Are all calculations and intermediate numbers mathematically sound and verified?
+3. Are all required sub-parts addressed?
+4. Is the final answer clearly stated with the proper unit (if applicable)?
+
+If the draft is already complete, correct, and sound, respond with exactly:
+"CRITIQUE: NO_ISSUES_FOUND"
+
+Otherwise, list only specific, actionable corrections needed in bullet points:
+CRITIQUE:
+- [Issue]: [Actionable correction]
+
+<<<DRAFT
+<<DRAFT>>
+DRAFT>>><<CALC_SECTION>><<SEARCH_SECTION>>
+"""
+
 TOOL_RESULTS = """
 
 Your previous draft:

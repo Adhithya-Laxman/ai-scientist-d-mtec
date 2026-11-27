@@ -12,11 +12,13 @@ bound to that model and question's pages:
 so all transport, budgets, retries and persistence stay in the shared runner.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import asyncio
+import hashlib
+import json
 import operator
 import re
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
@@ -38,6 +40,67 @@ MAX_SEARCH_ROUNDS = 2
 
 
 @dataclass(frozen=True)
+class Policy:
+    """Frozen solving policy evaluated on benchmark cases and optimized by the outer loop."""
+    version: str = "v1"
+    context_strategy: str = "c3"  # "c3" | "plain" | "none"
+    prompt_identifiers: dict = field(default_factory=lambda: {"solve": "standard", "critique": "textgrad"})
+    tools: tuple = ("calculator",)
+    review_limit: int = 1  # 0 = no critique/revision, 1 = bounded single critique pass
+    budget_settings: dict = field(default_factory=lambda: {"max_calc_rounds": MAX_CALC_ROUNDS, "max_revisions": 1})
+
+    @property
+    def policy_hash(self) -> str:
+        payload = json.dumps(asdict(self), sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    def to_variant(self, name: str = "custom-policy") -> "Variant":
+        has_calc = "calculator" in self.tools
+        has_web = "websearch" in self.tools or "web_search" in self.tools
+        extra = tuple(t for t in self.tools if t not in {"calculator", "websearch", "web_search"})
+        max_rev = min(self.review_limit, self.budget_settings.get("max_revisions", self.review_limit))
+        return Variant(
+            name=name,
+            calculator=has_calc,
+            check=True,
+            explicit_checks=True,
+            max_revisions=max_rev,
+            extra_tools=extra,
+            websearch=has_web,
+            c3=(self.context_strategy == "c3"),
+            critique=(self.prompt_identifiers.get("critique") == "textgrad" and max_rev > 0),
+        )
+
+
+@dataclass
+class StageTrace:
+    stage_name: str
+    status: str = "success"
+    duration_seconds: float = 0.0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    error_category: str = ""
+    details: dict = field(default_factory=dict)
+
+
+@dataclass
+class Attempt:
+    """Standardized output record for one (case, policy) execution."""
+    case_id: str
+    model: str
+    policy_hash: str
+    status: str  # "success" | "error" | "refused"
+    answer: dict | None
+    check_results: list[dict]
+    stage_traces: list[dict]
+    usage_by_stage: dict[str, dict]
+    error_category: str = ""
+    revisions: int = 0
+    salvaged: bool = False
+    repairs: list = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class Variant:
     name: str
     calculator: bool
@@ -47,6 +110,7 @@ class Variant:
     extra_tools: tuple = ()  # REGISTRY names, e.g. the teammates' web and RAG tools
     websearch: bool = False
     c3: bool = False
+    critique: bool = False
 
     @property
     def direct(self):
@@ -317,6 +381,27 @@ def _unit_graph(calls, variant, prepare_modules=False):
         issues = [issue for issue in state["issues"] if issue.blocking]
         return {"issues": issues, "revisions": state.get("revisions", 0) + 1, "cycle_rounds": 0}
 
+    async def critique(state):
+        job = state["job"]
+        prompt = prompts.fill(
+            prompts.TEXTGRAD_CRITIQUE,
+            qid=job["qid"],
+            qtype=job["qtype"],
+            draft=state.get("draft", ""),
+            calc_section=prompts.calc_section(state.get("calc_results", [])),
+            search_section=prompts.search_section(state.get("search_results", []))
+        )
+        result = await calls.text(prompt, f"critique-{state.get('revisions', 0)}")
+        critique_text = strip_reasoning(result.get("text", "")).strip()
+        steps = [{"step": f"critique-{state.get('revisions', 0)}", "status": result.get("status", "success")}]
+        
+        # Check if critique identified actionable issues
+        issues = list(state.get("issues", []))
+        if critique_text and "NO_ISSUES_FOUND" not in critique_text.upper():
+            # Treat critique comments as actionable TextGrad diagnostic feedback
+            issues.append(Issue("critique", "textgrad_critique", critique_text, blocking=True))
+        return {"issues": issues, "revisions": state.get("revisions", 0) + 1, "cycle_rounds": 0, "steps": steps}
+
     def after_finalize(state):
         return "verify" if state.get("answer") else END
 
@@ -325,16 +410,22 @@ def _unit_graph(calls, variant, prepare_modules=False):
     if prepare_modules:
         graph.add_node("prepare_modules", prepare)
         graph.add_edge(START, "prepare_modules")
+    use_critique = getattr(variant, "critique", False)
     if variant.explicit_checks:
-        for name, node in (("solve", solve_v2), ("act", act), ("finalize_v2", finalize_v2),
-                           ("verify", verify), ("prepare_revision", prepare_revision)):
+        rev_node = "critique" if use_critique else "prepare_revision"
+        nodes = [("solve", solve_v2), ("act", act), ("finalize_v2", finalize_v2), ("verify", verify)]
+        if use_critique:
+            nodes.append(("critique", critique))
+        else:
+            nodes.append(("prepare_revision", prepare_revision))
+        for name, node in nodes:
             graph.add_node(name, node)
         graph.add_edge(entry, "solve")
         graph.add_conditional_edges("solve", after_solve_v2, ["act", "finalize_v2", END])
         graph.add_edge("act", "solve")
         graph.add_conditional_edges("finalize_v2", after_finalize, ["verify", END])
-        graph.add_conditional_edges("verify", after_verify, ["prepare_revision", END])
-        graph.add_edge("prepare_revision", "solve")
+        graph.add_conditional_edges("verify", after_verify, [rev_node, END])
+        graph.add_edge(rev_node, "solve")
     elif variant.direct:
         graph.add_node("direct", direct)
         graph.add_edge(entry, "direct")
@@ -378,3 +469,69 @@ async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_conc
     indexed = [{**job, "index": index} for index, job in enumerate(jobs)]
     state = await graph.compile().ainvoke({"jobs": indexed, "results": []}, {"max_concurrency": max_concurrency})
     return sorted(state["results"], key=lambda item: item["index"])
+
+
+async def solve(case: Any, policy: Policy, calls: Any = None) -> Attempt:
+    """Standard Person 1 Seam: solve(case, policy) -> Attempt.
+
+    Accepts a case (dict or object with qid/qtype) and a frozen Policy,
+    orchestrates execution, and returns an Attempt containing the final answer,
+    deterministic check results, stage traces, and usage accounting.
+    """
+    job = {
+        "qid": getattr(case, "case_id", None) or (case["qid"] if isinstance(case, dict) and "qid" in case else case.get("case_id", "Q1")),
+        "qtype": getattr(case, "question_type", None) or (case.get("qtype") if isinstance(case, dict) else getattr(case, "qtype", "text")),
+        "model": getattr(case, "model", None) or (case.get("model", "evaluation-model") if isinstance(case, dict) else "evaluation-model"),
+        "labels": getattr(case, "labels", None) or (case.get("labels", ()) if isinstance(case, dict) else ()),
+        "locator": getattr(case, "locator", None) or (case.get("locator", "") if isinstance(case, dict) else ""),
+    }
+    if isinstance(case, dict):
+        for k, v in case.items():
+            if k not in job:
+                job[k] = v
+
+    variant = policy.to_variant()
+    graph = _unit_graph(calls, variant)
+    initial_state = {
+        "job": job,
+        "calc_rounds": 0,
+        "calc_results": [],
+        "search_rounds": 0,
+        "search_results": [],
+        "steps": [],
+    }
+    out = await graph.ainvoke(initial_state, {"recursion_limit": 100})
+
+    answer = out.get("answer")
+    err = "" if answer else (out.get("error_category") or "no_answer")
+    status = "success" if answer else ("refused" if err == "refused" else "error")
+
+    # Aggregate usage accounting across stages
+    usage_by_stage = {}
+    stage_traces = []
+    for step in out.get("steps", []):
+        name = step.get("step", "unknown")
+        stage_traces.append(step)
+        usage_by_stage[name] = {
+            "status": step.get("status", "success"),
+            "error_category": step.get("error_category", ""),
+            "prompt_tokens": step.get("prompt_tokens"),
+            "completion_tokens": step.get("completion_tokens"),
+            "duration_seconds": step.get("duration_seconds", 0.0),
+        }
+
+    return Attempt(
+        case_id=job["qid"],
+        model=job["model"],
+        policy_hash=policy.policy_hash,
+        status=status,
+        answer=answer,
+        check_results=[issue.record() if hasattr(issue, "record") else issue for issue in out.get("issues", [])],
+        stage_traces=stage_traces,
+        usage_by_stage=usage_by_stage,
+        error_category=err,
+        revisions=out.get("revisions", 0),
+        salvaged=out.get("salvaged", False),
+        repairs=out.get("repairs", []),
+    )
+
