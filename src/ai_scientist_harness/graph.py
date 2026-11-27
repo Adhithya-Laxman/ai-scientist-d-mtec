@@ -18,6 +18,7 @@ import hashlib
 import json
 import operator
 import re
+from time import perf_counter
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -54,11 +55,26 @@ class Policy:
         payload = json.dumps(asdict(self), sort_keys=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
+    def to_dict(self) -> dict:
+        return {**asdict(self), "tools": list(self.tools), "policy_hash": self.policy_hash}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Policy":
+        return cls(
+            version=data.get("version", "v1"),
+            context_strategy=data.get("context_strategy", "c3"),
+            prompt_identifiers=dict(data.get("prompt_identifiers", {"solve": "standard", "critique": "textgrad"})),
+            tools=tuple(data.get("tools", ("calculator",))),
+            review_limit=int(data.get("review_limit", 1)),
+            budget_settings=dict(data.get("budget_settings", {"max_calc_rounds": MAX_CALC_ROUNDS, "max_revisions": 1})),
+        )
+
     def to_variant(self, name: str = "custom-policy") -> "Variant":
         has_calc = "calculator" in self.tools
         has_web = "websearch" in self.tools or "web_search" in self.tools
         extra = tuple(t for t in self.tools if t not in {"calculator", "websearch", "web_search"})
         max_rev = min(self.review_limit, self.budget_settings.get("max_revisions", self.review_limit))
+        max_calc = int(self.budget_settings.get("max_calc_rounds", MAX_CALC_ROUNDS))
         return Variant(
             name=name,
             calculator=has_calc,
@@ -69,6 +85,9 @@ class Policy:
             websearch=has_web,
             c3=(self.context_strategy == "c3"),
             critique=(self.prompt_identifiers.get("critique") == "textgrad" and max_rev > 0),
+            max_calc_rounds=max_calc,
+            solve_prompt_id=self.prompt_identifiers.get("solve", "standard"),
+            critique_prompt_id=self.prompt_identifiers.get("critique", "textgrad"),
         )
 
 
@@ -99,6 +118,9 @@ class Attempt:
     salvaged: bool = False
     repairs: list = field(default_factory=list)
 
+    def to_dict(self) -> dict:
+        return asdict(self)
+
 
 @dataclass(frozen=True)
 class Variant:
@@ -111,6 +133,9 @@ class Variant:
     websearch: bool = False
     c3: bool = False
     critique: bool = False
+    max_calc_rounds: int = MAX_CALC_ROUNDS
+    solve_prompt_id: str = "standard"
+    critique_prompt_id: str = "textgrad"
 
     @property
     def direct(self):
@@ -279,16 +304,32 @@ def _unit_graph(calls, variant, prepare_modules=False):
                 "steps": [{"step": step, "error_category": result["error_category"]}]}
 
     # ---- explicit checks and bounded revision (harness-v2)
+    def _step_metrics(started, result=None):
+        metrics = {"duration_seconds": round(perf_counter() - started, 6)}
+        if isinstance(result, dict):
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            prompt_tok = result.get("prompt_tokens", usage.get("prompt_tokens"))
+            comp_tok = result.get("completion_tokens", usage.get("completion_tokens"))
+            if prompt_tok is not None:
+                metrics["prompt_tokens"] = prompt_tok
+            if comp_tok is not None:
+                metrics["completion_tokens"] = comp_tok
+        return metrics
+
     def _budget_left(state):
         # Each revision may use one more tool round, so the whole loop stays bounded.
-        return state.get("calc_rounds", 0) < MAX_CALC_ROUNDS + state.get("revisions", 0)
+        max_calc = getattr(variant, "max_calc_rounds", MAX_CALC_ROUNDS)
+        return state.get("calc_rounds", 0) < max_calc + state.get("revisions", 0)
 
     async def solve_v2(state):
+        started = perf_counter()
         job, revisions, cycle = state["job"], state.get("revisions", 0), state.get("cycle_rounds", 0)
         usable = variant.tools if _budget_left(state) else []
-        prompt = prompts.fill(prompts.SOLVE, qid=job["qid"], qtype=job["qtype"],
+        solve_template = prompts.get_prompt("solve", getattr(variant, "solve_prompt_id", "standard"))
+        prompt = prompts.fill(solve_template, qid=job["qid"], qtype=job["qtype"],
                               c3=variant.c3, outline=prompts.outline(job),
                               tools="".join(tool.instructions for tool in usable))
+        prompt += prompts.context_section(job, c3=variant.c3)
         if revisions and not cycle:
             prompt += prompts.fill(prompts.REVISE, qid=job["qid"], draft=state["draft"],
                                    issues="\n".join("- " + issue.message for issue in state["issues"]))
@@ -299,7 +340,8 @@ def _unit_graph(calls, variant, prepare_modules=False):
         step = f"revise-{revisions}-{cycle}" if revisions else f"solve-{cycle}"
         result = await calls.text(prompt, step)
         update = {"last_status": result["status"],
-                  "steps": [{"step": step, "status": result["status"], "error_category": result["error_category"]}]}
+                  "steps": [{"step": step, "status": result["status"], "error_category": result["error_category"],
+                             **_step_metrics(started, result)}]}
         text = strip_reasoning(result["text"])
         if result["status"] in {"success", "incomplete"} and text:
             update["draft"] = text
@@ -327,6 +369,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
                 "tool_problems": [*state.get("tool_problems", []), *problems]}
 
     async def finalize_v2(state):
+        started = perf_counter()
         job, results = state["job"], state.get("calc_results", [])
         template = prompts.CHECK if variant.check else prompts.FORMAT
         prompt = prompts.fill(template, qid=job["qid"], qtype=job["qtype"],
@@ -337,16 +380,17 @@ def _unit_graph(calls, variant, prepare_modules=False):
         result = await calls.final(prompt, step)
         answer, salvaged = result["answer"], False
         category = result["error_category"]
-        steps = [{"step": step, "error_category": category}]
+        steps = [{"step": step, "error_category": category, **_step_metrics(started, result)}]
         reviewed = strip_reasoning(result.get("text", ""))
         if answer is None and variant.check and category in MODEL_FAILURES and reviewed:
             # The review came back as prose: transfer it into the contract once.
+            transfer_start = perf_counter()
             prompt = prompts.fill(prompts.FORMAT, qid=job["qid"], qtype=job["qtype"], draft=reviewed,
                                   c3=variant.c3, outline=prompts.outline(job) if variant.c3 else "",
                                   calc_section=prompts.calc_section(results) + prompts.source_section(state.get("ledger", [])))
             retry = await calls.final(prompt, step + "-transfer")
             answer, category = retry["answer"], retry["error_category"]
-            steps.append({"step": step + "-transfer", "error_category": category})
+            steps.append({"step": step + "-transfer", "error_category": category, **_step_metrics(transfer_start, retry)})
         if answer is None:
             if state.get("answer"):  # keep the earlier valid answer
                 return {"error_category": "", "steps": steps}
@@ -362,8 +406,10 @@ def _unit_graph(calls, variant, prepare_modules=False):
                 "repairs": [*state.get("repairs", []), *repairs]}
 
     def verify(state):
+        started = perf_counter()
         job = state["job"]
-        scope = question_scope(calls.question_text, job["qid"], job.get("question_ids", ()))
+        question_text = getattr(calls, "question_text", "")
+        scope = question_scope(question_text, job["qid"], job.get("question_ids", ()))
         try:
             issues = check_answer(state["answer"], job["qtype"], scope=scope, ledger=state.get("ledger", []))
         except Exception as error:  # a bug in a check must never lose a finished answer
@@ -371,36 +417,52 @@ def _unit_graph(calls, variant, prepare_modules=False):
         if state.get("salvaged"):
             # The model cannot produce the format: asking again would only spend calls.
             issues = [replace(issue, blocking=False) if issue.code == "missing_final_answer" else issue for issue in issues]
-        return {"issues": issues, "steps": [{"step": "verify", "issues": [issue.record() for issue in issues]}]}
+        return {"issues": issues, "steps": [{"step": "verify", "issues": [issue.record() for issue in issues],
+                                             **_step_metrics(started)}]}
+
+    use_critique = getattr(variant, "critique", False)
 
     def after_verify(state):
+        if state.get("revisions", 0) >= variant.max_revisions:
+            return END
         blocking = any(issue.blocking for issue in state["issues"])
-        return "prepare_revision" if blocking and state.get("revisions", 0) < variant.max_revisions else END
+        if use_critique:
+            return "critique" if (blocking or state.get("revisions", 0) == 0) else END
+        return "prepare_revision" if blocking else END
 
     def prepare_revision(state):
         issues = [issue for issue in state["issues"] if issue.blocking]
         return {"issues": issues, "revisions": state.get("revisions", 0) + 1, "cycle_rounds": 0}
 
     async def critique(state):
+        started = perf_counter()
         job = state["job"]
+        critique_template = prompts.get_prompt("critique", getattr(variant, "critique_prompt_id", "textgrad"))
         prompt = prompts.fill(
-            prompts.TEXTGRAD_CRITIQUE,
+            critique_template,
             qid=job["qid"],
             qtype=job["qtype"],
             draft=state.get("draft", ""),
+            issues_section=prompts.issues_section(state.get("issues", [])),
             calc_section=prompts.calc_section(state.get("calc_results", [])),
             search_section=prompts.search_section(state.get("search_results", []))
         )
-        result = await calls.text(prompt, f"critique-{state.get('revisions', 0)}")
+        step_name = f"critique-{state.get('revisions', 0)}"
+        result = await calls.text(prompt, step_name)
         critique_text = strip_reasoning(result.get("text", "")).strip()
-        steps = [{"step": f"critique-{state.get('revisions', 0)}", "status": result.get("status", "success")}]
-        
-        # Check if critique identified actionable issues
-        issues = list(state.get("issues", []))
+        steps = [{"step": step_name, "status": result.get("status", "success"),
+                  "error_category": result.get("error_category", ""), **_step_metrics(started, result)}]
+
+        # Keep existing blocking deterministic issues and append TextGrad feedback if any.
+        issues = [issue for issue in state.get("issues", []) if issue.blocking]
         if critique_text and "NO_ISSUES_FOUND" not in critique_text.upper():
-            # Treat critique comments as actionable TextGrad diagnostic feedback
             issues.append(Issue("critique", "textgrad_critique", critique_text, blocking=True))
-        return {"issues": issues, "revisions": state.get("revisions", 0) + 1, "cycle_rounds": 0, "steps": steps}
+        needs_revision = any(issue.blocking for issue in issues)
+        revisions = state.get("revisions", 0) + (1 if needs_revision else 0)
+        return {"issues": issues, "revisions": revisions, "cycle_rounds": 0, "steps": steps}
+
+    def after_critique(state):
+        return "solve" if any(issue.blocking for issue in state.get("issues", [])) else END
 
     def after_finalize(state):
         return "verify" if state.get("answer") else END
@@ -410,7 +472,6 @@ def _unit_graph(calls, variant, prepare_modules=False):
     if prepare_modules:
         graph.add_node("prepare_modules", prepare)
         graph.add_edge(START, "prepare_modules")
-    use_critique = getattr(variant, "critique", False)
     if variant.explicit_checks:
         rev_node = "critique" if use_critique else "prepare_revision"
         nodes = [("solve", solve_v2), ("act", act), ("finalize_v2", finalize_v2), ("verify", verify)]
@@ -425,7 +486,10 @@ def _unit_graph(calls, variant, prepare_modules=False):
         graph.add_edge("act", "solve")
         graph.add_conditional_edges("finalize_v2", after_finalize, ["verify", END])
         graph.add_conditional_edges("verify", after_verify, [rev_node, END])
-        graph.add_edge(rev_node, "solve")
+        if use_critique:
+            graph.add_conditional_edges("critique", after_critique, ["solve", END])
+        else:
+            graph.add_edge("prepare_revision", "solve")
     elif variant.direct:
         graph.add_node("direct", direct)
         graph.add_edge(entry, "direct")
@@ -478,6 +542,8 @@ async def solve(case: Any, policy: Policy, calls: Any = None) -> Attempt:
     orchestrates execution, and returns an Attempt containing the final answer,
     deterministic check results, stage traces, and usage accounting.
     """
+    if calls is None:
+        raise ValueError("solve() requires a `calls` adapter with async .text() and .final() methods.")
     job = {
         "qid": getattr(case, "case_id", None) or (case["qid"] if isinstance(case, dict) and "qid" in case else case.get("case_id", "Q1")),
         "qtype": getattr(case, "question_type", None) or (case.get("qtype") if isinstance(case, dict) else getattr(case, "qtype", "text")),

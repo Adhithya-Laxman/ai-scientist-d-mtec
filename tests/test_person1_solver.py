@@ -52,11 +52,14 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
             budget_settings={"max_calc_rounds": 2, "max_revisions": 1},
         )
         self.assertTrue(len(policy.policy_hash) > 0)
+        restored = Policy.from_dict(policy.to_dict())
+        self.assertEqual(restored.policy_hash, policy.policy_hash)
         variant = policy.to_variant("test-variant")
         self.assertTrue(variant.calculator)
         self.assertTrue(variant.c3)
         self.assertTrue(variant.critique)
         self.assertEqual(variant.max_revisions, 1)
+        self.assertEqual(variant.max_calc_rounds, 2)
 
     async def test_solve_direct_success(self):
         case = {
@@ -65,12 +68,19 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
             "model": "synthetic-model",
             "labels": [("Q1", "numeric")],
             "locator": "Calculate net profit",
+            "context": ["Margin = Net Profit / Revenue."],
         }
-        policy = Policy(tools=(), review_limit=0)
+        policy = Policy(tools=(), review_limit=0, context_strategy="c3")
 
         calls = MockCalls({
-            "solve-0": {"status": "success", "text": "Draft worked solution.\nFinal answer: 50", "error_category": ""},
-            "format": {
+            "solve-0": {
+                "status": "success",
+                "text": "Draft worked solution.\nFinal answer: 50",
+                "error_category": "",
+                "prompt_tokens": 120,
+                "completion_tokens": 45,
+            },
+            "check": {
                 "answer": {
                     "question_id": "Q1",
                     "final_answer": "50",
@@ -80,6 +90,8 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
                     "limitation": "",
                 },
                 "error_category": "",
+                "prompt_tokens": 90,
+                "completion_tokens": 30,
             },
         })
 
@@ -91,6 +103,11 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(attempt.answer)
         self.assertEqual(attempt.answer["final_answer"], "50")
         self.assertIn("solve-0", attempt.usage_by_stage)
+        self.assertEqual(attempt.usage_by_stage["solve-0"]["prompt_tokens"], 120)
+        self.assertEqual(attempt.usage_by_stage["solve-0"]["completion_tokens"], 45)
+        self.assertIsInstance(attempt.usage_by_stage["solve-0"]["duration_seconds"], float)
+        self.assertIn("Margin = Net Profit / Revenue.", calls.call_history[0][1])
+        self.assertEqual(attempt.to_dict()["case_id"], "Q1")
 
     async def test_solve_textgrad_critique_triggered_on_issue(self):
         case = {
@@ -98,7 +115,6 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
             "question_type": "numeric",
             "model": "synthetic-model",
         }
-        # Policy with bounded TextGrad critique
         policy = Policy(
             tools=(),
             review_limit=1,
@@ -108,7 +124,7 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
 
         calls = MockCalls({
             "solve-0": {"status": "success", "text": "Wrong initial draft.", "error_category": ""},
-            "format": {
+            "check": {
                 # Missing final answer triggers deterministic check failure
                 "answer": {
                     "question_id": "Q1",
@@ -130,7 +146,7 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
                 "text": "Corrected solution.\nFinal answer: 100",
                 "error_category": "",
             },
-            "format-1": {
+            "check-1": {
                 "answer": {
                     "question_id": "Q1",
                     "final_answer": "100",
@@ -146,9 +162,41 @@ class Person1SolverTests(unittest.IsolatedAsyncioTestCase):
         attempt = await solve(case, policy, calls)
         self.assertEqual(attempt.status, "success")
         self.assertEqual(attempt.answer["final_answer"], "100")
-        # Ensure critique step was recorded in traces
+        self.assertEqual(attempt.revisions, 1)
         critique_steps = [s for s in attempt.stage_traces if "critique" in s.get("step", "")]
         self.assertTrue(len(critique_steps) > 0)
+
+    async def test_solve_textgrad_critique_early_stop(self):
+        case = {"case_id": "Q1", "question_type": "numeric", "model": "synthetic-model"}
+        policy = Policy(tools=(), review_limit=1)
+        calls = MockCalls({
+            "solve-0": {"status": "success", "text": "Good draft.\nFinal answer: 30", "error_category": ""},
+            "check": {
+                "answer": {
+                    "question_id": "Q1",
+                    "final_answer": "30",
+                    "unit": "%",
+                    "worked_solution": "10 + 20 = 30",
+                    "answerable": True,
+                    "limitation": "",
+                },
+                "error_category": "",
+            },
+            "critique-0": {
+                "status": "success",
+                "text": "CRITIQUE: NO_ISSUES_FOUND",
+                "error_category": "",
+            },
+        })
+
+        attempt = await solve(case, policy, calls)
+        self.assertEqual(attempt.status, "success")
+        self.assertEqual(attempt.revisions, 0)
+        self.assertFalse(any("revise" in step for step, _ in calls.call_history))
+
+    async def test_solve_requires_calls_adapter(self):
+        with self.assertRaises(ValueError):
+            await solve({"case_id": "Q1"}, Policy())
 
     async def test_solve_handles_model_failure(self):
         case = {"case_id": "Q2", "question_type": "text"}

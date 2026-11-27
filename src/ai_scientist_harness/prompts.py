@@ -181,7 +181,7 @@ CRITIQUE:
 
 <<<DRAFT
 <<DRAFT>>
-DRAFT>>><<CALC_SECTION>><<SEARCH_SECTION>>
+DRAFT>>><<ISSUES_SECTION>><<CALC_SECTION>><<SEARCH_SECTION>>
 """
 
 TOOL_RESULTS = """
@@ -245,3 +245,39 @@ def search_section(results):
     if not results:
         return ""
     return "\n\nRelevant web search results used for the draft:\n<<<SEARCH_RESULTS\n" + "\n".join(results) + "\nSEARCH_RESULTS>>>"
+
+
+def issues_section(issues):
+    if not issues:
+        return ""
+    lines = "\n".join(f"- [{issue.check}/{issue.code}] {issue.message}" for issue in issues)
+    return "\n\nDeterministic checks flagged these issues:\n<<<ISSUES\n" + lines + "\nISSUES>>>"
+
+
+def context_section(job, c3=False):
+    if not c3:
+        return ""
+    context = job.get("question_context") or job.get("context") or job.get("excerpts")
+    if not context:
+        return ""
+    if isinstance(context, (list, tuple)):
+        text = "\n\n".join(str(item) for item in context if item)
+    else:
+        text = str(context).strip()
+    if not text:
+        return ""
+    return "\n\nTargeted course context for this question:\n<<<CONTEXT\n" + text + "\nCONTEXT>>>"
+
+
+PROMPT_REGISTRY = {
+    "solve": {"standard": SOLVE, "default": SOLVE},
+    "critique": {"textgrad": TEXTGRAD_CRITIQUE, "standard": TEXTGRAD_CRITIQUE, "default": TEXTGRAD_CRITIQUE},
+    "check": {"standard": CHECK, "default": CHECK},
+    "format": {"standard": FORMAT, "default": FORMAT},
+    "revise": {"standard": REVISE, "default": REVISE},
+}
+
+
+def get_prompt(stage, identifier="standard"):
+    stage_map = PROMPT_REGISTRY.get(stage, {})
+    return stage_map.get(identifier) or stage_map.get("default") or ""
