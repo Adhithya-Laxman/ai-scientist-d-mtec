@@ -136,19 +136,42 @@ def compare(directory, parent_rows, rows, variant):
 
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
                       models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None,
-                      on_api_complete=None, harness_c3=False):
+                      on_api_complete=None, harness_c3=False, policy=None, course_answer_allowances=None, course_answer_budget_mode=None,
+                      course_resource_descriptor=None, course_paper_entry=None):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
         raise PipelineError("LangSmith/LangChain tracing would upload exam content; unset " + ", ".join(enabled) + ".")
-    if variant_name not in VARIANTS:
+    course_policy = isinstance(policy, dict) and policy.get('schema_version') == 2
+    if course_policy:
+        from .course_export import validate_export
+        from .optimizer_course_runtime import variant_for
+        validate_export(repo, policy)
+        if harness_c3 is not True:
+            raise PipelineError('Use C3 for the frozen course policy.')
+        expected_variant = variant_for(policy['policy'])
+        if variant_name != expected_variant.name:
+            raise PipelineError('Keep the frozen course tool and review settings.')
+    elif policy is not None:
+        from .optimizer import export_winner
+        if not isinstance(policy, dict) or not isinstance(policy.get("optimizer_run_id"), str):
+            raise PipelineError("Use a frozen optimizer export for the harness policy.")
+        if export_winner(repo, policy["optimizer_run_id"]) != policy:
+            raise PipelineError("The frozen optimizer policy changed.")
+        if harness_c3 != policy["c3"]:
+            raise PipelineError("Keep the frozen optimizer C3 condition.")
+        if variant_name != policy["policy"]["workflow"]:
+            raise PipelineError("Select the frozen optimizer workflow.")
+    if not course_policy and variant_name not in VARIANTS:
         raise PipelineError("Unknown harness variant.")
-    variant = VARIANTS[variant_name]
-    if harness_c3:
+    variant = expected_variant if course_policy else VARIANTS[variant_name]
+    if harness_c3 and not course_policy:
         variant = replace(variant, name=variant.name + "-c3", c3=True)
     modules = load_modules(repo, modules_file)
     descriptors = [module.descriptor for module in modules]
-    if modules:
+    if course_policy and bool(modules) != policy['policy']['condition']['rag']:
+        raise PipelineError('The selected RAG condition does not match its actual modules.')
+    if modules and not course_policy:
         variant = replace(variant, name=variant.name + "+" + "+".join(module.id for module in modules))
     _identifier(run_id)
     _identifier(from_run)
@@ -176,6 +199,16 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     chosen = [sources[n - 1] for n in numbers]
     if not chosen:
         raise PipelineError("The baseline run lists no question papers.")
+    if course_policy:
+        from .optimizer_course_resources import verify_resources
+        if (not isinstance(course_paper_entry,dict)
+                or course_paper_entry.get('config') != str((parent/'config.json').relative_to(repo))):
+            raise PipelineError('The effective course parent differs from the approved paper.')
+        verify_resources(repo,course_paper_entry,parent_config,modules_file,module_resources,
+                         course_resource_descriptor,rag=policy['policy']['condition']['rag'])
+        prepared_source = _checkpoint(repo,repo/course_paper_entry['prepared'])['documents']['questions']['source']
+        if [str(path.relative_to(repo)) for path in chosen] != [prepared_source]:
+            raise PipelineError('The effective course question source differs from its frozen paper.')
     config = {"schema_version": 1, "harness": variant.name, "from_run": from_run,
               "parent_run": {"run_id": from_run, "config_sha256": file_hash(parent / "config.json")},
               "papers": [str(path.relative_to(repo)) for path in chosen], "models": selected_models,
@@ -184,6 +217,18 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
               "execution": vars(execution.options), "toolkit": parent_config["toolkit"], "code": _code()}
     config["scheduler"] = {"independent_users": execution.credential_count,
                            "requests_per_minute_per_user": execution.options.requests_per_minute}
+    if policy is not None:
+        config["optimization"] = policy
+    if course_policy:
+        try:
+            json.dumps(module_resources or {}, allow_nan=False)
+        except (TypeError, ValueError):
+            raise PipelineError('Course resource overrides need frozen JSON descriptors.') from None
+        config['course_resources'] = module_resources or {}
+        config['course_answer_allowances'] = course_answer_allowances or {}
+        config['course_answer_budget_mode'] = course_answer_budget_mode
+        config['course_resource_descriptor'] = course_resource_descriptor
+        config['course_paper_entry'] = course_paper_entry
     rates = getattr(execution, 'credential_rates', None)
     if rates is not None and rates != [execution.options.requests_per_minute] * execution.credential_count:
         config['scheduler']['credential_rates'] = rates
@@ -221,9 +266,16 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
         stack.enter_context(progress_log(directory / "progress.log"))
         logger.info("Harness run started | run=%s parent=%s variant=%s papers=%s models=%s resume=%s",
                     run_id, from_run, variant.name, len(chosen), len(selected_models), resume)
-        pipeline = Pipeline(repo, directory, selected_models, toolkit, execution, parent_config["limits"], input_counter,
+        if course_policy:
+            from .optimizer_course_runtime import CoursePipeline
+        else:
+            CoursePipeline = Pipeline
+        pipeline = CoursePipeline(repo, directory, selected_models, toolkit, execution, parent_config["limits"], input_counter,
                             parent_config["author"], parent_config["judge"], parent_config["schema_attempts"])
         pipeline.recovery = recovery
+        if course_policy:
+            pipeline.course_answer_allowances = course_answer_allowances or {}
+            pipeline.course_answer_budget_mode = course_answer_budget_mode
         statuses, scores, timings = {}, {}, []
         for position, (number, source) in enumerate(zip(numbers, chosen), 1):
             paper_id = fingerprint(str(source.relative_to(repo)))[:24]
@@ -250,6 +302,7 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                         model_key=model,finalize=False)))
                 try:
                     solved = await solve_paper(pipeline, source, paper_dir, prepared, variant, modules=modules,
+                                               policy=policy["policy"] if policy is not None else None,
                         module_resources=module_resources,on_model_ready=None if solve_only else model_ready)
                     measurement["solving_wall_seconds"] = perf_counter() - phase
                     await asyncio.gather(*grading_tasks)

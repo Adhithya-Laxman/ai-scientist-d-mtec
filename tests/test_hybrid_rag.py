@@ -15,6 +15,63 @@ from ai_scientist.documents import PreparedPaper
 
 
 class HybridRagTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reranker_integrity_failure_never_becomes_a_fallback(self):
+        from unittest.mock import AsyncMock, patch
+        from ai_scientist import PipelineError
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, RetrievalUnavailable
+        module = object.__new__(HybridCourseRAG)
+        module.repo, module._rerank_available, module._rerank_lock = self.repo, None, asyncio.Lock()
+        with patch('ai_scientist_harness.hybrid_rag.remote_json', new=AsyncMock(
+                side_effect=PipelineError('Invented immutable cache corruption'))) as request:
+            with self.assertRaises(PipelineError) as caught:
+                await module.rerank('Invented query', ['Invented source'], object())
+        self.assertNotIsInstance(caught.exception, RetrievalUnavailable)
+        self.assertEqual(request.await_count, 1)
+        self.assertIsNone(module._rerank_available)
+
+    async def test_query_batch_integrity_failure_never_becomes_individual_retrieval(self):
+        from unittest.mock import AsyncMock, patch
+        from ai_scientist import PipelineError
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, RetrievalUnavailable, prepare_index
+        paper = PreparedPaper('invented', 'markdown', 'Invented query', (), 'invented-paper', ())
+        job = {'course': 'Invented', 'qid': 'Q1', 'paper': paper}
+        async with Execution('invented', transport=httpx.MockTransport(self.handler)) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(self.handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            module = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            before = len(self.requests)
+            with patch('ai_scientist_harness.query_vectors.query_vectors', new=AsyncMock(
+                    side_effect=PipelineError('Invented immutable vector proof changed'))) as query:
+                with self.assertRaises(PipelineError) as caught:
+                    await module.prepare([job], execution, vectors=vectors)
+            self.assertNotIsInstance(caught.exception, RetrievalUnavailable)
+            self.assertEqual(query.await_count, 1)
+            self.assertEqual(len(self.requests), before)
+
+    async def test_prepare_reranker_cache_corruption_is_fatal_without_new_provider_calls(self):
+        from ai_scientist import PipelineError
+        from ai_scientist_harness.hybrid_rag import HybridCourseRAG, RetrievalUnavailable, prepare_index
+        paper = PreparedPaper('invented', 'markdown', 'Invented query', (), 'invented-paper', ())
+        job = {'course': 'Invented', 'qid': 'Q1', 'paper': paper}
+        async with Execution('invented', transport=httpx.MockTransport(self.handler)) as execution, \
+                httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(self.handler)) as vectors:
+            await prepare_index(self.repo, self.sources, self.index, execution, vectors=vectors)
+            module = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            await module.prepare([job], execution, vectors=vectors)
+            for path in (self.index.parent/'evidence').glob('*.json'):
+                path.unlink()
+            # Damage the canonical reranker response, leaving cache metadata untouched.
+            for path in (self.repo/'data/rag/request-objects').rglob('*.json'):
+                value = json.loads(path.read_text())
+                if value.get('kind') == 'response' and value.get('endpoint') == 'rerank':
+                    path.write_text('{}')
+            before = len([name for name in self.requests if name.startswith('/v1/')])
+            fresh = HybridCourseRAG(self.repo, {'index': str(self.index.relative_to(self.repo))})
+            with self.assertRaises(PipelineError) as caught:
+                await fresh.prepare([job], execution, vectors=vectors)
+            self.assertNotIsInstance(caught.exception, RetrievalUnavailable)
+            self.assertEqual(len([name for name in self.requests if name.startswith('/v1/')]), before)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

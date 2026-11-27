@@ -140,6 +140,9 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         elif role == "TASK:retrieval-queries":
             response = {"questions": [{"id": "Q1", "query": "Select A or B."},
                                       {"id": "Q2", "query": "Explain your choice."}]}
+        elif role == 'TASK:figure-descriptions':
+            self.assertNotIn('REFERENCE_SECRET', text)
+            response = {'figures': [{'page': 1, 'description': 'Invented blue-token graph.'}]}
         elif role.startswith("TASK:harness"):
             # Solver prompts never contain references, rubric rules or marks.
             self.harness_texts.append(text)
@@ -204,10 +207,14 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("target starts with these literal question words" in text for text in self.harness_texts))
         self.assertTrue(any('"final_answer":"Your complete answer in words"' in text for text in self.harness_texts))
         self.assertFalse(any("REFERENCE_SECRET" in text for text in self.harness_texts))
+        self.assertEqual(self.roles.count('TASK:figure-descriptions'), 1)
+        for (model, _), text in zip(self.harness_images, self.harness_texts):
+            self.assertEqual('Invented blue-token graph.' in text, 'Qwen3-8B' in model)
         count = self.roles.count("TASK:question-locator")
         self.assertEqual(count, 1)
         await self.harness(run_id="c3-again", first=1, harness_c3=True, handler=handler)
         self.assertEqual(self.roles.count("TASK:question-locator"), count)
+        self.assertEqual(self.roles.count('TASK:figure-descriptions'), 1)
         async with self.execution() as execution:
             with self.assertRaisesRegex(PipelineError, "Resume"):
                 await run_harness(self.repo, "c3", "base", "harness-v1", execution=execution,

@@ -8,7 +8,8 @@ record + state in the same form as ``batching.recover_batches``, so the existing
 ``Pipeline.grade`` grades harness answers with the paper's frozen guide unchanged.
 """
 
-from dataclasses import replace
+from dataclasses import asdict, replace
+import hashlib
 import json
 import asyncio
 import re
@@ -18,6 +19,7 @@ from ai_scientist import PipelineError
 from ai_scientist import pipeline_prompts
 from ai_scientist.batching import _map
 from ai_scientist.documents import PreparedPaper
+from ai_scientist.models.registry import get_model
 from ai_scientist.pipeline import _answers, _checkpoint, _strategy, _strict_json
 from ai_scientist.progress import logger
 from ai_scientist.results import RunStore
@@ -113,6 +115,68 @@ async def _extract_retrieval_queries(pipeline, source, question, ids):
 
 
 FULL_PAPER_PAGES = 6
+
+
+def _check_figures(value, pages):
+    if not isinstance(value, dict) or set(value) != {'figures'} or not isinstance(value['figures'], list):
+        raise PipelineError('Figure preparation must return a figures list.')
+    for item in value['figures']:
+        if (not isinstance(item, dict) or set(item) != {'page', 'description'}
+                or type(item['page']) is not int or not 1 <= item['page'] <= pages
+                or not isinstance(item['description'], str) or not item['description'].strip()):
+            raise PipelineError('Each figure needs a valid question-page number and nonempty description.')
+    return {'figures': sorted(value['figures'], key=lambda item: item['page'])}
+
+
+async def _figure_descriptions(pipeline, source, question, pages):
+    """Prepare question-only descriptions once, keyed by images, text, author and prompt."""
+    if not question.images:
+        return {'status': 'no_images', 'figures': []}
+    author = get_model(pipeline.author).MODEL
+    if author.vision is not True:
+        return {'status': 'author_has_no_vision', 'figures': []}
+    if len(question.images) != pages or (question.image_data and len(question.image_data) != pages):
+        raise PipelineError('Figure preparation must retain every original question-page image.')
+    images = ([hashlib.sha256(data).hexdigest() for data in question.image_data]
+              if question.image_data else [file_hash(path) for path in question.images])
+    identity = {'protocol': 'question-figures-v1', 'text': fingerprint(question.markdown),
+        'images': images, 'author': asdict(author), 'prompt': harness_prompts.FIGURE_DESCRIPTIONS,
+        'limits': pipeline.limits.get(pipeline.author), 'pages': pages}
+    key = fingerprint(identity)
+    path = pipeline.repo/'data/cache/figure_descriptions'/(key+'.json')
+    require_private(pipeline.repo, [path])
+    locks = getattr(pipeline.execution, '_figure_description_locks', None)
+    if locks is None:
+        locks = pipeline.execution._figure_description_locks = {}
+    async with locks.setdefault(key, asyncio.Lock()):
+        if path.exists():
+            packet = _checkpoint(pipeline.repo, path)
+            if fingerprint(packet.get('identity')) != key or packet.get('status') not in {'available', 'unavailable'}:
+                raise PipelineError('Figure preparation identity changed.')
+            _check_figures({'figures': packet['figures']}, pages)
+        else:
+            try:
+                value = await pipeline.call(source, replace(question, mode='images'), pipeline.author,
+                    'figure-descriptions', harness_prompts.FIGURE_DESCRIPTIONS,
+                    lambda value: _check_figures(value, pages))
+                packet = {'status': 'available', **_check_figures(value, pages), 'identity': identity}
+            except PipelineError:
+                packet = {'status': 'unavailable', 'figures': [], 'identity': identity}
+                logger.info('Figure descriptions unavailable | fallback=original_question_text')
+            packet = _checkpoint(pipeline.repo, path, packet)
+    return {**packet, 'cache': {'path': str(path.relative_to(pipeline.repo)), 'sha256': file_hash(path)}}
+
+
+def _figure_paper(paper, packet, model, pages):
+    if get_model(model).MODEL.vision is True:
+        return paper
+    figures = [item for item in packet['figures'] if item['page'] in pages]
+    if not figures:
+        return paper
+    text = '\n'.join(f"Page {item['page']}: {item['description']}" for item in figures)
+    markdown = paper.markdown + harness_prompts.fill(harness_prompts.FIGURE_SECTION, figures=text)
+    return replace(paper, mode='markdown', markdown=markdown,
+        fingerprint=fingerprint([paper.fingerprint, 'question-figures-v1', figures]))
 
 
 def _locate(value, order, paper_text):
@@ -223,20 +287,39 @@ def _unit_paper(prepared, question, mapping, unit_id):
 class _Calls:
     """Model calls for one (model, question) job; records every component run."""
 
-    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper, *, modules=(), job=None, searcher=None):
+    def __init__(self, pipeline, source, paper_dir, variant, model, qid, paper, *, modules=(), job=None, searcher=None, policy=None):
         self.pipeline, self.source, self.paper_dir, self.variant = pipeline, source, paper_dir, variant
         self.model, self.qid, self.paper = model, qid, paper
         self.searcher, self.search_logs = searcher, []
         self.question_paper = paper
         self.parts, self.records, self.states, self.adaptations = [], [], [], []
         self.modules, self.job, self.module_traces = modules, job, []
+        if policy is not None:
+            if policy.get('schema_version') == 2:
+                from .optimizer_course import validate_policy
+            else:
+                from .optimizer import validate_policy
+            policy = validate_policy(policy)
+        self.policy = policy
+        self.rag_enabled = bool(policy and policy.get('schema_version') == 2 and policy['condition']['rag'])
+        if policy and policy.get('schema_version') == 2:
+            from .optimizer_course_runtime import validate_effective_condition
+            validate_effective_condition(policy, variant, modules)
+
 
     def prepare_modules(self):
+        policy = getattr(self, 'policy', None)
         for module in self.modules:
             self.paper, trace = module.apply(self.job, self.paper)
             self.module_traces.append(trace)
             self.adaptations.append("module:" + module.id + ":" + trace["status"])
             self.adaptations.extend(trace.get("adaptations", []))
+            if policy and policy.get('schema_version') == 2:
+                from .optimizer_course_runtime import record_fallback
+                for adaptation in trace.get('adaptations', []):
+                    record_fallback(self, adaptation, operation='prepare:' + module.id)
+                if trace['status'] not in {'matched', 'success'}:
+                    record_fallback(self, 'retrieval_unavailable', operation='prepare:' + module.id)
             logger.info("Harness module completed | paper=%s model=%s module=%s status=%s",
                         self.paper_dir.name, self.model, module.id, trace["status"])
         return self.module_traces
@@ -246,6 +329,16 @@ class _Calls:
         return self.question_paper.markdown
 
     async def _request(self, role, prompt):
+        policy = getattr(self, 'policy', None)
+        if policy and policy.get('schema_version') == 2:
+            from .optimizer_course_runtime import course_request
+            return await course_request(self, role, prompt)
+        if policy:
+            step = role.rsplit(":", 1)[-1].split("-", 1)[0]
+            family = "solve" if step == "revise" else step
+            edit = policy["prompt_edits"].get(family, "")
+            if edit:
+                prompt = edit + "\n\n" + prompt
         paper = self.paper
         candidates = [(paper, "")]
         base = paper
@@ -263,9 +356,12 @@ class _Calls:
         for paper, adaptation in candidates:
             if adaptation:
                 self.adaptations.append(adaptation)
-            run_id = "pipe-" + fingerprint({"pipeline": self.pipeline.directory.name, "paper": self.paper_dir.name,
-                                            "harness": self.variant.name, "role": role, "model": self.model,
-                                            "input": paper.fingerprint, "prompt": prompt})[:64]
+            identity = {"pipeline": self.pipeline.directory.name, "paper": self.paper_dir.name,
+                        "harness": self.variant.name, "role": role, "model": self.model,
+                        "input": paper.fingerprint, "prompt": prompt}
+            if policy is not None:
+                identity["policy_sha256"] = fingerprint(policy)
+            run_id = "pipe-" + fingerprint(identity)[:64]
             run_id = self.pipeline.request_id(run_id)
             recovery = getattr(self.pipeline, 'recovery', None)
             reused = None
@@ -301,10 +397,18 @@ class _Calls:
         return record
 
     async def text(self, prompt, step):
+        policy = getattr(self, 'policy', None)
+        if policy and policy.get('schema_version') == 2:
+            from .optimizer_course_runtime import course_text
+            return await course_text(self, prompt, step)
         record = await self._request(f"{self.variant.name}:{step}", prompt)
         return {"status": record["status"], "text": record["answer_markdown"], "error_category": record["error_category"]}
 
     async def final(self, prompt, step):
+        policy = getattr(self, 'policy', None)
+        if policy and policy.get('schema_version') == 2:
+            from .optimizer_course_runtime import course_final
+            return await course_final(self, prompt, step)
         feedback, error, text = "", "", ""
         lenient = self.variant.explicit_checks
         # v2 does not spend every schema retry: a model writing prose gets one format step instead.
@@ -337,7 +441,15 @@ class _Calls:
                 return {'answer': answer, 'error_category': ''}
         return {"answer": None, "error_category": error, "text": text}
 
+    async def retrieve(self, blocks):
+        from .optimizer_course_runtime import course_retrieve
+        return await course_retrieve(self, blocks)
+
     async def search(self, blocks):
+        policy = getattr(self, 'policy', None)
+        if policy and policy.get('schema_version') == 2:
+            from .optimizer_course_runtime import course_search
+            return await course_search(self, blocks)
         if not self.searcher:
             return "Web search is disabled in this configuration."
         source = ' '.join(re.findall(r'\w+', self.paper.markdown.casefold()))
@@ -358,8 +470,11 @@ class _Calls:
         return text
 
 
-async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None, on_model_ready=None):
+async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None, on_model_ready=None, policy=None):
     """Run the harness for every pipeline model on one paper; returns a grade()-ready checkpoint."""
+    if policy and policy.get('schema_version') == 2:
+        from .optimizer_course_runtime import validate_effective_condition
+        validate_effective_condition(policy, variant, modules)
     checkpoint = paper_dir / "harness.json"
     if checkpoint.exists():
         value = _checkpoint(pipeline.repo, checkpoint)
@@ -374,12 +489,19 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     question = docs["questions"].as_paper(markdown=prepared["texts"]["questions"])
     question = replace(question, fingerprint=fingerprint([question.fingerprint, question.markdown, prepared["guide_sha256"]]))
     ids = {q["id"] for q in guide["questions"]}
+    course_web = {}
+    if policy and policy.get('schema_version') == 2 and variant.websearch:
+        from .optimizer_course_runtime import question_web_snapshot
+        course_web = {qid: question_web_snapshot(module_resources or {}, qid) for qid in ids}
     mapping = await _question_map(pipeline, source, paper_dir, prepared, question, ids)
     unit_papers = {qid: _unit_paper(prepared, question, mapping, qid) for qid in ids}
     labels = [[unit["id"], unit["type"]] for unit in guide["questions"]] if variant.c3 else []
     locators = await _question_locators(pipeline, source, paper_dir, question, labels) if variant.c3 else {}
     context = {}
     solver_papers = _solver_papers(prepared, question, mapping, [qid for qid, _ in labels], locators, context) if variant.c3 else unit_papers
+    figures = (await _figure_descriptions(pipeline, source, question, len(prepared['page_texts']['questions']))
+        if variant.c3 and any(get_model(model).MODEL.vision is not True for model in pipeline.models)
+        else {'status': 'not_needed', 'figures': []})
     preparing = [module for module in modules if callable(getattr(module, "prepare", None))]
     if preparing:
         try:
@@ -397,17 +519,27 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     cache_dir = pipeline.repo / "data/cache/web_search"
     require_private(pipeline.repo, [cache_dir])
     transport = (module_resources or {}).get('web-search-v1', {}).get('transport')
-    searcher = WebSearcher(cache_dir=cache_dir, transport=transport) if variant.websearch else None
+    searcher = WebSearcher(cache_dir=cache_dir, transport=transport) if variant.websearch and not course_web else None
 
     jobs, calls = [], {}
+    retry_units = getattr(pipeline, 'pilot_retry_units', None)
     for unit in guide["questions"]:
         for model in pipeline.models:
+            if retry_units is not None and (model, unit['id']) not in retry_units:
+                continue
             job = {"model": model, "qid": unit["id"], "qtype": unit["type"], "course": prepared["course"],
                    "question_ids": sorted(ids), "question_fingerprint": unit_papers[unit["id"]].fingerprint}
             if variant.c3:
-                job.update(labels=labels, locator=locators.get(unit["id"], ""), question_context=context[unit["id"]])
+                job.update(labels=labels, locator=locators.get(unit["id"], ""), question_context={
+                    **context[unit['id']], 'figure_descriptions': {
+                        'status': 'original_images' if get_model(model).MODEL.vision is True else figures['status'],
+                        'cache': figures.get('cache')}})
+            paper = (_figure_paper(solver_papers[unit['id']], figures, model, context[unit['id']]['pages'])
+                if variant.c3 else solver_papers[unit['id']])
+            if variant.c3:
+                job['question_context']['solver_question_fingerprint'] = paper.fingerprint
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
-                solver_papers[unit["id"]], modules=modules, job=job, searcher=searcher)
+                paper, modules=modules, job=job, searcher=course_web.get(unit["id"], searcher), policy=policy)
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))

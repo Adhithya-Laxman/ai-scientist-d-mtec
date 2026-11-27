@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 import fcntl
 import math
 from pathlib import Path
@@ -30,58 +31,194 @@ RERANKER_MODEL = "RCP-AIaaS/Qwen/Qwen3-Reranker-8B"
 QUERY_INSTRUCTION = "Instruct: Retrieve course material relevant to solving the question.\nQuery:"
 
 
+class RetrievalUnavailable(PipelineError):
+    """A closed provider/service failure; damaged evidence remains a plain error."""
+
+    def __init__(self, category):
+        self.category = category
+        super().__init__('Retrieval unavailable (' + category + ').')
+
+
+def point_uuid(chunk_id):
+    """Preserve existing index IDs and support stable authored synthetic source IDs."""
+    try:
+        return str(uuid.UUID(chunk_id[:32]))
+    except ValueError:
+        return str(uuid.UUID(fingerprint(chunk_id)[:32]))
+
+
 def sealed(path, value=None):
     if value is not None:
         write_json(path, {**value, "fingerprint": fingerprint(value)})
-    saved = read_json(path)
+    try:
+        saved = read_json(path)
+    except (OSError, ValueError):
+        raise PipelineError('A retrieval checkpoint is missing or invalid.') from None
+    if not isinstance(saved, dict):
+        raise PipelineError('A retrieval checkpoint has an invalid structure.')
     digest = saved.get("fingerprint")
     if fingerprint({k: v for k, v in saved.items() if k != "fingerprint"}) != digest:
         raise PipelineError("A retrieval checkpoint changed; choose a new preparation version.")
     return saved
 
 
-async def remote_json(repo, cache, execution, endpoint, payload):
-    """All remote retrieval calls share the solver scheduler and private checkpoints."""
-    identity = fingerprint([endpoint, payload])
-    path = _private_path(repo, cache / (identity + ".json"), "data/rag")
-    if path.exists():
-        saved = sealed(path)
-        if saved.get("identity") != identity:
-            raise PipelineError("A retrieval response checkpoint has a different identity.")
-        try:
-            if endpoint == "embeddings":
-                embedding_vectors(saved["response"], len(payload["input"]))
-        except PipelineError:
-            path.rename(path.with_name(path.stem + "-invalid-" + uuid.uuid4().hex[:12] + ".json"))
+def _request_state(value):
+    if not isinstance(value.get('events'), list) or any(not isinstance(e, dict) for e in value['events']):
+        raise PipelineError('Retrieval request admission history has an invalid structure.')
+    spent, current, last = 0, None, None
+    for event in value['events']:
+        kind = event.get('kind')
+        if kind == 'reserved':
+            if current is not None or event.get('attempt') != spent + 1:
+                raise PipelineError('Retrieval request reservation history changed.')
+            current = dict(event, admitted=False)
+        elif (current is not None and event.get('reservation') == current['reservation']
+                and event.get('attempt') == current['attempt']):
+            if kind == 'started' and not current['admitted']:
+                current['admitted'] = True
+                spent += 1
+            elif kind == 'finished' and current['admitted']:
+                last, current = event, None
+            elif kind == 'cancelled_before_admission' and not current['admitted']:
+                current = None
+            else:
+                raise PipelineError('Retrieval request admission history changed.')
         else:
-            return saved["response"]
-    attempts = []
-    started = perf_counter()
-    for attempt in range(1, execution.options.max_attempts + 1):
-        response = None
-        entry = {"attempt": attempt, "status_code": None}
-        try:
-            response = await execution.post(payload, lambda: None, endpoint)
-            entry.update(status_code=response.status_code)
-            if response.is_success:
-                value = response.json()
-                if endpoint == "embeddings":
-                    embedding_vectors(value, len(payload["input"]))
-                sealed(path, {"identity": identity, "endpoint": endpoint, "request": payload,
-                              "response": value, "attempts": attempts + [entry],
-                              "elapsed_seconds": perf_counter() - started})
-                return value
-            transient = response.status_code in {408, 425, 429, 500, 502, 503, 504}
-        except (httpx.RequestError, ValueError, PipelineError):
-            transient = True
-            entry["transport_or_schema_error"] = True
-        attempts.append(entry)
-        sealed(path.with_suffix(".failed.json"), {"identity": identity, "attempts": attempts})
-        if not transient or attempt == execution.options.max_attempts:
-            break
-        await execution.sleep(_retry_delay(response, attempt))
-    category = f"http_{response.status_code}" if response is not None else "transport_error"
-    raise PipelineError(f"Retrieval {endpoint} failed ({category}); private attempt records preserved.")
+            raise PipelineError('Retrieval request history is not append-only.')
+    if spent > value['max_attempts']:
+        raise PipelineError('Retrieval request exceeded its original allowance.')
+    return spent, current, last
+
+
+async def remote_json(repo, cache, execution, endpoint, payload):
+    """Reuse one original finite admission envelope for each exact retrieval payload."""
+    from .retrieval_payloads import restore_response, store_response
+    from ai_scientist.runner import BASE_URL
+    identity = fingerprint([endpoint, payload])
+    path = _private_path(repo, cache / (identity + '.json'), 'data/rag')
+    journal = _private_path(repo, path.with_suffix('.journal.json'), 'data/rag')
+    lock_path = _private_path(repo, path.with_suffix('.lock'), 'data/rag')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a+b') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(.02)
+        maximum = execution.options.max_attempts
+        if type(maximum) is not int or not 1 <= maximum <= 3:
+            raise PipelineError('Retrieval request requires its original finite attempt allowance.')
+        base_url = str(getattr(getattr(execution, 'client', None), 'base_url', BASE_URL))
+        header = {'schema_version': 1, 'identity': identity, 'endpoint': endpoint,
+                  'payload_sha256': fingerprint(payload), 'model': payload.get('model'),
+                  'base_url': base_url, 'max_attempts': maximum}
+        if path.exists():
+            saved = sealed(path)
+            if saved.get('identity') != identity:
+                raise PipelineError('A retrieval response checkpoint has a different identity.')
+            if 'response_ref' in saved:
+                proof = sealed(journal)
+                if any(proof.get(k) != v for k, v in header.items()):
+                    raise PipelineError('Retrieval request original allowance or deployment changed.')
+                if proof['fingerprint'] != saved['journal_fingerprint']:
+                    raise PipelineError('Retrieval response admission proof changed.')
+                value = restore_response(repo, endpoint, saved['response_ref'])
+            else:
+                value = saved['response']
+            if endpoint == 'embeddings':
+                embedding_vectors(value, len(payload['input']))
+            return value
+        if journal.exists():
+            state = sealed(journal)
+            if any(state.get(k) != v for k, v in header.items()):
+                raise PipelineError('Retrieval request original allowance or deployment changed.')
+        else:
+            state = dict(header, events=[])
+            failed = _private_path(repo, path.with_suffix('.failed.json'), 'data/rag')
+            if failed.exists():
+                old = sealed(failed)
+                if old.get('identity') != identity or not isinstance(old.get('attempts'), list):
+                    raise PipelineError('Legacy retrieval failure identity changed.')
+                # Legacy failures have no admission journal: their unknown tail cannot be replayed.
+                attempts = old['attempts']
+                if not attempts or any(e.get('attempt') != i + 1 for i, e in enumerate(attempts)):
+                    raise PipelineError('Legacy retrieval failure history changed.')
+                last = attempts[-1]
+                category = ('http_' + str(last['status_code']) if last.get('status_code') else 'transport_error')
+                state['legacy_failure'] = {'fingerprint': old['fingerprint'],
+                                           'spent_attempts': len(attempts), 'category': category}
+            sealed(journal, state)
+        if state.get('legacy_failure'):
+            old = sealed(path.with_suffix('.failed.json'))
+            legacy = state['legacy_failure']
+            if (not isinstance(legacy, dict) or not isinstance(legacy.get('category'), str)
+                    or old['fingerprint'] != legacy.get('fingerprint')):
+                raise PipelineError('Legacy retrieval failure proof changed.')
+            raise RetrievalUnavailable(legacy['category'])
+        spent, pending, last = _request_state(state)
+        if pending is not None:
+            raise PipelineError('Retrieval request outcome unknown; original admission cannot be replayed.')
+
+        def append(event):
+            state['events'].append(dict(event, at=datetime.now(timezone.utc).isoformat()))
+            sealed(journal, {k: v for k, v in state.items() if k != 'fingerprint'})
+
+        def publish(event):
+            value = restore_response(repo, endpoint, event['response_ref'])
+            if endpoint == 'embeddings':
+                embedding_vectors(value, len(payload['input']))
+            proof = sealed(journal)
+            sealed(path, {'identity': identity, 'endpoint': endpoint, 'model': payload.get('model'),
+                          'response_ref': event['response_ref'], 'journal_fingerprint': proof['fingerprint']})
+            return value
+
+        if last and last['category'] == 'success':
+            return publish(last)
+        if last and (not last['retryable'] or spent >= maximum):
+            raise RetrievalUnavailable(last['category'])
+        for attempt in range(spent + 1, maximum + 1):
+            reservation = uuid.uuid4().hex
+            event = {'attempt': attempt, 'reservation': reservation}
+            append(dict(event, kind='reserved'))
+            admitted = False
+            def started():
+                nonlocal admitted
+                append(dict(event, kind='started'))
+                admitted = True
+            response, value, category, retryable = None, None, 'transport_error', True
+            try:
+                response = await execution.post(payload, started, endpoint)
+                category = 'http_' + str(response.status_code)
+                retryable = response.status_code in {408, 425, 429, 500, 502, 503, 504}
+                if response.is_success:
+                    try:
+                        value = response.json()
+                        if endpoint == 'embeddings':
+                            embedding_vectors(value, len(payload['input']))
+                    except (ValueError, PipelineError):
+                        category, retryable = 'schema_error', True
+                    else:
+                        category, retryable = 'success', False
+            except httpx.RequestError:
+                pass
+            except asyncio.CancelledError:
+                if not admitted:
+                    append(dict(event, kind='cancelled_before_admission'))
+                raise
+            if not admitted:
+                raise PipelineError('Retrieval execution did not durably announce request admission.')
+            result = dict(event, kind='finished', category=category, retryable=retryable,
+                          status_code=response.status_code if response is not None else None)
+            if category == 'success':
+                result['response_ref'] = store_response(repo, endpoint, value)
+            append(result)
+            if category == 'success':
+                return publish(result)
+            if not retryable or attempt == maximum:
+                raise RetrievalUnavailable(category)
+            await execution.sleep(_retry_delay(response, attempt))
+        raise PipelineError('Retrieval request has no remaining original allowance.')
 
 
 def embedding_vectors(value, count):
@@ -119,7 +256,7 @@ async def text_embeddings(repo, texts, execution):
         try:
             reply = await remote_json(repo, cache, execution, 'embeddings',
                                       {'model': EMBEDDING_MODEL, 'input': batch})
-        except PipelineError as error:
+        except RetrievalUnavailable as error:
             if len(batch) < 2 or not any(code in str(error) for code in
                     ('http_400', 'http_413', 'http_422', 'http_502', 'http_504')):
                 raise
@@ -142,7 +279,8 @@ async def text_embeddings(repo, texts, execution):
 @asynccontextmanager
 async def vector_client(url="http://qdrant:6333"):
     parsed = urlsplit(url)
-    if (parsed.scheme != "http" or parsed.hostname not in {"qdrant", "localhost", "127.0.0.1", "::1", "host.docker.internal"}
+    # This existing local bridge route is pinned with its container/network identity by the study resource proof.
+    if (parsed.scheme != "http" or parsed.hostname not in {"qdrant", "localhost", "127.0.0.1", "::1", "host.docker.internal", "172.18.0.2"}
             or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
         raise PipelineError("Use the local Qdrant service; hosted vector stores are outside this experiment.")
     async with httpx.AsyncClient(base_url=url, timeout=60, follow_redirects=False) as client:
@@ -160,7 +298,10 @@ async def qdrant(client, method, path, payload=None):
             return True
         response.raise_for_status()
         return response.json()["result"]
-    except (httpx.HTTPError, ValueError, KeyError):
+    except httpx.HTTPError as error:
+        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+        raise RetrievalUnavailable('qdrant_http_' + str(status) if status else 'qdrant_transport_error') from None
+    except (ValueError, KeyError):
         raise PipelineError("The local Qdrant operation failed; no source contents were logged.") from None
 
 
@@ -179,7 +320,7 @@ async def collection_exists(client, collection):
             transient = status is None or status in {408, 425, 429, 500, 502, 503, 504}
             if not transient or attempt == 2:
                 category = f"http_{status}" if status else type(error).__name__
-                raise PipelineError(f"qdrant_health_{category}") from None
+                raise RetrievalUnavailable('qdrant_health_' + category.lower()) from None
             await asyncio.sleep(.2 * (attempt + 1))
 
 
@@ -258,7 +399,7 @@ async def _prepare_index(repo, sources_file, output, execution, *, vectors, excl
         await qdrant(vectors, "PUT", f"/collections/{collection}",
                      {"vectors": {"size": len(all_vectors[0]), "distance": "Cosine"}})
     for offset in range(0, len(chunks), 64):
-        points = [{"id": str(uuid.UUID(chunk["chunk_id"][:32])), "vector": vector,
+        points = [{"id": point_uuid(chunk["chunk_id"]), "vector": vector,
                    "payload": {"chunk_id": chunk["chunk_id"], "course": chunk["course"]}}
                   for chunk, vector in zip(chunks[offset:offset + 64], all_vectors[offset:offset + 64])]
         await qdrant(vectors, "PUT", f"/collections/{collection}/points?wait=true", {"points": points})
@@ -277,7 +418,7 @@ async def _prepare_index(repo, sources_file, output, execution, *, vectors, excl
             await qdrant(vectors, "PUT", f"/collections/{visual_collection}",
                          {"vectors": {"size": len(visual_vectors[0]), "distance": "Cosine"}})
             for offset in range(0, len(image_items), 64):
-                points = [{"id": str(uuid.UUID(chunk["chunk_id"][:32])), "vector": vector,
+                points = [{"id": point_uuid(chunk["chunk_id"]), "vector": vector,
                            "payload": {"chunk_id": chunk["chunk_id"], "course": chunk["course"]}}
                           for (_, chunk), vector in zip(image_items[offset:offset + 64], visual_vectors[offset:offset + 64])]
                 await qdrant(vectors, "PUT", f"/collections/{visual_collection}/points?wait=true", {"points": points})
@@ -342,7 +483,7 @@ class HybridCourseRAG(CourseRAG):
                 if self._rerank_available is None:
                     try:
                         reply = await remote_json(self.repo, cache, execution, "rerank", payload)
-                    except PipelineError:
+                    except RetrievalUnavailable:
                         self._rerank_available = False
                     else:
                         self._rerank_available = True
@@ -350,7 +491,7 @@ class HybridCourseRAG(CourseRAG):
         if self._rerank_available:
             try:
                 return await remote_json(self.repo, cache, execution, "rerank", payload), RERANKER_MODEL
-            except PipelineError:
+            except RetrievalUnavailable:
                 self._rerank_available = False
         model = get_model("qwen3.8-27b")
         import json
@@ -368,8 +509,8 @@ class HybridCourseRAG(CourseRAG):
             if choice["finish_reason"] != "stop":
                 raise ValueError
             return _strict_json(choice["message"]["content"]), model.MODEL.model_id
-        except (ValueError, KeyError, TypeError, IndexError):
-            raise PipelineError("The fallback reranker did not return a complete ranking.") from None
+        except (ValueError, KeyError, TypeError, IndexError, PipelineError):
+            raise RetrievalUnavailable('reranker_schema_error') from None
 
     async def prepare(self, jobs, execution, *, vectors=None, visual_encoder=None):
         locks = getattr(execution, '_retrieval_locks', None)
@@ -403,7 +544,7 @@ class HybridCourseRAG(CourseRAG):
                     visual_encoder=visual_encoder if self.saved.get('visual_collection') else None)
                 prefetched = {query: {kind: values[i] for kind, values in batch.items()}
                               for i, query in enumerate(pending_queries)}
-            except (PipelineError, KeyError, TypeError, OSError):
+            except RetrievalUnavailable:
                 logger.info('Retrieval query batching unavailable | fallback=individual_queries')
 
         async def one(key, job):
@@ -423,14 +564,14 @@ class HybridCourseRAG(CourseRAG):
             rankings, adaptations = [lexical], []
             try:
                 if not self.saved["collection"]:
-                    raise PipelineError("This collection has image embeddings only.")
+                    raise RetrievalUnavailable('text_collection_unavailable')
                 vector = (prefetched[query]['text'] if query in prefetched else
                           (await query_vectors(self.repo, [query], execution, vectors))['text'][0])
                 result = await qdrant(vectors, "POST", f"/collections/{self.saved['collection']}/points/query",
                     {"query": vector, "limit": 20, "with_payload": True,
                      "filter": {"must": [{"key": "course", "match": {"value": job["course"]}}]}})
                 rankings.append([p["payload"]["chunk_id"] for p in result["points"]])
-            except (PipelineError, KeyError, TypeError):
+            except RetrievalUnavailable:
                 adaptations.append("embedding_or_vector_search_failed_bm25_fallback")
             visual_status = self.saved.get("visual_status", "disabled")
             if self.saved.get("visual_collection"):
@@ -480,7 +621,11 @@ class HybridCourseRAG(CourseRAG):
                     reranked = iter([text_ordered[r["index"]] for r in sorted(results, key=lambda r: -r["relevance_score"])
                                      if r['relevance_score'] > 0])
                     ordered = [next(reranked, c) if c in text_ordered else c for c in ordered]
-                except (PipelineError, ValueError, KeyError, TypeError):
+                except RetrievalUnavailable:
+                    adaptations.append("reranker_failed_rrf_fallback")
+                except PipelineError:
+                    raise
+                except (ValueError, KeyError, TypeError):
                     adaptations.append("reranker_failed_rrf_fallback")
             selected, used = [], 0
             for chunk_id in ordered:

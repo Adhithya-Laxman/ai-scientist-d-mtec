@@ -100,15 +100,12 @@ def parse_lenient(text):
     Handles code fences, text around the object, LaTeX backslashes left unescaped and
     raw newlines inside strings. A missing limitation field is filled with "".
     """
+    from ai_scientist.pipeline import _strict_json
     body = (text or "").strip()
-    start, end = body.find("{"), body.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("no JSON object")
-    body = body[start:end + 1]
     try:
-        value = json.loads(body, strict=False)
+        value = _strict_json(body)
     except json.JSONDecodeError:
-        value = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", body), strict=False)
+        value = _strict_json(re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", body))
     if isinstance(value, dict) and isinstance(value.get("answers"), list):
         for item in value["answers"]:
             if isinstance(item, dict):
