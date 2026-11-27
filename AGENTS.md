@@ -1,5 +1,58 @@
 # AI Scientist: D-MTEC
 
+## Payload storage: references only, never duplicate images or vectors
+
+For every implementation, store each image and embedding payload once in a
+private immutable content-addressed store. Persist question/document IDs plus
+verified content hashes and reference IDs in logs, metadata, JSON, CSV and
+serialized request bodies; never repeat base64 images, image bytes, embedding
+arrays or source documents in those records. Preserve media type, dimensions,
+encoder/model/input identity and exact hydration needed for execution/recovery.
+Question ID alone does not identify a particular image or embedding version.
+Test every writer path, including root arrays, escaped strings and exports;
+request retries and model/tool variants must reuse the same stored object.
+
+On storage audits, inspect hashes/counts only and actively reclaim verified
+closed duplicates. Never prune a live/shared object store from a reference scan:
+an object can be published before its referencing checkpoint commits. Keep
+active writers, required vector indexes, raw audit evidence, successful caches,
+request journals and pinned results intact. Use locks, byte-identical sharing
+or lossless verified reference migration, with a private recovery journal.
+Document retained exceptions precisely; do not claim reference-only coverage
+when legacy/raw writers still bypass it. Never restart a run for storage work.
+
+## Authorized runs: continuous progress and immediate recovery
+
+### Runtime fixes belong in application source
+
+When running the main script exposes an issue, implement the fix in the
+maintained application source and cover it with a relevant synthetic regression
+test. Future normal runs must receive the fix through the application itself.
+Do not implement a runtime fix only in recovery files, diagnostic scripts,
+launch wrappers, or frozen runtime copies. Recovery tooling may preserve saved
+progress and deploy a tested source fix; it must not substitute for fixing the
+application. Do not add recovery machinery to work around a source bug.
+An explicit human stop suspends automatic recovery and resume until the human
+authorizes starting again.
+
+The human's highest operational priority is avoiding preventable idle time.
+When an authorized run fails, actively diagnose and repair it in the same turn;
+do not merely publish repeated blocked-status messages. Preserve completed
+results, original identities, cached solver/tokenizer/grade outputs and every
+spent allowance. Test the fix, then resume only the failed stage/batch through
+the guarded launcher after verifying the exact old worker is dead. Never replay
+a consumed/unknown launch or hot-edit a frozen active runtime. A changed runtime
+requires a newly frozen compatible continuation with parent lineage.
+
+Act on authorization already given; do not ask again. On 22 November 2026 the
+human explicitly approved `deepseek-v4.1-flash-1017` for the hybrid coach and
+practice panel. Preserve the original exam model IDs, judge, endpoint, three
+credentials, shared 45 starts/minute and finite retry/step budgets. Escalate a
+genuinely unresolved blocker once, clearly, while continuing independent work.
+Keep the existing thirty-minute recovery monitor active through recoverable
+failures; after paper stages begin report every check. Never claim zero downtime
+or successful recovery without fresh process and checkpoint evidence.
+
 ## Explicit user instruction: no dataset reading or analysis
 
 **DO NOT READ OR ANALYZE THE QUESTIONS, DATA, OR SOLUTIONS.**
@@ -120,8 +173,14 @@ new output after local inspection. Do not delete or overwrite data automatically
   not prove absence from a model's pretraining data.
 - Preserve original question information, necessary figures, and shared context.
   Unattended preparation retains both page images and literal text, using
-  automatic transcription for scans. Vision models receive images; text-only
-  models receive text without generated figure interpretations. Image-dependent
+  automatic transcription for scans. Vision models receive original images.
+  On 26 November 2026 the human authorized C3 figure descriptions for text-only
+  models: generate literal descriptions from question images only, using the
+  designated vision-capable author, without solving or filling missing details.
+  Cache by question text, image content, author and prompt; label descriptions
+  as generated and potentially inaccurate, preserve original text, and record
+  unavailable descriptions. Apply to future work without retrying old outcomes
+  or changing an active frozen runtime. Image-dependent
   questions remain in the full-paper score denominator; record omitted visual
   information as an input limitation instead of removing those questions.
   Track model/version, prompt/configuration, allowed tools/context, token and
