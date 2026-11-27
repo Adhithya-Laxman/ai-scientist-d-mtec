@@ -111,9 +111,10 @@ def _strict_json(text):
             return json.loads(repaired, object_pairs_hook=pairs, parse_constant=invalid)
 
 
-def _strategy(name, prompt):
+def _strategy(name, prompt, *, response_format=None):
     return SimpleNamespace(NAME=name, PROMPT=prompt, __file__=prompts.__file__,
-                           build_request=lambda model, paper: model.build_request(paper, prompt))
+        build_request=lambda model, paper: {**model.build_request(paper, prompt),
+            **({'response_format': response_format} if response_format is not None else {})})
 
 
 def _packet(documents, text=""):

@@ -177,7 +177,7 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
             def handler(request):
                 body = json.loads(request.content)
                 if request.url.path.endswith("/tokenize"):
-                    return httpx.Response(404, text="Synthetic router has no tokenizer route")
+                    return httpx.Response(200, json={"count": 1000, "max_model_len": 65536, "tokens": [1] * 1000})
                 if body["max_tokens"] > 40000:
                     message = 'litellm.BadRequestError: Hosted_vllmException - {"error":{"message":"max_tokens=65536 cannot be greater than max_model_len=40000. Please request fewer output tokens."}}'
                     return httpx.Response(400, json={"error": {"message": message}})
@@ -197,6 +197,44 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state["effective_settings"]["max_tokens"], 39000)
             self.assertEqual(state["budget"]["context_tokens"], 40000)
             self.assertIn("provider_model_context_ceiling", state["adaptations"])
+
+    async def test_image_fallback_to_unknown_text_budget_does_not_reintroduce_max_tokens(self):
+        from ai_scientist.documents import PreparedPaper
+        completions = []
+        def handler(request):
+            body = json.loads(request.content)
+            image = isinstance(body['messages'][0]['content'], list)
+            if request.url.path.endswith('/tokenize'):
+                return (httpx.Response(200, json={'count': 100, 'max_model_len': 262144,
+                        'tokens': [1] * 100}) if image else httpx.Response(405))
+            completions.append(body)
+            if image:
+                return httpx.Response(400, json={'error': {'message':
+                    'Image input is not supported by this deployment.'}})
+            return httpx.Response(200, json={'choices': [
+                {'message': {'content': 'Invented answer'}, 'finish_reason': 'stop'}]})
+        async def sleep(_):
+            await asyncio.sleep(0)
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            paper = PreparedPaper('invented', 'images', 'Invented question.',
+                (Path('invented.png'),), 'invented-fp', (b'invented-image-bytes',))
+            async with Execution('invented', options=RunOptions(remote_tokenizer=True,
+                    provider_budget_fallback=True), transport=httpx.MockTransport(handler),
+                    sleep=sleep) as execution:
+                directory = await run_prepared([(repo/'data/paper.pdf', paper)],
+                    ['gemma4-31b'], repo=repo, run_id='image-to-server-budget', execution=execution)
+            record = json.loads(next((directory/'jobs').glob('*.json')).read_text())
+            state = json.loads(next((directory/'states').glob('*.json')).read_text())
+            self.assertEqual(record['status'], 'success')
+            self.assertEqual(record['input_mode'], 'markdown')
+            self.assertEqual(len(completions), 2)
+            self.assertEqual(completions[0]['max_tokens'], 262044)
+            self.assertNotIn('max_tokens', completions[1])
+            self.assertNotIn('max_tokens', state['effective_settings'])
+            self.assertIn('images_rejected_text_fallback', state['adaptations'])
 
     async def test_provider_input_overflow_is_labelled_for_question_batch_recovery(self):
         from ai_scientist.documents import PreparedPaper
@@ -218,7 +256,7 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
             row = json.loads(next((output/"jobs").glob("*.json")).read_text())
             self.assertEqual(row["error_category"], "context_limit")
 
-    async def test_provider_without_tokenize_uses_labelled_server_budget_and_adapts_context_error(self):
+    async def test_provider_without_tokenize_uses_server_budget_without_overrequesting_context(self):
         from ai_scientist.documents import PreparedPaper
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
@@ -228,7 +266,7 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(request.content)
                 if request.url.path.endswith("/tokenize"):
                     return httpx.Response(400, text="inference error: BadRequest - no parser registered matching path suffix for: /tokenize")
-                if body["max_tokens"] > 7192:
+                if body.get("max_tokens", 0) > 7192:
                     return httpx.Response(400, json={"error": {"message": "This model's maximum context length is 8192 tokens. However, you requested 263144 tokens (1000 in the messages, 262144 in the completion)."}})
                 return httpx.Response(200, json={"choices": [{"message": {"content": "Synthetic answer"}, "finish_reason": "stop"}],
                                                 "usage": {"prompt_tokens": 1000, "completion_tokens": 10}})
@@ -242,10 +280,11 @@ class PipelineRunnerTests(unittest.IsolatedAsyncioTestCase):
             state = json.loads(next((output/"states").glob("*.json")).read_text())
             row = json.loads(next((output/"jobs").glob("*.json")).read_text())
             self.assertEqual(row["status"], "success")
-            self.assertEqual(state["effective_settings"]["max_tokens"], 7192)
+            self.assertNotIn("max_tokens", state["effective_settings"])
             self.assertEqual(state["budget"]["budget_policy"], "provider_enforced")
-            self.assertEqual(state["budget"]["context_tokens"], 8192)
+            self.assertEqual(state["budget"]["context_tokens"], 262144)
             self.assertEqual(state["budget"]["input_tokens"], 1000)
+            self.assertEqual(state["budget"]["input_count_source"], "provider_reported_usage")
             self.assertIn("tokenize_unavailable_provider_budget", state["adaptations"])
 
     async def test_explicit_registry_cohort_records_every_chat_adapter_job(self):

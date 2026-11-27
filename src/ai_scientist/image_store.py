@@ -8,7 +8,8 @@ import tempfile
 
 from ai_scientist import PipelineError
 
-IMAGE = re.compile(r'data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+')
+IMAGE = re.compile(r'data:image(?:/|\\/)[A-Za-z0-9.+-]+;base64,'
+                   r'(?=[A-Za-z0-9+/=]|\\/)[A-Za-z0-9+/=]*(?:\\/[A-Za-z0-9+/=]*)*')
 REFERENCE = re.compile(r'local-image:sha256:([0-9a-f]{64})(?![0-9a-f])')
 MARKER = '_local_image_store'
 
@@ -88,9 +89,9 @@ def _map(value, transform):
 
 def compact(path, value):
     repo = _repo(path)
-    if repo is None or not isinstance(value, dict):
+    if repo is None:
         return value
-    if MARKER in value:
+    if isinstance(value, dict) and MARKER in value:
         raise PipelineError('Refuse to save unresolved image checkpoint metadata.')
     images = {}
 
@@ -102,7 +103,10 @@ def compact(path, value):
 
     result = _map(value, lambda text: IMAGE.sub(replace, text))
     if images:
-        result[MARKER] = 1
+        if isinstance(result, dict):
+            result[MARKER] = 1
+        else:
+            result = {MARKER: 2, 'value': result}
     return result
 
 
@@ -110,7 +114,9 @@ def hydrate(path, value):
     if not isinstance(value, dict) or MARKER not in value:
         return value
     repo = _repo(path)
-    if repo is None or type(value[MARKER]) is not int or value[MARKER] != 1:
+    version = value[MARKER]
+    if (repo is None or type(version) is not int or version not in {1, 2}
+            or version == 2 and (set(value) != {MARKER, 'value'} or not isinstance(value['value'], (list, str)))):
         raise PipelineError('Invalid local image checkpoint metadata.')
     images = {}
 
@@ -126,5 +132,4 @@ def hydrate(path, value):
             raise PipelineError('Malformed local image reference; no replay is allowed.')
         return expanded
 
-    return _map({k: v for k, v in value.items() if k != MARKER},
-                expand)
+    return _map(value['value'] if version == 2 else {k: v for k, v in value.items() if k != MARKER}, expand)

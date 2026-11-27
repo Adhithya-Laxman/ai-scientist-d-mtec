@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 
 from ai_scientist import PipelineError
@@ -42,6 +43,41 @@ class ImageStoreTests(unittest.TestCase):
         write_json(path, original)
         self.assertNotIn(image, path.read_text())
         self.assertEqual(read_json(path), original)
+
+    def test_list_and_string_roots_share_images_and_restore_their_exact_types(self):
+        image = 'data:image/png;base64,c3ludGhldGlj'
+        values = [[{'image':image}, image], 'Before '+image+' after', [], 'No image']
+        for index, value in enumerate(values):
+            path = self.repo/'results/root-types'/f'{index}.json'
+            write_json(path, value)
+            stored = json.loads(path.read_text())
+            self.assertNotIn(image, path.read_text())
+            self.assertEqual(read_json(path), value)
+            if index < 2:
+                self.assertEqual(stored['_local_image_store'], 2)
+        self.assertEqual(len(list((self.repo/'results/request-images').glob('*/*.gz'))), 1)
+
+    def test_escaped_slash_uris_restore_exact_serialized_json_and_literal_escaping(self):
+        image = 'data:image/png;base64,/w=='
+        escaped = image.replace('/', '\\/')
+        value = [{'body':json.dumps({'url':image}).replace('/', '\\/')}, escaped, escaped]
+        path = self.repo/'results/escaped.json'
+        write_json(path, value)
+        self.assertNotIn('data:image', path.read_text())
+        self.assertEqual(read_json(path), value)
+        self.assertEqual(len(list((self.repo/'results/request-images').glob('*/*.gz'))), 1)
+
+    def test_large_image_compaction_does_not_allocate_regex_state_per_base64_character(self):
+        image = 'data:image/png;base64,'+'A'*1_000_000
+        path = self.repo/'results/large-image.json'
+        tracemalloc.start()
+        try:
+            write_json(path, [image])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 32*1024**2)
+        self.assertEqual(read_json(path), [image])
 
     def test_missing_or_corrupt_image_refuses_replay(self):
         path = self.repo/'results/synthetic-preflight/token.json'

@@ -181,6 +181,7 @@ class Execution:
             try:
                 async with self.semaphore:
                     await self.limiter.wait()
+                    self._request_counts["models"] = self._request_counts.get("models", 0) + 1
                     response = await self.client.get("models")
                 if response.status_code == 200:
                     try:
@@ -344,7 +345,7 @@ def _image_rejected(message):
 
 def _context_counts(message):
     context = re.search(r"maximum context length(?: is|:)\s*([0-9]+)", message, re.I)
-    inputs = re.search(r"([0-9]+) in (?:the )?(?:messages|prompt)|(?:prompt contains|input length[: (]+)\s*([0-9]+)", message, re.I)
+    inputs = re.search(r"([0-9]+) in (?:the )?(?:messages|prompt)|(?:prompt contains(?: at least)?|input length[: (]+)\s*([0-9]+)", message, re.I)
     if context and inputs:
         return int(context[1]), int(next(value for value in inputs.groups() if value is not None))
     return None
@@ -367,11 +368,21 @@ def _parameter_adaptation(payload, message):
     if match and 0 < int(match[1]) < payload.get("max_tokens", 0):
         updated["max_tokens"] = int(match[1])
         return updated, "provider_output_ceiling"
-    for name in ("temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "reasoning_effort", "chat_template_kwargs"):
+    for name in ("temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "reasoning_effort", "chat_template_kwargs", "response_format"):
         if name in updated and re.search(r"(?:unsupported|unknown|unrecognized|not supported).{0,60}\b" + name + r"\b|\b" + name + r"\b.{0,60}(?:unsupported|not supported)", message, re.I):
             del updated[name]
             return updated, "unsupported_parameter_" + name
     return None, None
+
+
+def _budget_payload(payload, plan):
+    payload = dict(payload)
+    if plan.get("budget_policy") == "provider_enforced":
+        # An unknown prompt count cannot leave the whole context available for output.
+        payload.pop("max_tokens", None)
+    else:
+        payload["max_tokens"] = plan["max_output_tokens"]
+    return payload
 
 
 async def run(inputs, model_keys, **kwargs):
@@ -429,7 +440,7 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                     payload = strategy.build_request(model, delivered)
                     plan = (await execution.budget(model, delivered, payload, repo, run_id) if options.remote_tokenizer
                             else budgets.plan_budget(model, delivered, payload, (deployment_limits or {}).get(model.MODEL.key), input_counter))
-                    payload["max_tokens"] = plan["max_output_tokens"]
+                    payload = _budget_payload(payload, plan)
                     payloads[key], plans[key] = payload, {**plan, "adaptations": adaptations + plan.get("adaptations", [])}
                     break
                 except UnsupportedInput as error:
@@ -540,6 +551,10 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                                 record.update(status="error", error_category="invalid_response")
                         else:
                             record.update(status="error", error_category=f"http_{response.status_code}")
+                            if response.status_code in {400, 422}:
+                                _, unsupported = _parameter_adaptation(payload, response.text)
+                                if unsupported == 'unsupported_parameter_response_format':
+                                    record['error_category'] = 'unsupported_response_format'
                             retry = response.status_code in {408, 425, 429, 500, 502, 503, 504}
                             counts = _context_counts(response.text) if response.status_code in {400, 413, 422} else None
                             if counts and counts[1] >= counts[0]:
@@ -555,7 +570,7 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                                     try:
                                         plan = (await execution.budget(model, delivered, updated, repo, run_id) if options.remote_tokenizer
                                             else budgets.plan_budget(model, delivered, updated, (deployment_limits or {}).get(model.MODEL.key), input_counter))
-                                        updated["max_tokens"] = plan["max_output_tokens"]
+                                        updated = _budget_payload(updated, plan)
                                         state["budget"] = plan
                                         record["input_mode"] = "markdown"
                                         reason = "images_rejected_text_fallback"
@@ -563,7 +578,8 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                                         updated = None
                                 if updated is not None:
                                     payload = updated
-                                    state["budget"]["max_output_tokens"] = updated["max_tokens"]
+                                    if "max_tokens" in updated:
+                                        state["budget"]["max_output_tokens"] = updated["max_tokens"]
                                     if reason == "provider_context_ceiling":
                                         context = int(re.search(r"maximum context length(?: is|:)\s*([0-9]+)", response.text, re.I)[1])
                                         state["budget"].update(context_tokens=context, input_tokens=context-updated["max_tokens"],

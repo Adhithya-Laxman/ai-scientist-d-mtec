@@ -25,8 +25,10 @@ def _load(repo, path, expected):
 
 
 def _validate_proofs(repo, proofs):
-    for proof in proofs:
-        source=repo/proof['path'];require_private(repo,[source])
+    proofs=list(proofs)
+    sources=[repo/proof['path'] for proof in proofs]
+    if sources:require_private(repo,sources)
+    for proof,source in zip(proofs,sources):
         if file_hash(source)!=proof['sha256']:raise PipelineError('Provider budget source changed.')
 
 
@@ -98,4 +100,4 @@ async def plan(execution, model, payload, repo):
             'request_identity':key,'validation_constraints':constraints,
             'evidence':admission.get('proofs',[])+limit.get('proofs',[]),
             'adaptations':['tokenize_unavailable_provider_budget'],
-            'verification':'Admission counts are separate from reported usage. New payloads can require a first validation correction.'}
+            'verification':'Admission counts are separate from reported usage. Without an exact input count, the output ceiling is metadata only; the request omits max_tokens so the provider budgets its remaining context.'}

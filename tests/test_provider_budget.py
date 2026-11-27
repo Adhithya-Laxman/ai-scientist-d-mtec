@@ -5,9 +5,42 @@ import httpx
 from ai_scientist import PipelineError
 from ai_scientist.documents import PreparedPaper
 from ai_scientist.runner import Execution,RunOptions,run_prepared
-from ai_scientist.storage import fingerprint
+from ai_scientist.storage import fingerprint, read_json
 
 class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unknown_prompt_count_does_not_request_the_entire_context_as_output(self):
+        calls = []
+        async def sleep(_):
+            await asyncio.sleep(0)
+        def api(request):
+            body = json.loads(request.content)
+            if request.url.path.endswith('/tokenize'):
+                return httpx.Response(405)
+            calls.append(body)
+            if body.get('max_tokens', 0) + 8865 > 262144:
+                return httpx.Response(400, json={'error': {'message':
+                    'maximum context length is 262144 tokens (8865 in the messages)'}})
+            return httpx.Response(200, json={'choices': [
+                {'message': {'content': 'Invented answer'}, 'finish_reason': 'stop'}]})
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            paper = PreparedPaper('invented', 'markdown', 'Invented question.', (), 'invented-fp')
+            async with Execution('invented', options=RunOptions(max_attempts=1,
+                    remote_tokenizer=True, provider_budget_fallback=True),
+                    transport=httpx.MockTransport(api), sleep=sleep) as execution:
+                directory = await run_prepared([(repo/'data/paper.pdf', paper)],
+                    ['gemma4-31b'], repo=repo, run_id='unknown-input-budget', execution=execution)
+            record = read_json(next((directory/'jobs').glob('*.json')))
+            self.assertEqual(record['status'], 'success')
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn('max_tokens', calls[0])
+            self.assertEqual(calls[0]['temperature'], 1)
+            state = read_json(next((directory/'states').glob('*.json')))
+            self.assertEqual(state['budget']['budget_policy'], 'provider_enforced')
+            self.assertIsNone(state['budget']['input_tokens'])
+
     async def test_admission_constraints_and_deployment_caps_are_reused_without_usage_probes(self):
         full=[]
         def api(request):
@@ -24,15 +57,23 @@ class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
             repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
             (repo/'.gitignore').write_text('data/\nresults/\n')
             paper=PreparedPaper('invented','markdown','Invented question.',(),'invented-fp')
+            from ai_scientist.provider_budget import remember
+            from ai_scientist.models.registry import get_model
+            from ai_scientist.runner import BASE_URL
+            from ai_scientist.strategies import baseline
+            source=repo/'results/synthetic-admission.json';source.parent.mkdir()
+            source.write_text('Synthetic validation: 1000 input tokens in a 40000-token context.')
+            payload=get_model('apertus-meditronfo').build_request(paper,baseline.PROMPT)
+            remember(repo,BASE_URL,payload,source,context=40000,output=40000,count=1000)
             for name,resume in [('first',False),('second',False),('first',True),('second',True)]:
                 async with Execution('invented',options=RunOptions(remote_tokenizer=True,provider_budget_fallback=True),transport=httpx.MockTransport(api),sleep=sleep) as execution:
                     directory=await run_prepared([(repo/'data/paper.pdf',paper)],['apertus-meditronfo'],repo=repo,run_id=name,resume=resume,execution=execution)
                 record=json.loads(next((directory/'jobs').glob('*.json')).read_text())
                 self.assertEqual(record['status'],'success')
                 self.assertEqual(record['prompt_tokens'],65000)
-            self.assertEqual(full,[65536,40000,39000,39000])
+            self.assertEqual(full,[39000,39000])
             proof=next((repo/'data/cache/provider_budgets/v2/admissions').glob('*.json'))
-            constraint=json.loads(proof.read_text())
+            constraint=read_json(proof)
             self.assertEqual(constraint['constraints'],[{'context':40000,'input':1000,'remaining':39000}])
             source=repo/constraint['proofs'][0]['path'];source.write_text('changed admission evidence')
             async with Execution('invented',options=RunOptions(remote_tokenizer=True,provider_budget_fallback=True),transport=httpx.MockTransport(api),sleep=sleep) as execution:
@@ -49,7 +90,7 @@ class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
         def api(request):
             calls.append(request.url.path)
             if request.url.path.endswith('/tokenize'):return httpx.Response(404)
-            self.assertEqual(json.loads(request.content)['max_tokens'],30000)
+            self.assertNotIn('max_tokens',json.loads(request.content))
             return httpx.Response(200,json={'choices':[{'message':{'content':'Invented answer'},'finish_reason':'stop'}]})
         async def sleep(_):await asyncio.sleep(0)
         with tempfile.TemporaryDirectory() as folder:
@@ -107,7 +148,7 @@ class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
             from ai_scientist.runner import BASE_URL
             remember(repo,BASE_URL,payload,source,context=40000,count=1000)
             path=next((repo/'data/cache/provider_budgets/v2/admissions').glob('*.json'))
-            value=json.loads(path.read_text());value.pop('fingerprint');value['identity']='different-request'
+            value=read_json(path);value.pop('fingerprint');value['identity']='different-request'
             path.write_text(json.dumps({**value,'fingerprint':fingerprint(value)}))
             async with Execution('invented') as execution:
                 with self.assertRaises(PipelineError):await plan(execution,get_model('apertus-meditronfo'),payload,repo)
@@ -117,17 +158,26 @@ class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
         def api(request):
             body=json.loads(request.content)
             if request.url.path.endswith('/tokenize'):return httpx.Response(404)
-            calls.append(body['max_tokens'])
-            if body['max_tokens']>30000:return httpx.Response(400,json={'error':{'message':'max_tokens=131072 cannot be greater than max_model_len=30000'}})
+            calls.append(body.get('max_tokens'))
+            if body.get('max_tokens',0)>30000:return httpx.Response(400,json={'error':{'message':'max_tokens=131072 cannot be greater than max_model_len=30000'}})
             return httpx.Response(200,json={'choices':[{'message':{'content':'Invented answer'},'finish_reason':'stop'}]})
         async def sleep(_):await asyncio.sleep(0)
         with tempfile.TemporaryDirectory() as folder:
             repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
             (repo/'.gitignore').write_text('data/\nresults/\n')
+            from ai_scientist.provider_budget import remember
+            from ai_scientist.models.registry import get_model
+            from ai_scientist.runner import BASE_URL
+            source=repo/'results/synthetic-output-cap.json';source.parent.mkdir()
+            source.write_text('Synthetic deployment output limit: 30000 tokens.')
+            remember(repo,BASE_URL,{'model':get_model('meditron-chuv-dpo').MODEL.model_id},source,
+                     context=30000,output=30000)
             async with Execution('invented',options=RunOptions(remote_tokenizer=True,provider_budget_fallback=True),transport=httpx.MockTransport(api),sleep=sleep) as execution:
                 for name in ('one','two'):
                     paper=PreparedPaper(name,'markdown',name+' invented question',(),name)
-                    await run_prepared([(repo/'data/paper.pdf',paper)],['meditron-chuv-dpo'],repo=repo,run_id=name,execution=execution)
-            self.assertEqual(calls,[131072,30000,30000])
+                    directory=await run_prepared([(repo/'data/paper.pdf',paper)],['meditron-chuv-dpo'],repo=repo,run_id=name,execution=execution)
+                    state=read_json(next((directory/'states').glob('*.json')))
+                    self.assertEqual(state['budget']['max_output_tokens'],30000)
+            self.assertEqual(calls,[None,None])
 
 if __name__=='__main__':unittest.main()
