@@ -66,6 +66,31 @@ class ResizeTests(unittest.TestCase):
         self.add_case('coaching-easy-3', '3')
         self.manifest = manifest
 
+    def test_latest_successful_version_can_follow_an_identical_rejected_draft(self):
+        from copy import deepcopy
+        from ai_scientist_harness.optimizer_course_resize import _accepted
+        folder=self.course/'generation/coaching-easy-1'
+        case=read_json(folder/'accepted.json')['value']
+        _bind(self.repo,folder/'draft-version-1.json',case)
+        old_call=next((folder/'calls').glob('*.json'));call=read_json(old_call)
+        old=self.repo/'results'/call['run_id'];new_run='pipe-'+'5'*64;new_job='5'*64
+        metadata=dict(call,run_id=new_run,job_id=new_job,role='independent-key-check-version-1')
+        write_json(folder/'calls'/(new_run+'.json'),metadata)
+        config=read_json(old/'config.json');config['strategy']=metadata['role']
+        write_json(self.repo/'results'/new_run/'config.json',config)
+        job=read_json(old/'jobs'/(call['job_id']+'.json'))
+        write_json(self.repo/'results'/new_run/'jobs'/(new_job+'.json'),dict(job,run_id=new_run,job_id=new_job))
+        write_json(self.repo/'results'/new_run/'states'/(new_job+'.json'),{})
+        job['answer_markdown']='{"valid":false,"reasons":["Invented earlier rejection"]}'
+        write_json(old/'jobs'/(call['job_id']+'.json'),job)
+        generation=read_json(self.course/'generation-config.json')['value']
+        evidence,_=_accepted(self.repo,folder,'invented','coaching-easy-1','qwen3.8-27b',generation['configuration'],self.code)
+        self.assertEqual(evidence['semantic_versions_used'],2)
+        self.assertEqual(len(evidence['calls']),2)
+        write_json(self.repo/'results'/new_run/'jobs'/(new_job+'.json'),dict(job,run_id=new_run,job_id=new_job))
+        with self.assertRaises(PipelineError):
+            _accepted(self.repo,folder,'invented','coaching-easy-1','qwen3.8-27b',generation['configuration'],self.code)
+
     def add_case(self, slot, token):
         folder = self.course/'generation'/slot
         case = {'id': slot, 'course_id': 'invented', 'family': slot, 'split': slot.split('-')[0],

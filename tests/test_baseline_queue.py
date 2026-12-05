@@ -1,0 +1,113 @@
+import asyncio
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock,patch
+from ai_scientist import PipelineError
+from ai_scientist.storage import write_json,read_json,file_hash
+from ai_scientist_harness import baseline_queue as queue
+
+class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
+    def test_missing_empty_and_failed_answers_are_not_validated_zeros(self):
+        for answer,status in [(None,'missing_answer'),({'answerable':False,'final_answer':7},'unanswered'),
+                ({'answerable':True,'final_answer':''},'empty_answer'),
+                ({'answerable':True,'final_answer':0},'ready'),
+                ({'answerable':True,'worked_solution':'attempt'},'ready')]:
+            self.assertEqual(queue.answer_status(answer),status)
+        self.assertEqual(queue.current_models(dict(models=['a','b','c'],skipped=['b'],deployment_unavailable=['c'])),['a'])
+
+    def test_scheduler_continuation_preserves_config_and_rejects_scientific_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);root=repo/'new';root.mkdir();path=repo/'old/config.json'
+            old=dict(code={'ai_scientist/batching.py':'old','runner':'same'},models=['a'],attempts=1)
+            write_json(path,old);digest=file_hash(path)
+            identity={**old,'code':{**old['code'],'ai_scientist/batching.py':'new'}}
+            plan=dict(scheduler_parent={'code':old['code'],'configs':{'old/config.json':digest}},pins={'old/config.json':digest})
+            queue.save_identity(repo,root,path,identity,plan)
+            self.assertEqual(file_hash(path),digest)
+            self.assertTrue((root/'old-scheduler.json').exists())
+            for bad in [{**identity,'models':['b']},{**identity,'attempts':2},
+                        {**identity,'code':{**identity['code'],'runner':'changed'}}]:
+                with self.assertRaises(PipelineError):queue.save_identity(repo,root,path,bad,plan)
+            plan['scheduler_parent']['configs']={}
+            with self.assertRaises(PipelineError):queue.save_identity(repo,root,path,identity,plan)
+
+    async def test_scope_rate_gate_and_failure_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);root=repo/'queue';root.mkdir()
+            plan=dict(tasks=[dict(paper=n,run_id=f'invented-{n}') for n in [11,12,13,15,16,17,18]],
+                blocked_papers={'14':'unverified_question_source'},credential_slots=[1,2],credential_rates=[15,15],
+                protocol='structured-baseline-v1-frozen-pilot-judge-v1',code=queue._code(),models=['invented'],pins={},
+                wait_process=dict(pid=999999999,process_start_ticks=1),wait_pilots=[])
+            write_json(root/'plan.json',plan)
+            events=[]
+            async def run(repo,root,task,plan,execution):
+                events.append(task['paper']);await asyncio.sleep(0)
+                if task['paper']==12:raise PipelineError('synthetic')
+                return dict(status='complete',counts={'validated':1})
+            execution=type('Execution',(),dict(credential_count=2,credential_rates=[15,15]))()
+            with patch.object(queue,'run_paper',side_effect=run):await queue.run_queue(repo,root,execution)
+            self.assertEqual(events,[11,12,13,15,16,17,18]);state=read_json(root/'status.json')
+            self.assertEqual(state['tasks']['14']['status'],'blocked');self.assertEqual(state['tasks']['12']['status'],'failed')
+            plan['parallel_with_exam']=True;write_json(root/'plan.json',plan);events.clear()
+            with patch.object(queue,'run_paper',side_effect=run),patch.object(queue,'alive',return_value=True):
+                await queue.run_queue(repo,root,execution)
+            self.assertEqual(events,[11,12,13,15,16,17,18])
+            gate=read_json(root/'exam-gate.json');self.assertFalse(gate['worker_exited']);self.assertTrue(gate['parallel_with_exam'])
+            plan['parallel_with_exam']='yes'
+            with self.assertRaises(PipelineError):queue.verify_plan(repo,plan)
+            plan['parallel_with_exam']=True
+
+            plan['tasks'].append(dict(paper=19));write_json(root/'plan.json',plan)
+            with self.assertRaises(PipelineError):await queue.run_queue(repo,root,execution)
+            plan['tasks'].pop()
+            plan['credential_slots']=[1,2,3];plan['credential_rates']=[15,15,15]
+            queue.verify_plan(repo,plan)
+            plan['credential_rates']=[30,15,15]
+            with self.assertRaises(PipelineError):queue.verify_plan(repo,plan)
+            plan['credential_slots']=[2,3]
+            with self.assertRaises(PipelineError):queue.verify_plan(repo,plan)
+
+    async def test_frozen_judge_keeps_true_zero_and_never_grades_missing_or_transport(self):
+        import json
+        import subprocess
+        from types import SimpleNamespace
+        from ai_scientist.pipeline import _checkpoint
+        from ai_scientist.documents import PreparedPaper
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\ndata/\n')
+            pilot=repo/'results/optimizer-pilots/invented';original=repo/'results/parent/papers/invented/preprocessed.json'
+            prepared=dict(documents={'questions':{'source':'data/synthetic.pdf'}},texts={'questions':'invented'},grading_artifacts={})
+            _checkpoint(repo,original,prepared)
+            write_json(repo/'results/parent/config.json',dict(limits={},author='invented-author',judge='invented-judge',schema_attempts=1))
+            write_json(pilot/'config.json',dict(signature={'paper_entry':{'config':'results/parent/config.json','prepared':str(original.relative_to(repo))}},plan={'corrected_grading':{},'papers':[{'number':11}]}))
+            write_json(pilot/'inputs/correction/manifest.json',{'judge_prompt_sha256':'invented'})
+            task=dict(paper=11,pilot=str(pilot.relative_to(repo)),run_id='invented-baseline')
+            directory=repo/'results/pipelines/invented-baseline';paper=directory/'papers/invented'
+            guide=dict(questions=[{'id':'Q1'},{'id':'Q2'}],criteria=[{'question_id':q,'rubric_item':q,'max_points':1} for q in ['Q1','Q2']])
+            write_json(paper/'rubric/grading.json',guide)
+            answer=dict(question_id='Q1',answerable=True,final_answer=0,worked_solution='0')
+            records=[dict(model_key='a',status='success',answer_markdown=json.dumps({'answers':[answer]})),
+                     dict(model_key='b',status='error',error_category='http_401',answer_markdown='')]
+            question=PreparedPaper('invented','markdown','invented',(),'invented')
+            fake=SimpleNamespace(check_guide=lambda *a:None,baseline=AsyncMock(return_value={}),records=lambda b:iter(records),
+                                 documents=lambda p:{'questions':SimpleNamespace(as_paper=lambda **kw:question)})
+            judge=AsyncMock(return_value={'grades':[{'rubric_item':'Q1','awarded_points':0,'max_points':1}]})
+            def install(*args):
+                queue.grading.judge_answer=judge;queue.grading.grade_packet=lambda *args:question
+                return {'judge_prompt_sha256':'invented'}
+            execution=SimpleNamespace(options=SimpleNamespace(max_attempts=1))
+            fake.repo=repo;fake.directory=directory;fake.execution=execution;fake.toolkit=repo;fake.models=['a','b']
+            plan=dict(protocol='invented',models=['a','b'],toolkit=str(repo),code={},credential_slots=[1,2],credential_rates=[15,15])
+            def inherit(*args):write_json(paper/'baseline.json',{'invented':True})
+            with patch.object(queue,'Pipeline',return_value=fake),patch.object(queue,'_inherit_frozen',side_effect=inherit),\
+                    patch.object(queue,'_load',return_value=SimpleNamespace(install=install)),\
+                    patch.object(queue.grading,'validate_grade'):
+                summary=await queue.run_paper(repo,repo,task,plan,execution)
+                self.assertEqual(summary['counts'],dict(validated=1,missing_answer=1,solver_failed=2))
+                rows=read_json(directory/'grades-private.json')
+                self.assertEqual(next(r for r in rows if r['status']=='validated')['awarded'],0)
+                self.assertEqual(summary['planned_grades'],1);self.assertEqual(judge.await_count,1)
+                await queue.run_paper(repo,repo,task,plan,execution)
+                self.assertEqual(judge.await_count,1)

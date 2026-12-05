@@ -29,6 +29,8 @@ NEW = '''def _validate_proofs(repo, proofs):
 
 class PerformanceTests(unittest.TestCase):
     def setUp(self):
+        headroom=patch('ai_scientist_harness.optimizer_course_performance.disk_usage',return_value=SimpleNamespace(free=10*1024**3))
+        headroom.start();self.addCleanup(headroom.stop)
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
         subprocess.run(['git','init','--quiet',str(self.repo)],check=True)

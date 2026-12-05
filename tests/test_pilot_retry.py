@@ -63,3 +63,22 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
                     await solve_paper(pipeline, repo/'data/invented.pdf', folder,
                         {'texts':{'questions':'Invented question'},'guide_sha256':'invented','course':'invented'},
                         VARIANTS['harness-v1-nocheck'])
+
+    def test_explicit_target_recovery_includes_flagged_answer_but_not_other_successes(self):
+        from ai_scientist_harness.pilot_retry import explicit_targets
+        rows=[dict(model='invented',qid='Q1',status='validated'),dict(model='invented',qid='Q2',status='solver_unanswered'),dict(model='invented',qid='Q3',status='validated')]
+        self.assertEqual(explicit_targets(rows,[['invented','Q1'],['invented','Q2']]),{('invented','Q1'),('invented','Q2')})
+        for units in [[],[['invented','missing']],[['invented','Q1'],['invented','Q1']]]:
+            with self.assertRaises(PipelineError):explicit_targets(rows,units)
+
+    async def test_required_locator_failure_stops_before_solving(self):
+        import subprocess
+        from ai_scientist_harness.stage import _question_locators
+        with TemporaryDirectory() as tmp:
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            pipe=SimpleNamespace(repo=repo,author='invented',execution=SimpleNamespace(),require_question_locators=True,
+                call=AsyncMock(side_effect=PipelineError('invented author failure')))
+            question=PreparedPaper('invented','markdown','Invented question text',(),'invented')
+            with self.assertRaisesRegex(PipelineError,'Verified question locators required'):
+                await _question_locators(pipe,repo/'source',repo/'paper',question,[['P2Q1','text']])

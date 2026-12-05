@@ -41,6 +41,21 @@ class OptimizerPilotTests(unittest.IsolatedAsyncioTestCase):
         self.trial = self.repo / 'results/diagnostics/scientific-calculator-20261118-001'
         self.baseline = self.repo / 'results/diagnostics/grading-reference-correction-20261118-001/corrected-rows-private.json'
 
+    async def test_failed_harness_cannot_be_reported_as_finished_unanswered(self):
+        from unittest.mock import patch, AsyncMock
+        async def sleep(_):pass
+        # Existing fixture builds only invented documents and mock responses.
+        from test_autograding import guide
+        def handler(request):
+            if request.method=='GET':return httpx.Response(200,json={'data':[{'id':'SwissAI-Research/Qwen/Qwen3-8B','status':'ready'},{'id':'SwissAI-Research/Qwen/Qwen3.8-27B','status':'ready'}]})
+            return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(dict(guide(),questions_only=True))},'finish_reason':'stop'}]})
+        async with Execution('invented',transport=httpx.MockTransport(handler),sleep=sleep) as execution:
+            export,_=await self.fixture(execution)
+            with patch('ai_scientist_harness.optimizer_pilot.run_harness',AsyncMock(return_value=(None,{'invented':{'status':'failed'}},{}))):
+                with self.assertRaisesRegex(PipelineError,'Pilot solving failed'):
+                    await run_pilot(self.repo,'aborted',export,execution,toolkit=TOOLKIT,input_counter=lambda *a:100)
+            self.assertFalse((self.repo/'results/optimizer-pilots/aborted/completion.json').exists())
+
     async def test_changed_corrected_baseline_is_rejected_before_solving(self):
         write_json(self.baseline, [])
         plan = {'comparison_before': str(self.baseline.relative_to(self.repo)),
@@ -51,7 +66,7 @@ class OptimizerPilotTests(unittest.IsolatedAsyncioTestCase):
             await run_pilot(self.repo, 'invented', {}, object())
 
     async def fixture(self, execution, *, corrected=True, models=None):
-        for role, name, text in [('questions', 'paper.pdf', 'Q1. Select A or B.'),
+        for role, name, text in [('questions', 'paper.pdf', 'Q1. Select A or B for this invented scenario and explain.'),
                                  ('solutions', 'paper_solutions.pdf', 'REFERENCE_SECRET: B')]:
             path = self.repo / 'data/organized' / role / 'Invented' / name
             path.parent.mkdir(parents=True)
@@ -128,7 +143,11 @@ def install(root, plan):
     async def test_pilot_failure_continuation_grades_prose_and_retries_only_missing_unit(self):
         await self.test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(requested=True, retry_missing=True)
 
-    async def test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(self, requested=False, retry_missing=False):
+    async def test_empirical_failure_retry_preserves_frozen_data_in_solver_requests(self):
+        await self.test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(
+            requested=True,retry_missing=True,empirical=True)
+
+    async def test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(self, requested=False, retry_missing=False, empirical=False):
         from copy import deepcopy
         from ai_scientist_harness.optimizer_course import search_course, export_shortlist
         from ai_scientist_harness.optimizer_course_resources import prepare_resources
@@ -156,7 +175,7 @@ def install(root, plan):
             elif '[TASK:question-map]' in text:
                 value = {'shared_pages': [], 'questions':[{'id':'Q1','pages':[1],'depends_on':[]}]}
             elif '[TASK:question-locator]' in text:
-                value = {'questions':[{'id':'Q1','quote':'Q1. Select A or B.'}]}
+                value = {'questions':[{'id':'Q1','quote':'Q1. Select A or B for this invented scenario and explain.'}]}
             elif '[TASK:figure-descriptions]' in text:
                 self.assertNotIn('REFERENCE_SECRET', text)
                 value = {'figures': []}
@@ -165,6 +184,7 @@ def install(root, plan):
                     'max_points':3,'awarded_points':0,'explanation':'Invented retained zero'}],
                     'human_review_recommended':False,'human_review_reason':''}
             elif '[TASK:harness-' in text:
+                if empirical:self.assertIn('SYNTHETIC_RAW_OBSERVATIONS',text)
                 solver_models.append(payload['model'])
                 if inject_failures and payload['model'].endswith('/Qwen3-8B'):
                     return httpx.Response(200, json={'choices':[{'message':{'content':''},'finish_reason':'stop'}]})
@@ -181,19 +201,20 @@ def install(root, plan):
         async def propose(stage, policy, history, identity):
             return {'policy':policy,'feedback':'Retain invented policy.'}
         async def evaluate(policy, slots, split, identity):
-            return outcomes(slots, 1 if policy['condition']['id'] == 'none' and not policy['review'] else .5)
+            return outcomes(slots, 1 if policy['condition']['id'] == ('calc' if empirical else 'none') and not policy['review'] else .5)
         async def no_work(*args, **kwargs):
             self.fail('Completed search must not regenerate coaching or selection')
         def hashes():
             return {str(p.relative_to(self.repo)):file_hash(p)
-                    for p in (self.repo/'results').rglob('*') if p.is_file()}
+                    for p in (self.repo/'results').rglob('*') if p.is_file()
+                    and not p.is_relative_to(self.repo/'results/request-text')}
 
         async with Execution('invented', transport=httpx.MockTransport(handler), sleep=sleep) as execution:
             _, parent = await self.fixture(execution, models=['qwen3-8b','qwen3.8-27b','apertus-8b-2509'] if retry_missing else None)
             spec = specification()
             search_dir = await search_course(self.repo, 'completed-course', spec, propose, evaluate)
             selected = export_shortlist(self.repo, 'completed-course')
-            policy = next(row['policy'] for row in selected['shortlist'] if row['policy']['condition']['id'] == 'none')
+            policy = next(row['policy'] for row in selected['shortlist'] if row['policy']['condition']['id'] == ('calc' if empirical else 'none'))
             export = dict(schema_version=2,optimizer_run_id='completed-course',c3=True,has_context=False,
                 policy=policy,selection_sha256=selected['selection_sha256'])
             if requested:
@@ -204,7 +225,8 @@ def install(root, plan):
                 archive['status'] = 'coaching'
                 archive.pop('selection_policies')
                 _write(self.repo, search_dir/'archive.json', archive)
-                export = requested_export(self.repo, 'completed-course', 0)
+                index=next(i for i,c in enumerate(archive['candidates']) if c['initial_policy']==policy) if empirical else 0
+                export = requested_export(self.repo, 'completed-course', index)
                 validate_export(self.repo, export)
                 changed = deepcopy(export)
                 changed['policy']['prompt_edits']['solve'] = 'Unapproved edit'
@@ -218,7 +240,16 @@ def install(root, plan):
             kwargs = dict(toolkit=TOOLKIT,input_counter=lambda *args:100,paper_number=1,paper_entry=entry,
                 modules_file=resources['modules_file'],module_resources=resources['module_resources'],
                 resource_descriptor=resources['descriptor'],answer_budget_mode='adaptive')
+            if empirical:
+                data=self.repo/'results/observations.json'
+                write_json(data,dict(schema_version=1,catalog='SYNTHETIC_RAW_OBSERVATIONS',variables=dict(x=[0,1,2],y=[1,3,5])))
+                kwargs['empirical_data']=dict(path=str(data.relative_to(self.repo)),sha256=file_hash(data))
             directory, summary = await run_pilot(self.repo,'completed-paper1',export,execution,**kwargs)
+            from ai_scientist_harness.course_export import validate_export
+            validate_export(self.repo,export,frozen_pilot='completed-paper1')
+            changed_export=deepcopy(export);changed_export['policy']['prompt_edits']['solve']='Unapproved edit'
+            with self.assertRaises(PipelineError):
+                validate_export(self.repo,changed_export,frozen_pilot='completed-paper1')
             if retry_missing:
                 from ai_scientist_harness.pilot_retry import retry_pilot
                 self.assertEqual(summary['counts']['solver_unanswered'], 2)
@@ -307,6 +338,13 @@ def install(root, plan):
             self.assertEqual(forbidden_requests,[])
 
     async def test_v2_global_paper_19_uses_shared_web_ordinary_grading_and_resumes_without_posts(self):
+        await self._v2_shared_pilot()
+
+    async def test_baseline_pending_paper11_grades_without_baseline_calls_or_fabricated_comparisons(self):
+        await self._v2_shared_pilot(pending=True)
+
+    async def _v2_shared_pilot(self, pending=False):
+        number = 11 if pending else 19
         from copy import deepcopy
         from ai_scientist_harness.optimizer_course import search_course, export_shortlist
         from ai_scientist_harness.optimizer_course_resources import prepare_resources
@@ -383,12 +421,15 @@ def install(root, plan):
             prepared = next(path for path in (parent/'papers').glob('*/preprocessed.json')
                             if read_json(path)['documents']['questions']['source'].endswith('/second.pdf'))
             plan = read_json(self.trial/'manifest.json')
-            entry = {'number': 19, 'prepared': str(prepared.relative_to(self.repo)), 'prepared_sha256': file_hash(prepared),
+            entry = {'number': number, 'prepared': str(prepared.relative_to(self.repo)), 'prepared_sha256': file_hash(prepared),
                 'config': str((parent/'config.json').relative_to(self.repo)), 'config_sha256': file_hash(parent/'config.json'),
                 'rag_index': None}
             plan['papers'].append(entry)
             baseline = read_json(self.baseline)
-            baseline += [{**row, 'paper': 19} for row in baseline]
+            baseline += [{**row, 'paper': number} for row in baseline]
+            if pending:
+                baseline=[]
+                plan.update(paper_scope=list(range(11,19)),comparison_status='awaiting_external_baseline')
             write_json(self.baseline, baseline)
             plan['comparison_before_sha256'] = file_hash(self.baseline)
             write_json(self.trial/'manifest.json', plan)
@@ -413,10 +454,12 @@ def install(root, plan):
             before.update({str(self.repo/name): digest for name, digest in read_json(parent/'config.json')['sources'].items()})
             before[str(self.baseline)] = file_hash(self.baseline)
             count = len(requests)
-            kwargs = dict(toolkit=TOOLKIT, input_counter=lambda *args: 100, paper_number=19, paper_entry=entry,
+            kwargs = dict(toolkit=TOOLKIT, input_counter=lambda *args: 100, paper_number=number, paper_entry=entry,
                 modules_file=resources['modules_file'], module_resources=resources['module_resources'],
                 resource_descriptor=resources['descriptor'], answer_budget_mode='adaptive')
+            if pending:kwargs['trial']=str(self.trial.relative_to(self.repo))
             directory, summary = await run_pilot(self.repo, 'v2-second', export, execution, **kwargs)
+            self.assertTrue(read_json(self.repo/'results/pipelines/v2-second/config.json').get('require_question_locators'))
             first_posts = len(requests)
             await run_pilot(self.repo, 'v2-second', export, execution, resume=True, **kwargs)
             self.assertEqual(len(requests), first_posts)
@@ -466,11 +509,16 @@ def install(root, plan):
         self.assertEqual(summary['counts'], {'validated': 2, 'skipped_unavailable': 3},
                          read_json(self.repo/'results/pipelines/v2-second/status.json'))
         self.assertEqual(summary['corrected_questions'], 0)
-        self.assertEqual({row['paper'] for row in read_json(directory/'grades-private.json')}, {19})
+        self.assertEqual({row['paper'] for row in read_json(directory/'grades-private.json')}, {number})
         self.assertEqual(len(lookups), 1)
         self.assertEqual(sum('[TASK:judge]' in text for text, _ in requests[count:]), 2)
         self.assertFalse(any('[TASK:baseline]' in text or '[TASK:corrected-judge]' in text for text, _ in requests[count:]))
         self.assertTrue(all(file_hash(Path(path)) == digest for path, digest in before.items()))
+
+        if pending:
+            self.assertEqual(summary['comparison_status'],'awaiting_external_baseline')
+            self.assertTrue(all(c['n']==0 and c['delta_mean'] is None for c in summary['comparisons']))
+            self.assertTrue((self.repo/'results/pipelines/v2-second/targeting-proof.json').exists())
 
     async def test_pilot_reuses_policy_and_corrected_grading_keeps_losses_and_missing_coverage(self):
         seen = []

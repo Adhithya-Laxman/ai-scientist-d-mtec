@@ -46,7 +46,8 @@ class RetryGap(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(requests),before)
                 elif kind=='cancel':
                     with self.assertRaises(asyncio.CancelledError):await getattr(calls(),method)('Invented answer contract.','direct')
-                    with self.assertRaisesRegex(PipelineError,'original reservation prevents replay'):await getattr(calls(),method)('Invented answer contract.','direct')
+                    result=await getattr(calls(),method)('Invented answer contract.','direct')
+                    self.assertEqual(result['error_category'],'tokenize_outcome_unknown')
                     self.assertEqual(len(requests),1)
                 else:
                     result=await getattr(calls(),method)('Invented answer contract.','direct')
@@ -100,13 +101,42 @@ class RetryGap(unittest.IsolatedAsyncioTestCase):
                         requests.append(role)
                         raise error
                     calls=SimpleNamespace(variant=SimpleNamespace(name='course-none-format'),qid='Q1',_request=request)
-                    with self.assertRaises(type(error)) as caught:
-                        await operation(calls,'Invented prompt.','solve')
-                    self.assertIs(caught.exception,error)
+                    if isinstance(error,BudgetError):
+                        result=await operation(calls,'Invented prompt.','solve')
+                        self.assertEqual(result['error_category'],error.category)
+                    else:
+                        with self.assertRaises(type(error)) as caught:
+                            await operation(calls,'Invented prompt.','solve')
+                        self.assertIs(caught.exception,error)
                     self.assertEqual(requests,['course-none-format:solve-attempt-0'])
 
 
 class JudgeTokenizerRetry(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupted_judge_preflight_consumes_only_remaining_original_attempt(self):
+        from ai_scientist_harness.optimizer_course_runtime import bounded_json_call
+        with tempfile.TemporaryDirectory() as temporary:
+            repo=Path(temporary);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\ndata/\n')
+            source=repo/'results/question.md';source.parent.mkdir();source.write_text('Invented grading input.')
+            paper=PreparedPaper('invented','markdown',source.read_text(),(),fingerprint('invented'))
+            starts=[]
+            def handler(request):
+                starts.append(request.url.path)
+                if len(starts)==1:raise asyncio.CancelledError()
+                if request.url.path.endswith('/tokenize'):
+                    return httpx.Response(200,json={'count':10,'max_model_len':32768,'tokens':[0]*10})
+                return httpx.Response(200,json={'choices':[{'message':{'content':'{"valid":true}'},'finish_reason':'stop'}]})
+            async with Execution('invented',transport=httpx.MockTransport(handler),options=RunOptions(remote_tokenizer=True)) as execution:
+                pipeline=CoursePipeline(repo,repo/'results/pipeline',['qwen3.8-27b'],repo,execution,None,None,'qwen3.8-27b','qwen3.8-27b',2)
+                pipeline.course_answer_budget_mode='adaptive'
+                async def call():return await bounded_json_call(pipeline,source,paper,'qwen3.8-27b','synthetic-rubric-grade','Invented grading prompt.',lambda v:v,2)
+                with self.assertRaises(asyncio.CancelledError):await call()
+                self.assertEqual(await call(),{'valid':True})
+                self.assertEqual(starts.count('/v1/tokenize'),2)
+                before=len(starts)
+                self.assertEqual(await call(),{'valid':True})
+                self.assertEqual(len(starts),before)
+
     async def test_judge_tokenizer_transport_failure_uses_only_remaining_role_attempt(self):
         from ai_scientist_harness.optimizer_course_runtime import bounded_json_call
         for recover in (True,False):
@@ -139,3 +169,34 @@ class JudgeTokenizerRetry(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(starts),count)
 
 if __name__=='__main__':unittest.main()
+
+class TerminalBudgetIsolation(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_tokenizer_failure_is_saved_without_aborting_other_jobs(self):
+        from ai_scientist_harness.graph import run_jobs
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\ndata/\n')
+            source=repo/'results/invented.md';source.parent.mkdir();source.write_text('Invented question.')
+            paper=PreparedPaper('invented','markdown',source.read_text(),(),fingerprint('invented'))
+            requests=[]
+            def handler(request):
+                payload=json.loads(request.content);requests.append((request.url.path,payload['model']))
+                if request.url.path.endswith('/tokenize'):
+                    if payload['model'].endswith('/Qwen3-8B'):return httpx.Response(404,json={'error':'Invented missing tokenizer'})
+                    return httpx.Response(200,json={'count':10,'max_model_len':32768,'tokens':[0]*10})
+                value={'answers':[dict(question_id='Q1',final_answer=2,unit='',worked_solution='Invented work',answerable=True,limitation='')]}
+                return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(value)},'finish_reason':'stop'}]})
+            async def sleep(_):pass
+            policy={'schema_version':2,'condition':{'id':'none','calculator':False,'web':False,'rag':False},'review':False,'prompt_edits':{}}
+            async with Execution('invented',transport=httpx.MockTransport(handler),sleep=sleep,options=RunOptions(remote_tokenizer=True,max_attempts=1)) as execution:
+                pipeline=CoursePipeline(repo,repo/'results/pipeline',['qwen3-8b','qwen3.8-27b'],repo,execution,None,None,'qwen3.8-27b','qwen3.8-27b',2)
+                pipeline.course_answer_budget_mode='adaptive';variant=variant_for_policy(policy);calls={}
+                jobs=[dict(model=m,qid='Q1',qtype='numeric') for m in pipeline.models]
+                def make(job):
+                    call=_Calls(pipeline,source,repo/'results/paper',variant,job['model'],'Q1',paper,job=job,policy=policy);calls[job['model']]=call;return call
+                results=await run_jobs(jobs,make,variant)
+                self.assertEqual(results[0]['error_category'],'tokenize_http_404')
+                self.assertIsNone(results[0]['answer']);self.assertIsNotNone(results[1]['answer'])
+                self.assertEqual(calls['qwen3-8b'].records[0]['error_category'],'tokenize_http_404')
+                self.assertEqual(sum(path.endswith('/tokenize') and model.endswith('/Qwen3-8B') for path,model in requests),1)
+                before=len(requests);await run_jobs(jobs,make,variant);self.assertEqual(len(requests),before)

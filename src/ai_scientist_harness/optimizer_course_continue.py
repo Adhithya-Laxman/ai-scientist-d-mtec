@@ -12,7 +12,7 @@ from .optimizer_course import search_course
 from .optimizer_course_command import verify_deployments
 from .optimizer_course_runtime import CourseRuntime
 from .optimizer_course_resize import _bound
-from .optimizer_dashboard import _alive
+from ai_scientist.processes import process_alive as _alive
 from .run import _code
 
 

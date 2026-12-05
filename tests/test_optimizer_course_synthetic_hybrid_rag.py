@@ -17,6 +17,17 @@ from ai_scientist.storage import fingerprint,write_json,read_json,file_hash
 
 
 class SyntheticHybridRAGTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_route_preserves_legacy_identity_without_allowing_hosted_vectors(self):
+        from ai_scientist_harness.hybrid_rag import vector_client
+        with patch.dict('os.environ', {'AI_SCIENTIST_LOCAL_QDRANT_ROUTE':'http://127.0.0.1:16333'}):
+            async with vector_client('http://172.18.0.2:6333') as client:
+                self.assertEqual(str(client.base_url),'http://127.0.0.1:16333')
+            with self.assertRaises(PipelineError):
+                async with vector_client('http://example.com:6333'):pass
+        for route in ('https://127.0.0.1', 'http://example.com', 'http://user@localhost', 'http://localhost/path'):
+            with patch.dict('os.environ', {'AI_SCIENTIST_LOCAL_QDRANT_ROUTE':route}),self.assertRaises(PipelineError):
+                async with vector_client():pass
+
     async def test_vector_client_accepts_only_existing_pinned_bridge_and_approved_local_hosts(self):
         from ai_scientist_harness.hybrid_rag import vector_client
         async with vector_client('http://172.18.0.2:6333') as client:

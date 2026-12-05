@@ -169,6 +169,7 @@ class FidelityTests(unittest.TestCase):
         aliased,source=native_alias(calls,identity)
         self.assertEqual(aliased['pipeline'],unit['pipeline']);self.assertEqual(source,self.repo/unit['source']['path'])
         self.assertEqual(native_alias(calls,aliased),(aliased,source))
+        self.assertEqual(native_alias(calls,{**identity,'response_format':{'type':'json_schema'}}),(aliased,source))
         from dataclasses import replace
         original_paper=calls.paper;calls.paper=replace(calls.paper,fingerprint=unit['request_paper_fingerprint'])
         fitted={**aliased,'input':calls.paper.fingerprint}

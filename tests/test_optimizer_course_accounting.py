@@ -20,6 +20,10 @@ class Counter:
 
 class AccountingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from unittest.mock import patch
+        disk=patch('ai_scientist_harness.optimizer_command.shutil.disk_usage',
+                   return_value=type('Disk',(),{'free':10*1024**3})())
+        disk.start();self.addCleanup(disk.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name)

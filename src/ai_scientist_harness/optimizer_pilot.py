@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -16,7 +17,7 @@ from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
 from . import benchmark_refresh as grading
 from .optimizer import export_winner
-from .paper_comparison import paired_summary
+from .comparison import paired_summary
 from .run import run_harness, _code
 from .stage import _unit_paper
 
@@ -171,23 +172,38 @@ def verify_pilot_completion(repo, directory):
 
 async def run_pilot(repo, run_id, export, execution, *, resume=False, input_counter=None, toolkit=None,
                     paper_number=1, modules_file=None, module_resources=None, paper_entry=None, resource_descriptor=None,
-                    answer_allowances=None, answer_budget_mode=None, deployment_unavailable=()):
+                    answer_allowances=None, answer_budget_mode=None, deployment_unavailable=(), trial=None, empirical_data=None,
+                    export_source=None):
     """Reuse a frozen policy and shared execution; never solve a baseline."""
-    if type(paper_number) is not int or paper_number not in (1,3,4,5,6,7,8,19,20):
+    extended = trial is not None
+    if type(paper_number) is not int or paper_number not in (tuple(range(11,19)) if extended else (1,3,4,5,6,7,8,19,20)):
         raise PipelineError('The scoped exam permits only papers 1, 3–8, 19 and 20.')
     course_policy = isinstance(export, dict) and export.get('schema_version') == 2
     if not course_policy and paper_number != 1:
         raise PipelineError('Legacy optimizer exports retain their original Paper 1 scope.')
     repo = Path(repo).resolve()
+    if empirical_data is not None:
+        from .empirical_data import load_data
+        load_data(repo, empirical_data)
+        if not export.get('policy', {}).get('condition', {}).get('calculator'):
+            raise PipelineError('Empirical data require a calculator-enabled course policy.')
     _identifier(run_id)
-    require_private(repo, [repo / TRIAL / 'manifest.json', repo / TRIAL / 'READY.json', repo / BASELINE])
-    plan = read_json(repo / TRIAL / 'manifest.json')
-    ready = read_json(repo / TRIAL / 'READY.json')
-    if file_hash(repo / TRIAL / 'manifest.json') != ready['hashes']['manifest.json']:
+    trial = Path(trial) if extended else TRIAL
+    require_private(repo, [repo/trial/'manifest.json', repo/trial/'READY.json'])
+    plan = read_json(repo/trial/'manifest.json')
+    ready = read_json(repo/trial/'READY.json')
+    if file_hash(repo/trial/'manifest.json') != ready['hashes']['manifest.json']:
         raise PipelineError('The frozen trial manifest changed.')
-    if (plan['comparison_before'] != str(BASELINE)
-            or file_hash(repo / BASELINE) != plan['comparison_before_sha256']):
+    if extended and (not course_policy or plan.get('paper_scope') != list(range(11,19))
+            or plan.get('comparison_status') != 'awaiting_external_baseline'):
+        raise PipelineError('An extended pilot requires the explicit baseline-pending paper scope.')
+    baseline = Path(plan['comparison_before']) if extended else BASELINE
+    require_private(repo,[repo/baseline])
+    if (plan['comparison_before'] != str(baseline)
+            or file_hash(repo/baseline) != plan['comparison_before_sha256']):
         raise PipelineError('The immutable corrected baseline changed.')
+    if extended and read_json(repo/baseline) != []:
+        raise PipelineError('The baseline-pending study cannot import unrelated scores.')
     if not course_policy and (not isinstance(export, dict) or not isinstance(export.get('optimizer_run_id'), str)
             or export_winner(repo, export['optimizer_run_id']) != export):
         raise PipelineError('Use the original frozen optimizer export.')
@@ -238,6 +254,19 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
             raise PipelineError('This pilot is already running.') from None
         signature = dict(export=export, code=_code(), models=models, skipped=skipped,
                          execution=vars(execution.options), deployment_unavailable=unavailable)
+        if export_source is not None:
+            from .course_export import validate_export
+            validate_export(repo,export,frozen_pilot=export_source)
+            original=repo/'results/optimizer-pilots'/export_source
+            signature['export_source']=dict(run=export_source,config_sha256=file_hash(original/'config.json'),
+                completion_sha256=file_hash(original/'completion.json'))
+        from .graph import VARIANTS
+        if (export['policy']['condition']['calculator'] if course_policy
+                else VARIANTS[export['policy']['workflow']].calculator):
+            from .calculation_tools import descriptor
+            signature['calculation_tools'] = descriptor()
+        if empirical_data is not None:
+            signature['empirical_data'] = empirical_data
         if course_policy:
             signature.update(paper_number=paper_number, modules_file=str(modules_file) if modules_file else None,
                              module_resources=module_resources or {}, paper_entry=paper_entry,
@@ -257,7 +286,7 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
             pins = {}
             local_plan = deepcopy(plan)
             local_plan['papers'] = [entry]
-            _copy(repo, repo/TRIAL/'manifest.json', directory/'inputs/manifest.json', pins)
+            _copy(repo, repo/trial/'manifest.json', directory/'inputs/manifest.json', pins)
             _copy(repo, prepared_path, directory/'inputs/preprocessed.json', pins)
             prepared_input = _checkpoint(repo, prepared_path)
             for name, digest in prepared_input['grading_artifacts'].items():
@@ -267,10 +296,10 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
                     raise PipelineError('An original grading artifact changed.')
                 _copy(repo, artifact, directory/'inputs/original-rubric'/name, pins)
             _copy(repo, parent_config_path, directory/'inputs/parent-config.json', pins)
-            _copy(repo, repo/BASELINE, directory/'inputs/corrected-baseline.json', pins)
-            if file_hash(repo/TRIAL/'grading.py') != ready['hashes']['grading.py']:
+            _copy(repo, repo/baseline, directory/'inputs/corrected-baseline.json', pins)
+            if file_hash(repo/trial/'grading.py') != ready['hashes']['grading.py']:
                 raise PipelineError('The original correction installer changed.')
-            _copy(repo, repo/TRIAL/'grading.py', directory/'inputs/grading.py', pins)
+            _copy(repo, repo/trial/'grading.py', directory/'inputs/grading.py', pins)
             correction = repo/plan['corrected_grading_parent']
             _copy(repo, correction/'regrade.py', directory/'inputs/correction/regrade.py', pins)
             _copy(repo, correction/'manifest.json', directory/'inputs/correction/manifest.json', pins)
@@ -289,7 +318,7 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
                     raise PipelineError('The corrected rubric manifest must be a local filename.')
                 _copy(repo, original_rubric.parent/manifest, directory/'inputs/correction/rubric'/manifest, pins)
             local_plan['corrected_grading'] = {str(paper_number): info} if info else {}
-            current_path = repo/TRIAL/'status.json'
+            current_path = repo/trial/'status.json'
             require_private(repo, [current_path])
             current_bytes = current_path.read_bytes()
             current = json.loads(current_bytes)
@@ -298,7 +327,7 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
             pins[str((directory/'inputs/current-reference.json').relative_to(repo))] = file_hash(directory/'inputs/current-reference.json')
             config = dict(signature=signature, pins=pins, plan=local_plan,
                 captured_at=datetime.now(timezone.utc).isoformat(), current_updated_at=current['updated_at'],
-                current_stage=current['stage'], current_source=dict(path=str(TRIAL/'status.json'),
+                current_stage=current['stage'], current_source=dict(path=str(trial/'status.json'),
                     sha256=hashlib.sha256(current_bytes).hexdigest()), baseline_sha256=plan['comparison_before_sha256'])
             write_json(config_path, config)
         summary_path = directory/'summary.json'
@@ -307,7 +336,7 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
         if summary_path.exists() and completion_path.exists():
             if course_policy:
                 from .course_export import validate_export
-                validate_export(repo, export)
+                validate_export(repo, export, frozen_pilot=export_source)
             return directory, verify_pilot_completion(repo, directory)
         old_packet, old_judge = grading.grade_packet, grading.judge_answer
         try:
@@ -333,14 +362,7 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
         parent_number = source_paths.index(original_source) + 1
         if course_policy and not available:
             from .course_export import validate_export
-            validate_export(repo, export)
-        if available:
-            await run_harness(repo, run_id, parent_run, variant_name, execution=execution,
-                toolkit=toolkit, papers=[parent_number], models=available, resume=(child/'config.json').exists(),
-                input_counter=input_counter, solve_only=True, harness_c3=export['c3'], policy=export,
-                modules_file=modules_file, module_resources=module_resources,
-                course_answer_allowances=answer_allowances, course_answer_budget_mode=answer_budget_mode,
-                course_resource_descriptor=resource_descriptor, course_paper_entry=paper_entry)
+            validate_export(repo, export, frozen_pilot=export_source)
         pipeline = CoursePipeline(repo, directory/'grading', available, toolkit, execution, parent_config['limits'],
                             input_counter, plan['author'], plan['judge'], plan['schema_attempts'])
         if course_policy:
@@ -355,85 +377,132 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
         require_private(repo, [original_paper/'rubric/grading.json'])
         guide = read_json(original_paper/'rubric/grading.json')
         mapping_path = child/'papers'/original_paper.name/'question_map.json'
-        mapping = _checkpoint(repo, mapping_path) if mapping_path.exists() else None
-        answer_path = child/'papers'/original_paper.name/'harness.json'
-        require_private(repo, [answer_path])
-        answers = {}
-        if answer_path.exists():
-            for record in pipeline.records(_checkpoint(repo, answer_path)):
-                answers[record['model_key']] = _answers(_strict_json(record['answer_markdown']), {q['id'] for q in guide['questions']})
-        if course_policy:
-            quarantine_ids = {r['qid'] for r in plan.get('quarantined', []) if r['paper'] == paper_number}
-            planned_grades = sum(bool(answers.get(model, {}).get(q['id']))
-                for model in available for q in guide['questions'] if q['id'] not in quarantine_ids)
-            require_private(repo, [directory/'progress.json'])
-            write_json(directory/'progress.json', dict(stage='grading', planned_grades=planned_grades,
-                planned_cells=len(models)*len(guide['questions']), updated_at=datetime.now(timezone.utc).isoformat()))
-        rows = []
-        for model in models:
-            for question_info in guide['questions']:
-                qid = question_info['id']
-                row = dict(paper=paper_number, model=model, condition='optimized', qid=qid)
-                if (paper_number, qid) in {(r['paper'], r['qid']) for r in plan.get('quarantined', [])}:
-                    rows.append(dict(row, status='quarantined')); continue
-                if model in skipped:
-                    rows.append(dict(row, status='skipped_unavailable')); continue
-                if model in unavailable:
-                    rows.append(dict(row, status='deployment_unavailable')); continue
-                answer = answers.get(model, {}).get(qid)
-                if not answer:
-                    rows.append(dict(row, status='solver_unanswered')); continue
-                unit = directory/'units'/fingerprint([model, qid])[:24]
-                grade_path = unit/'validated-grade.json'
-                require_private(repo, [grade_path, unit/'identity.json'])
-                identity = dict(model=model, qid=qid, answer_sha256=fingerprint(answer),
-                    export_sha256=fingerprint(export), correction=policy_metadata)
-                if (unit/'identity.json').exists() and fingerprint(read_json(unit/'identity.json')) != fingerprint(identity):
-                    raise PipelineError('A saved pilot answer or grading identity changed.')
-                write_json(unit/'identity.json', identity)
-                criteria = [c for c in guide['criteria'] if c['question_id'] == qid]
-                correction = config['plan']['corrected_grading'].get(str(paper_number), {})
-                corrected = qid in correction.get('qids', [])
-                if corrected:
-                    target_criteria = [c for c in read_json(repo/correction['guide'])['criteria'] if c['question_id'] == qid]
+        grading_tasks={};graded_rows={};solving_complete=False
+        quarantine_ids={r['qid'] for r in plan.get('quarantined',[]) if r['paper']==paper_number}
+        def publish_progress():
+            if course_policy:
+                write_json(directory/'progress.json',dict(stage='grading' if solving_complete else 'solving_and_grading',
+                    planned_grades=len(grading_tasks) if solving_complete else None,
+                    ready_answers=len(grading_tasks),validated_grades=sum(r['status']=='validated' for r in graded_rows.values()),
+                    failed_grades=sum(r['status']=='failed' for r in graded_rows.values()),
+                    planned_cells=len(models)*len(guide['questions']),solving_complete=solving_complete,
+                    updated_at=datetime.now(timezone.utc).isoformat()))
+        async def grade_answer(model,qid,answer):
+            row=dict(paper=paper_number,model=model,condition='optimized',qid=qid)
+            mapping=_checkpoint(repo,mapping_path) if mapping_path.exists() else None
+            unit = directory/'units'/fingerprint([model, qid])[:24]
+            grade_path = unit/'validated-grade.json'
+            require_private(repo, [grade_path, unit/'identity.json'])
+            identity = dict(model=model, qid=qid, answer_sha256=fingerprint(answer),
+                export_sha256=fingerprint(export), correction=policy_metadata)
+            if (unit/'identity.json').exists() and fingerprint(read_json(unit/'identity.json')) != fingerprint(identity):
+                raise PipelineError('A saved pilot answer or grading identity changed.')
+            write_json(unit/'identity.json', identity)
+            criteria = [c for c in guide['criteria'] if c['question_id'] == qid]
+            correction = config['plan']['corrected_grading'].get(str(paper_number), {})
+            corrected = qid in correction.get('qids', [])
+            if corrected:
+                target_criteria = [c for c in read_json(repo/correction['guide'])['criteria'] if c['question_id'] == qid]
+            else:
+                target_criteria = criteria
+            rubric = repo/correction['rubric'] if corrected else original_paper/'rubric/exam_config.json'
+            try:
+                if grade_path.exists():
+                    value = read_json(grade_path)
                 else:
-                    target_criteria = criteria
-                rubric = repo/correction['rubric'] if corrected else original_paper/'rubric/exam_config.json'
-                try:
-                    if grade_path.exists():
-                        value = read_json(grade_path)
-                    else:
-                        candidate = dict(answer, worked_solution=json.dumps(answer, ensure_ascii=False))
-                        packet = packet_builder(prepared, documents, _unit_paper(prepared, question, mapping, qid),
-                                                criteria, candidate, qid)
-                        unit_pipeline = CoursePipeline(repo, unit/(run_id+'-'+unit.name), available, toolkit, execution, parent_config['limits'],
-                            input_counter, plan['author'], plan['judge'], plan['schema_attempts'])
-                        if course_policy:
-                            unit_pipeline.course_answer_allowances = answer_allowances or {}
-                            unit_pipeline.course_answer_budget_mode = answer_budget_mode
-                        value = await judge(unit_pipeline, source, packet, criteria, original_paper/'rubric/exam_config.json')
-                    grading.validate_grade(toolkit, rubric, value, {c['rubric_item'] for c in target_criteria})
-                    write_json(grade_path, value)
+                    candidate = dict(answer, worked_solution=json.dumps(answer, ensure_ascii=False))
+                    packet = packet_builder(prepared, documents, _unit_paper(prepared, question, mapping, qid),
+                                            criteria, candidate, qid)
+                    unit_pipeline = CoursePipeline(repo, unit/(run_id+'-'+unit.name), available, toolkit, execution, parent_config['limits'],
+                        input_counter, plan['author'], plan['judge'], plan['schema_attempts'])
                     if course_policy:
-                        stamp = unit/'validated-at.json'
-                        require_private(repo, [stamp])
-                        if not stamp.exists():
-                            write_json(stamp, {'at': datetime.now(timezone.utc).isoformat(), 'grade_sha256': file_hash(grade_path)})
-                    row.update(status='validated', awarded=sum(float(g['awarded_points']) for g in value['grades']),
-                               maximum=sum(float(g['max_points']) for g in value['grades']))
-                except PipelineError as error:
-                    row.update(status='failed', error_category=type(error).__name__)
-                rows.append(row)
-                require_private(repo, [directory/'grades-private.json'])
-                write_json(directory/'grades-private.json', rows)
+                        unit_pipeline.course_answer_allowances = answer_allowances or {}
+                        unit_pipeline.course_answer_budget_mode = answer_budget_mode
+                    value = await judge(unit_pipeline, source, packet, criteria, original_paper/'rubric/exam_config.json')
+                grading.validate_grade(toolkit, rubric, value, {c['rubric_item'] for c in target_criteria})
+                write_json(grade_path, value)
+                if course_policy:
+                    stamp = unit/'validated-at.json'
+                    require_private(repo, [stamp])
+                    if not stamp.exists():
+                        write_json(stamp, {'at': datetime.now(timezone.utc).isoformat(), 'grade_sha256': file_hash(grade_path)})
+                row.update(status='validated', awarded=sum(float(g['awarded_points']) for g in value['grades']),
+                           maximum=sum(float(g['max_points']) for g in value['grades']))
+            except PipelineError as error:
+                row.update(status='failed', error_category=type(error).__name__)
+            graded_rows[model,qid]=row
+            write_json(directory/'grades-private.json',list(graded_rows.values()))
+            publish_progress()
+            return row
+        def answer_ready(item):
+            model,qid,answer=item['model'],item['qid'],item['answer']
+            if not answer or qid in quarantine_ids:return
+            key=(model,qid);digest=fingerprint(answer)
+            if key in grading_tasks:
+                if grading_tasks[key][0]!=digest:raise PipelineError('A streamed pilot answer changed.')
+                return
+            unit=directory/'units'/fingerprint([model,qid])[:24]
+            write_json(unit/'solver-ready.json',dict(model=model,qid=qid,answer_sha256=digest))
+            grading_tasks[key]=(digest,asyncio.create_task(grade_answer(model,qid,answer)))
+            publish_progress()
+        mapping_path=child/'papers'/original_paper.name/'question_map.json'
+        try:
+            if available:
+                _, solver_statuses, _ = await run_harness(repo, run_id, parent_run, variant_name, execution=execution,
+                    toolkit=toolkit, papers=[parent_number], models=available, resume=(child/'config.json').exists(),
+                    input_counter=input_counter, solve_only=True, harness_c3=export['c3'], policy=export,
+                    modules_file=modules_file, module_resources=module_resources,
+                    course_answer_allowances=answer_allowances, course_answer_budget_mode=answer_budget_mode,
+                    course_resource_descriptor=resource_descriptor, course_paper_entry=paper_entry,on_unit_ready=answer_ready,
+                    require_question_locators=course_policy,empirical_data=empirical_data,course_export_source=export_source)
+                if any(value['status'] == 'failed' for value in solver_statuses.values()):
+                    raise PipelineError('Pilot solving failed; inspect the preserved harness status before retrying.')
+        except BaseException:
+            for _,task in grading_tasks.values():task.cancel()
+            await asyncio.gather(*(t for _,t in grading_tasks.values()),return_exceptions=True)
+            raise
+        try:
+            answers={}
+            answer_path=child/'papers'/original_paper.name/'harness.json'
+            if answer_path.exists():
+                for record in pipeline.records(_checkpoint(repo,answer_path)):
+                    answers[record['model_key']]=_answers(_strict_json(record['answer_markdown']),{q['id'] for q in guide['questions']})
+            final_keys={(model,qid) for model,values in answers.items() for qid in values}
+            if not set(grading_tasks)<=final_keys:
+                raise PipelineError('Final solver checkpoint omitted a streamed answer.')
+            for model,values in answers.items():
+                for qid,answer in values.items():answer_ready(dict(model=model,qid=qid,answer=answer))
+            solving_complete=True;publish_progress()
+            rows = []
+            for model in models:
+                for question_info in guide['questions']:
+                    qid = question_info['id']
+                    row = dict(paper=paper_number, model=model, condition='optimized', qid=qid)
+                    if (paper_number, qid) in {(r['paper'], r['qid']) for r in plan.get('quarantined', [])}:
+                        rows.append(dict(row, status='quarantined')); continue
+                    if model in skipped:
+                        rows.append(dict(row, status='skipped_unavailable')); continue
+                    if model in unavailable:
+                        rows.append(dict(row, status='deployment_unavailable')); continue
+                    answer = answers.get(model, {}).get(qid)
+                    if not answer:
+                        rows.append(dict(row, status='solver_unanswered')); continue
+                    digest,task=grading_tasks[model,qid]
+                    if digest!=fingerprint(answer):raise PipelineError('Final solver answer differs from its streamed grade.')
+                    rows.append(await task)
+        finally:
+            for _,task in grading_tasks.values():
+                if not task.done():task.cancel()
+            await asyncio.gather(*(task for _,task in grading_tasks.values()),return_exceptions=True)
         quarantine = {(r['paper'], r['qid']) for r in plan.get('quarantined', [])}
         comparisons = _comparisons(read_json(directory/'inputs/corrected-baseline.json'),
             read_json(directory/'inputs/current-reference.json')['items'], rows, models, plan['conditions'], quarantine, paper_number=paper_number)
-        if file_hash(repo/BASELINE) != config['baseline_sha256']:
+        if file_hash(repo/baseline) != config['baseline_sha256']:
             raise PipelineError('The immutable corrected baseline changed during the pilot.')
         summary = dict(counts=dict(Counter(r['status'] for r in rows)), models=len(models), eligible_models=len(eligible),
             available_models=len(available), skipped_models=len(skipped), questions=len(guide['questions']), comparisons=comparisons,
             status='complete' if all(r['status'] in {'validated','skipped_unavailable','quarantined'} for r in rows) else 'partial',
+            comparison_status=plan.get('comparison_status','available'),
             current_reference_stage=config['current_stage'], current_reference_updated_at=config['current_updated_at'],
             corrected_questions=policy_metadata['corrected_questions'],
             budget_lineage=dict(pilot='Frozen original parent limits with shared execution preflight.',

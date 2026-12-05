@@ -18,6 +18,17 @@ from .stage import _unit_paper, solve_paper
 RETRY_ERRORS = {'retry_budget_exhausted', 'incomplete_answer', 'http_400'}
 
 
+def explicit_targets(rows, units):
+    available={(r['model'],r['qid']) for r in rows if r['status'] in {'validated','solver_unanswered'}}
+    if (not isinstance(units,list) or not units or any(not isinstance(x,list) or len(x)!=2
+            or any(not isinstance(v,str) for v in x) for x in units)):
+        raise PipelineError('Explicit retry units must be nonempty model/question pairs.')
+    selected={tuple(x) for x in units}
+    if len(selected)!=len(units) or not selected<=available:
+        raise PipelineError('Explicit retry units are duplicated or outside the parent.')
+    return selected
+
+
 def targets(rows, trace, categories=None):
     categories = set(categories) if categories is not None else RETRY_ERRORS | {'invalid_harness_answer'}
     if not categories or not categories <= RETRY_ERRORS | {'transport_error', 'invalid_harness_answer'}:
@@ -88,7 +99,8 @@ def remember_context_limits(repo, pipeline, aggregate, units):
                     remember(repo, BASE_URL, metadata['request_payload'], response, context=counts[0])
 
 
-async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input_counter=None, categories=None):
+async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input_counter=None, categories=None,
+                      units=None, require_locators=False, preparation_parent=None):
     repo = Path(repo).resolve()
     _identifier(parent_id); _identifier(run_id)
     parent = repo/'results/optimizer-pilots'/parent_id
@@ -96,6 +108,10 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
     require_private(repo, [parent, directory])
     verify_pilot_completion(repo, parent)
     config = read_json(parent/'config.json'); signature = config['signature']
+    empirical = signature.get('empirical_data')
+    if empirical is not None:
+        from .empirical_data import load_data
+        load_data(repo, empirical)
     export = signature['export']; plan = config['plan']; entry = signature['paper_entry']
     if export.get('schema_version') != 2:
         raise PipelineError('Only an original course pilot supports this continuation.')
@@ -106,10 +122,31 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
     trace = read_json(original/'harness_trace.json')
     rows = read_json(parent/'grades-private.json')
     retry, prose = targets(rows, trace, categories)
-    frozen = dict(parent=parent_id, parent_completion_sha256=file_hash(parent/'completion.json'),
+    if units is not None:
+        retry,prose=explicit_targets(rows,units),set()
+    if units is not None and not require_locators:
+        raise PipelineError('Explicit targeting recovery requires verified locators.')
+    lineage = None
+    previous = None
+    if preparation_parent is not None:
+        _identifier(preparation_parent)
+        previous = repo/'results/optimizer-pilot-retries'/preparation_parent
+        prior = read_json(previous/'config.json'); status = read_json(previous/'status.json')
+        process = read_json(previous/'process.json')
+        proc = Path('/proc')/str(process['pid'])/'stat'
+        alive = proc.exists() and int(proc.read_text().rsplit(')',1)[1].split()[19]) == process['process_start_ticks']
+        if (alive or status['status'] != 'failed' or status['done'] != 0 or
+                prior['parent'] != parent_id or prior['retry'] != [list(k) for k in sorted(retry)] or
+                not prior['require_locators'] or prior['execution'] != vars(execution.options)):
+            raise PipelineError('Preparation continuation must preserve a stopped, unstarted retry.')
+        lineage = dict(run=preparation_parent, config_sha256=file_hash(previous/'config.json'),
+            process_sha256=file_hash(previous/'process.json'), status_sha256=file_hash(previous/'status.json'))
+    frozen = dict(preparation_parent=lineage, parent=parent_id, parent_completion_sha256=file_hash(parent/'completion.json'),
         parent_grades_sha256=file_hash(parent/'grades-private.json'), code=_code(),
         execution=vars(execution.options), retry=[list(key) for key in sorted(retry)],
-        saved_prose=[list(key) for key in sorted(prose)])
+        saved_prose=[list(key) for key in sorted(prose)], require_locators=require_locators)
+    if empirical is not None:
+        frozen['empirical_data'] = empirical
     directory.mkdir(parents=True, exist_ok=True)
     with (directory/'.lock').open('a+b') as lock, progress_log(directory/'progress.log'):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -125,7 +162,11 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
             input_counter, plan['author'], plan['judge'], plan['schema_attempts'])
         pipeline.course_answer_allowances = signature['answer_allowances']
         pipeline.course_answer_budget_mode = signature['answer_budget_mode']
+        pipeline.empirical_data = empirical
         pipeline.pilot_retry_units = retry
+        pipeline.require_question_locators = require_locators
+        if previous is not None:
+            pipeline.logical_directory = previous
         paper = directory/'papers'/original.name
         paper.mkdir(parents=True, exist_ok=True)
         _inherit_frozen(pipeline, original, paper)
@@ -203,6 +244,9 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
         write_json(directory/'grades-private.json', combined)
         summary = dict(status='complete', parent=parent_id, original_validated=sum(r['status'] == 'validated' for r in rows),
             additional_validated=sum(v['status'] == 'validated' for v in outcomes.values()), counts=dict(Counter(r['status'] for r in combined)),
+            replacement_rule='use retry outcome for every targeted cell, never best-of-score',
+            recovered_unanswered=sum(r['status']=='solver_unanswered' and outcomes.get((r['model'],r['qid']),{}).get('status')=='validated' for r in rows),
+            replaced_answers=sum(r['status']=='validated' and (r['model'],r['qid']) in outcomes for r in rows),
             comparisons=_comparisons(read_json(parent/'inputs/corrected-baseline.json'),
                 read_json(parent/'inputs/current-reference.json')['items'], combined, signature['models'], plan['conditions'],
                 {(r['paper'], r['qid']) for r in plan.get('quarantined', [])}, paper_number=entry['number']))
@@ -212,3 +256,38 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
         write_json(directory/'completion.json', dict(config_sha256=file_hash(path),
             artifacts={name:file_hash(directory/name) for name in ['summary.json', 'grades-private.json', 'status.json']}))
         return directory, summary
+
+
+def main():
+    import argparse, asyncio, os
+    from ai_scientist.cli import _api_keys
+    from ai_scientist.runner import RunOptions
+    from ai_scientist.streaming_transport import SSEChatTransport
+    from .optimizer_command import StudyExecution
+    from .run import TRACING
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo',type=Path,required=True);parser.add_argument('--parent',required=True)
+    parser.add_argument('--run-id',required=True);parser.add_argument('--units-file',type=Path,required=True)
+    parser.add_argument('--preparation-parent')
+    args=parser.parse_args();repo=args.repo.resolve();_identifier(args.run_id);_identifier(args.parent)
+    if any(os.environ.get(k,'').lower() in {'true','1'} for k in TRACING):raise PipelineError('Disable external tracing.')
+    root=repo/'results/optimizer-pilot-retries'/args.run_id;require_private(repo,[root,args.units_file])
+    root.mkdir(parents=True,exist_ok=True)
+    write_json(root/'process.json',dict(pid=os.getpid(),process_start_ticks=int(Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]),
+        started_at=datetime.now(timezone.utc).isoformat()))
+    units=read_json(args.units_file)['units']
+    config=read_json(repo/'results/optimizer-pilots'/args.parent/'config.json')
+    options=RunOptions(**config['signature']['execution']);keys=_api_keys(repo,3)
+    write_json(root/'status.json',dict(status='running',stage='preparing_verified_targeting',target=len(units),done=0,success=0,failed=0,
+        updated_at=datetime.now(timezone.utc).isoformat()))
+    async def run():
+        async with StudyExecution(repo,keys[0],api_keys=keys[1:],options=options,credential_rates=[15,15,15],
+                rate_limit_dir=repo/'data/rag/rate_limits',transport=SSEChatTransport()) as execution:
+            return await retry_pilot(repo,args.parent,args.run_id,execution,units=units,require_locators=True,preparation_parent=args.preparation_parent)
+    try:asyncio.run(run())
+    except BaseException as error:
+        status=read_json(root/'status.json');status.update(status='failed',error_category=type(error).__name__,updated_at=datetime.now(timezone.utc).isoformat())
+        write_json(root/'status.json',status);raise
+
+
+if __name__=='__main__':main()

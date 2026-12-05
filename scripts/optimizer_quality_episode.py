@@ -34,6 +34,7 @@ def prepare(repo, run_id, destination, base_freeze, extensions, plan):
     Error, digest, read, private, _, write, pinned, pin, _, active = _core()
     from ai_scientist_harness.optimizer_course_performance import _freeze
     from ai_scientist_harness.optimizer_course_launch import _command, _source
+    from ai_scientist.source_store import SourceStore
     repo, destination = Path(repo).resolve(), Path(destination).absolute()
     active(repo, run_id)
     frozen = _freeze(repo, base_freeze)
@@ -43,10 +44,12 @@ def prepare(repo, run_id, destination, base_freeze, extensions, plan):
     source = pinned(repo, base_freeze).parent/'runtime'
     destination.mkdir(parents=True, mode=0o700)
     runtime = destination/'runtime'
+    source_store = SourceStore(repo,destination)
     for name, expected in frozen['runtime_files'].items():
         target = runtime/name
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        copyfile(source/name, target); target.chmod(0o400)
+        (copyfile if name=='manifest.json' else source_store.copyfile)(source/name,target)
+        target.chmod(0o400)
         if digest(target) != expected:
             raise Error('Quality execution changed its unchanged study core.')
     copied = {}
@@ -56,7 +59,7 @@ def prepare(repo, run_id, destination, base_freeze, extensions, plan):
         target = destination/'extensions'/name
         source=_source(repo,Path(source).absolute())
         target.parent.mkdir(exist_ok=True, mode=0o700)
-        copyfile(source, target); target.chmod(0o400)
+        source_store.copyfile(source, target); target.chmod(0o400)
         if digest(source)!=digest(target):raise Error('An extension changed while being frozen.')
         copied[name] = pin(repo, target)
     if set(copied) != {'coordinator.py', 'quality_repair.py', 'quality_feedback.py'}:

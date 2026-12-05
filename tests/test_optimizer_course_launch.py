@@ -93,12 +93,14 @@ class LaunchTests(unittest.TestCase):
 
     def test_changed_copy_cannot_be_sealed_as_a_valid_freeze(self):
         from ai_scientist_harness.optimizer_course_launch import prepare_launch
-        from shutil import copyfile
-        def changing_copy(source, target):
-            copyfile(source, target)
+        from ai_scientist.source_store import SourceStore
+        original_copy = SourceStore.copyfile
+        def changing_copy(store, source, target):
+            original_copy(store, source, target)
             if target.suffix == '.html':
+                target.unlink()
                 target.write_text('<p>Changed during copy</p>')
-        with patch('ai_scientist_harness.optimizer_course_launch.copyfile', side_effect=changing_copy):
+        with patch('ai_scientist_harness.optimizer_course_launch.SourceStore.copyfile', autospec=True, side_effect=changing_copy):
             with self.assertRaises(PipelineError):
                 prepare_launch(self.repo, 'invented', self.manifest, python=sys.executable)
         self.assertFalse((self.repo/'results/optimizers/invented/freeze.json').exists())

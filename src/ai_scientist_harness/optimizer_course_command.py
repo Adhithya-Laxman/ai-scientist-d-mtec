@@ -35,7 +35,7 @@ def _deployment_failure(repo, directory, proof):
     _write(repo,directory/'model-access-failure.json',proof)
 
 
-async def verify_deployments(repo,directory,manifest,execution,*,performance_token=None):
+async def verify_deployments(repo,directory,manifest,execution,*,performance_token=None,pilot_only=False):
     from dataclasses import asdict
     from ai_scientist.models.registry import get_model
     from .optimizer import _read,_write
@@ -44,21 +44,27 @@ async def verify_deployments(repo,directory,manifest,execution,*,performance_tok
     require_private(repo,[quota])
     if (manifest.get('panel') != PANEL or manifest.get('coach') != 'deepseek-v4.1-flash-1017'
             or manifest.get('judge') != 'qwen3.8-27b' or not manifest.get('exam_models')
-            or str(execution.client.base_url) != BASE_URL or execution.credential_rates != [15,15,15]
-            or execution.credential_count != 3 or execution.options.concurrency != 29
+            or str(execution.client.base_url) != BASE_URL
+            or execution.credential_count not in ([1,2,3,5] if pilot_only is True else [3,5])
+            or execution.credential_rates != [15] * execution.credential_count
+            or execution.options.concurrency != (128 if execution.credential_count==5 else 29)
             or execution.options.max_attempts != 1 or execution.options.request_timeout != 600
             or not execution.options.remote_tokenizer or not execution.options.provider_budget_fallback
             or any(limiter.state_file is None or limiter.state_file.parent.resolve() != quota.resolve()
                    for _,limiter in execution._credentials)):
-        raise PipelineError('Use the frozen panel, original endpoint and shared three-credential execution limits.')
-    keys=list(dict.fromkeys([*PANEL,manifest['coach'],manifest['judge'],*manifest['exam_models']]))
+        raise PipelineError('Use the frozen panel, original endpoint and authorized shared credential/concurrency profile.')
+    if type(pilot_only) is not bool:raise PipelineError('Invalid deployment admission phase.')
+    required=list(dict.fromkeys([manifest['judge']] if pilot_only else [*PANEL,manifest['coach'],manifest['judge']]))
+    keys=list(dict.fromkeys([*required,*manifest['exam_models']]))
     code=_code()
     if performance_token is not None:
         from .optimizer_course_performance import logical_code
         code=logical_code(performance_token)
     config={'manifest_sha256':fingerprint(manifest),'code':code,'endpoint':BASE_URL,
             'models':{key:asdict(get_model(key).MODEL) for key in keys},
-            'quota_directory':str(quota.relative_to(repo)),'credential_rates':[15,15,15]}
+            'quota_directory':str(quota.relative_to(repo)),'credential_rates':list(execution.credential_rates)}
+    if execution.credential_count==5:config['execution_profile']=dict(credentials=5,starts_per_minute=75,concurrency=128)
+    if pilot_only:config['admission_phase']='exam_only'
     path=directory/'model-access.json'
     require_private(repo,[path])
     if path.exists():
@@ -69,7 +75,7 @@ async def verify_deployments(repo,directory,manifest,execution,*,performance_tok
         expected=[key for key in keys if key not in missing]
         if (fingerprint(proof['configuration']) != fingerprint(config) or proof['catalogue']['selected'] != expected
                 or len(set(missing)) != len(missing) or not set(missing) <= set(manifest['exam_models'])
-                or set(missing).intersection([*PANEL,manifest['coach'],manifest['judge']])):
+                or set(missing).intersection(required)):
             raise PipelineError('The frozen deployment-access proof changed.')
         return proof
     before=execution.statistics()['by_endpoint'].get('models',0)
@@ -82,7 +88,6 @@ async def verify_deployments(repo,directory,manifest,execution,*,performance_tok
         raise
     ready=set(catalogue['selected'])
     unavailable=[key for key in keys if key not in ready]
-    required=list(dict.fromkeys([*PANEL,manifest['coach'],manifest['judge']]))
     unavailable_required=[key for key in required if key not in ready]
     catalogue={**catalogue,'selected':[key for key in keys if key in ready]}
     proof={'configuration':config,'catalogue':catalogue,
@@ -103,11 +108,20 @@ def validate_manifest(repo, manifest):
         raise PipelineError('Use a frozen version-two scoped manifest.')
     courses = manifest.get('courses', [])
     numbers = [p.get('number') for c in courses for p in c.get('papers', [])]
-    if numbers != list(SCOPED_PAPERS):
+    scope = manifest.get('paper_scope',list(SCOPED_PAPERS))
+    deferred=manifest.get('deferred_papers',[])
+    if deferred and (scope!=list(range(11,19)) or deferred!=[14] or manifest.get('allow_review') is not False
+            or manifest.get('coach_all_before_pilots') is not True or manifest.get('pilot_workflows')!=1):
+        raise PipelineError('Only the explicitly deferred Paper14 is permitted for the ready exam prefix.')
+    if scope not in (list(SCOPED_PAPERS),list(range(11,19))) or numbers != [n for n in scope if n not in deferred]:
         raise PipelineError('The scoped study requires papers 1, 3–8, 19 and 20 exactly once in that order.')
     if (len(manifest.get('panel', [])) != 6 or len(set(manifest['panel'])) != 6
             or manifest.get('coach') != 'deepseek-v4.1-flash-1017' or manifest.get('judge') != 'qwen3.8-27b'):
         raise PipelineError('Preserve the six-model panel, fixed DeepSeek coach and original Qwen judge.')
+    if type(manifest.get('pilot_workflows',3)) is not int or manifest.get('pilot_workflows',3) not in (1,3):
+        raise PipelineError('Choose one or three selected workflows per paper.')
+    if type(manifest.get('allow_review',True)) is not bool:
+        raise PipelineError('Freeze whether review policies are permitted.')
     ids = set()
     for course in courses:
         _identifier(course['id'])
@@ -148,8 +162,8 @@ def validate_manifest(repo, manifest):
         'solver_decision_steps_per_answer':10, 'solve_judge_attempts':2, 'coach_attempts':3,
         'semantic_question_versions_per_course':COURSE_CASES*3,
         'question_generation_and_validation_completion_starts_per_course':COURSE_CASES*3*(3+2)+2,
-        'course_slots':{course['id']:(16 if course['has_context'] else 8)*3*EVALUATION_SLOTS for course in courses},
-        'course_proposals':{course['id']:(16 if course['has_context'] else 8) for course in courses},
+        'course_slots':{course['id']:(16 if course['has_context'] else 8)//(1 if manifest.get('allow_review',True) else 2)*3*EVALUATION_SLOTS for course in courses},
+        'course_proposals':{course['id']:(16 if course['has_context'] else 8)//(1 if manifest.get('allow_review',True) else 2) for course in courses},
         'extra_exam_controls':0,
         'cache_policy':'Reuse frozen preparation. Reuse candidate results only for identical policy/input identities; selected exam workflows have separate namespaces. Resume retains the same identity.',
         'note':'Outcome slots are not provider starts. Tokenization, preparation, judging and tool requests retain separate journals.'}
@@ -159,8 +173,11 @@ def validate_manifest(repo, manifest):
 def verify_source_mapping(repo, manifest):
     from .optimizer_pilot import TRIAL
     from .optimizer_course_resources import paper_course
-    source = Path(repo)/TRIAL/'manifest.json'
-    ready = Path(repo)/TRIAL/'READY.json'
+    trial = Path(manifest.get('trial',TRIAL))
+    if manifest.get('paper_scope') == list(range(11,19)) and 'trial' not in manifest:
+        raise PipelineError('The additional paper scope requires its own frozen trial.')
+    source = Path(repo)/trial/'manifest.json'
+    ready = Path(repo)/trial/'READY.json'
     require_private(Path(repo), [source, ready])
     original = read_json(source)
     if file_hash(source) != read_json(ready)['hashes']['manifest.json']:
@@ -249,11 +266,14 @@ def verify_completion(repo, directory):
         raise PipelineError('The scoped completion is missing required artifacts.')
     summary = read_json(directory/'summary.json')
     rows = summary.get('papers', [])
-    if (not isinstance(rows, list) or len(rows) != 3*len(SCOPED_PAPERS) or any(not isinstance(row, dict) for row in rows)
-            or any(sum(row.get('paper') == n for row in rows) != 3 for n in SCOPED_PAPERS)
-            or len({row.get('pilot_id') for row in rows}) != 3*len(SCOPED_PAPERS)
-            or any(len({row.get('workflow') for row in rows if row.get('paper') == n}) != 3 for n in SCOPED_PAPERS)):
-        raise PipelineError('Completion requires exactly three selected workflows per paper.')
+    manifest = read_json(directory/'command-config.json')['manifest']
+    scope = manifest.get('paper_scope',list(SCOPED_PAPERS))
+    workflows = manifest.get('pilot_workflows',3)
+    if (not isinstance(rows, list) or len(rows) != workflows*len(scope) or any(not isinstance(row, dict) for row in rows)
+            or any(sum(row.get('paper') == n for row in rows) != workflows for n in scope)
+            or len({row.get('pilot_id') for row in rows}) != workflows*len(scope)
+            or any(len({row.get('workflow') for row in rows if row.get('paper') == n}) != workflows for n in scope)):
+        raise PipelineError('Completion requires the configured selected workflows for every scoped paper.')
     for name, digest in artifacts.items():
         path = Path(repo)/name
         require_private(Path(repo), [path])
@@ -370,6 +390,9 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
                     panel=manifest['panel'], coach=manifest['coach'], judge=manifest['judge'], limits=manifest['limits'],answer_allowances=manifest.get('answer_allowances', {}),
                     answer_budget_mode=manifest.get('answer_budget',{}).get('mode'),
                     **({'synthetic_qdrant_url':manifest['synthetic_rag']['qdrant_url']} if manifest.get('synthetic_rag') else {})) for course in manifest['courses']]
+            if manifest.get('allow_review') is False:
+                for adapter in adapters:
+                    adapter.allow_review = False
             if recovery_token:
                 from .optimizer_course_recovery import bind_recovery
                 for adapter in adapters:
@@ -392,6 +415,16 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
                     has_context=course['has_context'], resources=course['resources'])))
                 for course, adapter in zip(manifest['courses'], adapters)]
             try:
+                if manifest.get('coach_all_before_pilots'):
+                    for course, adapter, preparation in zip(manifest['courses'], adapters, generation_tasks):
+                        cases = await asyncio.shield(preparation)
+                        spec = adapter.make_spec(course['id'], cases, has_context=course['has_context'], resources=course['resources'])
+                        course_run_id = run_id+'-course-'+fingerprint(course['id'])[:12]
+                        publish('practice')
+                        search_dir = repo/'results/optimizers'/course_run_id
+                        await account_stage(repo,directory,'practice-search',fingerprint(spec),execution,
+                            lambda: search_course(repo,course_run_id,spec,adapter.propose,adapter.evaluate,
+                                resume=(search_dir/'config.json').exists()))
                 for course, adapter, preparation in zip(manifest['courses'], adapters, generation_tasks):
                     publish('generation')
                     try:
@@ -404,9 +437,10 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
                     spec = adapter.make_spec(course['id'], cases, has_context=course['has_context'], resources=course['resources'])
                     publish('practice')
                     search_dir = repo/'results/optimizers'/course_run_id
-                    await account_stage(repo,directory,'practice-search',fingerprint(spec),execution,
-                        lambda: search_course(repo, course_run_id, spec, adapter.propose, adapter.evaluate,
-                                        resume=(search_dir/'config.json').exists()))
+                    if not manifest.get('coach_all_before_pilots'):
+                        await account_stage(repo,directory,'practice-search',fingerprint(spec),execution,
+                            lambda: search_course(repo, course_run_id, spec, adapter.propose, adapter.evaluate,
+                                            resume=(search_dir/'config.json').exists()))
                     for path in (directory/'courses'/course['id']).rglob('*.json'):
                         require_private(repo,[path])
                         artifacts[str(path.relative_to(repo))] = file_hash(path)
@@ -418,6 +452,7 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
                         continue
                     for paper in course['papers']:
                         selected = export_shortlist(repo, course_run_id, has_context=paper['has_context'])
+                        selected['shortlist'] = selected['shortlist'][:manifest.get('pilot_workflows',3)]
                         artifacts[str((search_dir/'shortlist.json').relative_to(repo))] = file_hash(search_dir/'shortlist.json')
                         publish('paper_preparation')
                         resources = await account_stage(repo,directory,'shared-paper-preparation',fingerprint(paper),execution,
@@ -447,6 +482,7 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
                                 deployment_unavailable=deployments['deployment_unavailable'],
                                 answer_allowances=manifest.get('answer_allowances', {}),
                                 answer_budget_mode=manifest.get('answer_budget',{}).get('mode'),
+                                **({'trial':manifest['trial']} if 'trial' in manifest else {}),
                                 resume=(repo/'results/optimizer-pilots'/pilot_id/'config.json').exists()))
                             # Never advance on an unverified terminal publication.
                             from .optimizer_pilot import verify_pilot_completion

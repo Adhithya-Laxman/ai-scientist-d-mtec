@@ -118,10 +118,14 @@ def _accepted(repo, folder, course, slot, judge, configuration, code):
             raise PipelineError('The original key validation does not prove this accepted case.')
         decision = _strict_json(record['answer_markdown'])
         if (not isinstance(decision, dict) or set(decision) != {'valid', 'reasons'}
-                or decision['valid'] is not True or not isinstance(decision['reasons'], list)
+                or type(decision['valid']) is not bool or not isinstance(decision['reasons'], list)
                 or any(not isinstance(reason, str) for reason in decision['reasons'])):
             raise PipelineError('The original independent key validation did not pass.')
-        checked = True
+        # Identical drafts can receive different decisions; the final accepted version governs.
+        if int(call['role'].rsplit('-',1)[1]) == max(accepted_versions):
+            if not decision['valid']:
+                raise PipelineError('The final independent key validation did not pass.')
+            checked = True
     if not checked:
         raise PipelineError('An accepted case lacks successful original independent key validation.')
     used = max(used_versions)+1

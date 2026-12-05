@@ -449,7 +449,7 @@ def collect_shared_cas(repo, pinned_files):
     from ai_scientist import image_store
     from ai_scientist_harness.retrieval_payloads import _path as retrieval_path
     from ai_scientist_harness.hybrid_rag import _request_state, embedding_vectors
-    repo = Path(repo).resolve();files = {};visiting = set();completed = {}
+    repo = Path(repo).resolve();files = {};visiting = set();completed = {};text_paths=set()
 
     def record(path):
         require_private(repo,[path])
@@ -546,6 +546,10 @@ def collect_shared_cas(repo, pinned_files):
         return state
 
     def metadata(path,value):
+        from ai_scientist.request_text_store import MARKER, hydrate
+        if isinstance(value,dict) and MARKER in value:
+            value=hydrate(path,value)
+            text_paths.add(path)
         if isinstance(value,dict) and image_store.MARKER in value:
             version = value[image_store.MARKER]
             if (type(version) is not int or version not in (1,2)
@@ -586,6 +590,11 @@ def collect_shared_cas(repo, pinned_files):
         elif path.suffix == '.csv':
             # CSV projections have no marker wrapper; retain any canonical references.
             images(path.read_text())
+    if text_paths:
+        from ai_scientist.request_text_store import snapshot
+        text_snapshot=snapshot(repo,repo/'results/request-text/snapshots',paths=sorted(text_paths))
+        if text_snapshot is None:raise PipelineError('Request text objects are missing.')
+        record(text_snapshot)
     return files
 
 

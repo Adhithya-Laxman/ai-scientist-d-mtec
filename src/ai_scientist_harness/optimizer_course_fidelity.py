@@ -316,7 +316,10 @@ def native_alias(calls,identity):
     else:raise PipelineError('Native transfer cannot add a solver step or role attempt.')
     if identity['prompt']!=prompt:
         raise PipelineError('Native transfer changed the original prompt contract.')
-    return {**identity,'pipeline':unit['pipeline']},source
+    identity={**identity,'pipeline':unit['pipeline']}
+    # This frozen transfer protocol predates response schemas; preserve its original request identity.
+    identity.pop('response_format',None)
+    return identity,source
 
 
 def budget_guard_path(pipeline,guard,native):

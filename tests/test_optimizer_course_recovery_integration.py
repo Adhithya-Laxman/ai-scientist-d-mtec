@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from ai_scientist import PipelineError
+from ai_scientist.budgets import BudgetError
 from ai_scientist.documents import PreparedPaper
 from ai_scientist.models.registry import get_model
 from ai_scientist.runner import BASE_URL, RunOptions
@@ -86,7 +87,7 @@ class RecoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         if cancel:
             with self.assertRaises(asyncio.CancelledError):
                 await course_budget(pipeline,model,paper,payload,run_id)
-            with self.assertRaisesRegex(PipelineError,'original reservation prevents replay'):
+            with self.assertRaisesRegex(BudgetError,'tokenize_outcome_unknown'):
                 await course_budget(pipeline,model,paper,payload,run_id)
         else:
             self.assertEqual(await course_budget(pipeline,model,paper,payload,run_id),{'max_output_tokens':10})

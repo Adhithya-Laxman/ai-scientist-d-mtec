@@ -19,15 +19,15 @@ ROLES = ("solve", "direct", "check", "format")
 CONDITIONS = ("none", "calc", "web", "rag", "calc+web", "calc+rag", "web+rag", "calc+web+rag")
 
 
-def conditions(has_context):
-    if type(has_context) is not bool:
+def conditions(has_context, allow_review=True):
+    if type(has_context) is not bool or type(allow_review) is not bool:
         raise PipelineError("Context eligibility must be frozen.")
     eligible, skipped = [], []
     for name in CONDITIONS:
         tools = name.split("+")
         condition = {"id": name, "calculator": "calc" in tools,
                      "web": "web" in tools, "rag": "rag" in tools}
-        for review in (False, True):
+        for review in ((False, True) if allow_review else (False,)):
             policy = {"schema_version": 2, "condition": condition.copy(), "review": review,
                       "prompt_edits": dict.fromkeys(ROLES, "")}
             if condition["rag"] and not has_context:
@@ -93,7 +93,8 @@ def validate_policy(value):
 
 def validate_spec(value):
     fields = {"schema_version", "course_id", "models", "samples", "has_context", "c3", "resources", "identities", "initial_prompt_edits"}
-    if (not isinstance(value, dict) or set(value) != fields or type(value["schema_version"]) is not int
+    if (not isinstance(value, dict) or set(value) - {"allow_review"} != fields
+            or type(value.get("allow_review", True)) is not bool or type(value["schema_version"]) is not int
             or value["schema_version"] != 2 or not isinstance(value["course_id"], str) or not value["course_id"]
             or not isinstance(value["models"], list) or len(value["models"]) != MODEL_COUNT
             or any(not isinstance(model, str) or not model for model in value["models"])
@@ -201,7 +202,7 @@ def _check(repo, directory, config, archive):
             or archive.get("spec_sha256") != fingerprint(config["spec"])):
         raise PipelineError("Frozen course source/specification changed.")
     spec = config["spec"]
-    policies, skipped = conditions(spec["has_context"])
+    policies, skipped = conditions(spec["has_context"], spec.get("allow_review", True))
     if len(archive["candidates"]) != len(policies) or archive["skipped"] != skipped:
         raise PipelineError("Frozen workflow roster changed.")
     steps = []
@@ -281,7 +282,7 @@ async def search_course(repo, run_id, spec, propose, evaluate, *, resume=False):
             if resume:
                 raise PipelineError("Course resume requires an existing run.")
             _write(repo, path, config)
-            policies, skipped = conditions(spec["has_context"])
+            policies, skipped = conditions(spec["has_context"], spec.get("allow_review", True))
             archive = {"schema_version": 2, "status": "coaching", "spec_sha256": fingerprint(spec),
                        "candidates": [], "proposal_steps": [], "skipped": skipped}
             for index, policy in enumerate(policies):

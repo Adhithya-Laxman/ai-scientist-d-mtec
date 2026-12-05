@@ -105,9 +105,11 @@ def prepare_performance_runtime(repo,run_id,destination,*,python=None):
         raise PipelineError('Freezing the performance runtime must retain 5 GiB disk headroom.')
     destination.mkdir(parents=True,mode=0o700);runtime=destination/'runtime';runtime.mkdir(mode=0o700)
     sources={str(p.relative_to(repo)):file_hash(p) for p in files}
+    from ai_scientist.source_store import SourceStore
+    source_store=SourceStore(repo,runtime)
     for name in sources:
         output=runtime/name;output.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-        copyfile(repo/name,output);output.chmod(0o400)
+        source_store.copyfile(repo/name,output);output.chmod(0o400)
     copyfile(directory/'runtime/manifest.json',runtime/'manifest.json');(runtime/'manifest.json').chmod(0o400)
     interpreter=Path(python or original['python']['path']).absolute()
     argv,environment=_command(repo,run_id,runtime,interpreter)

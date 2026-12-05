@@ -11,7 +11,6 @@ import json
 import os
 import re
 from pathlib import Path
-import shutil
 import sys
 
 from ai_scientist import PipelineError
@@ -22,6 +21,7 @@ from ai_scientist.pipeline_prompts import NORMALIZE
 from ai_scientist.runner import RunOptions
 from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
+from ai_scientist.source_store import freeze_package
 from ai_scientist.streaming_transport import SSEChatTransport
 from .optimizer import _read, _write
 from .optimizer_command import StudyExecution
@@ -48,22 +48,37 @@ def pin(repo, path):
     return {'path': str(path.relative_to(repo)), 'sha256': file_hash(path)}
 
 
-def inventory(repo, parent_id):
+def inventory(repo, parent_id, *, include_previous=False):
     """Inspect validated status metadata; successful outcomes are never retry targets."""
     _identifier(parent_id)
     parent = repo/'results/optimizers'/parent_id
     manifest = read_json(parent/'runtime/manifest.json')
     groups, counts, preserved = [], Counter(), {}
+    sources = [parent]
+    if include_previous:
+        for root in sorted((repo/'results/optimizer-retries').glob('*')):
+            if (root/'EXCLUDED.json').exists():
+                continue
+            if not (root/'plan.json').exists() or not (root/'status.json').exists():
+                continue
+            if (_read(repo, root/'plan.json').get('parent_run_id') == parent_id
+                    and _read(repo, root/'status.json').get('status') == 'complete'):
+                from ai_scientist.processes import process_alive as _alive
+                if (root/'process.json').exists() and _alive(read_json(root/'process.json')):
+                    continue
+                sources.append(root)
+    candidates, successes, failed_keys = {}, set(), set()
     for course in manifest['courses']:
-        folder = parent/'courses'/course['id']
-        configs = sorted((folder/'evaluations').glob('*/config.json'))
+        configs = sorted(path for source in sources
+            for path in (source/'courses'/course['id']/'evaluations').glob('*/config.json'))
         if not configs:
             continue
-        spec = validate_spec(value(repo, folder/'course-spec.json'))
-        cases = [validate_case(case) for case in value(repo, folder/'cases-private.json')]
-        if fingerprint(cases) != spec['identities']['cases']:
-            raise PipelineError('Retry inputs differ from their frozen course specification.')
         for path in configs:
+            folder = path.parents[2]
+            spec = validate_spec(value(repo, folder/'course-spec.json'))
+            cases = [validate_case(case) for case in value(repo, folder/'cases-private.json')]
+            if fingerprint(cases) != spec['identities']['cases']:
+                raise PipelineError('Retry inputs differ from their frozen course specification.')
             config = value(repo, path)
             policy = validate_policy(config['policy'])
             roster = config['roster']
@@ -72,7 +87,10 @@ def inventory(repo, parent_id):
             if (split is None or config['spec_sha256'] != fingerprint(spec)
                     or path.parent.name != fingerprint([fingerprint(spec), policy, split, roster])):
                 raise PipelineError('Retry evaluation policy, cases or roster changed.')
-            selected, originals = [], {}
+            group = {'course': course['id'], 'split': split, 'policy': policy,
+                'parent_evaluation': pin(repo, path), 'spec': pin(repo, folder/'course-spec.json'),
+                'cases': pin(repo, folder/'cases-private.json'), 'selected': [], 'originals': {}}
+            groups.append(group)
             for slot in roster:
                 result = path.parent/slot['id']/'result.json'
                 if not result.exists():
@@ -85,28 +103,50 @@ def inventory(repo, parent_id):
                     raise PipelineError('A saved outcome no longer belongs to its original evaluation.')
                 preserved[str(result.relative_to(repo))] = file_hash(result)
                 category = trace.get('error_category', '')
+                key = (course['id'], spec['identities']['cases'], split, fingerprint(policy), slot['id'])
+                if row['status'] == 'success':
+                    successes.add(key)
                 if row['status'] == 'failed' and category in RETRYABLE and not trace.get('violations'):
-                    selected.append(slot['id'])
-                    originals[slot['id']] = pin(repo, result)
-                    counts[category] += 1
-            if selected:
-                groups.append({'course': course['id'], 'split': split, 'policy': policy,
-                    'parent_evaluation': pin(repo, path), 'spec': pin(repo, folder/'course-spec.json'),
-                    'cases': pin(repo, folder/'cases-private.json'), 'selected': selected, 'originals': originals})
-    return {'parent_run_id': parent_id, 'manifest': pin(repo, parent/'runtime/manifest.json'),
-        'groups': groups, 'counts': dict(counts), 'preserved_outcomes': preserved}
+                    failed_keys.add(key)
+                    item = (result.stat().st_mtime_ns, str(result), group, slot['id'], pin(repo, result), category)
+                    if key not in candidates or item[:2] > candidates[key][:2]:
+                        candidates[key] = item
+    for key, (_, _, group, sid, original, category) in candidates.items():
+        if key in successes:
+            continue
+        group['selected'].append(sid)
+        group['originals'][sid] = original
+        counts[category] += 1
+    result = {'parent_run_id': parent_id, 'manifest': pin(repo, parent/'runtime/manifest.json'),
+        'groups': [g for g in groups if g['selected']], 'counts': dict(counts), 'preserved_outcomes': preserved}
+    if include_previous:
+        merged = {}
+        for group in result['groups']:
+            key = (group['course'], group['cases']['sha256'], group['split'], fingerprint(group['policy']))
+            if key not in merged:
+                merged[key] = {**group, 'selected': [], 'originals': {}, 'source_evaluations': []}
+            target = merged[key]
+            target['selected'].extend(group['selected'])
+            target['originals'].update(group['originals'])
+            target['source_evaluations'].append(group['parent_evaluation'])
+        result['groups'] = list(merged.values())
+        result.update(recovered_excluded=len(failed_keys & successes),
+            previous_passes=[source.name for source in sources[1:]])
+    return result
 
 
 def existing_answer_sources(repo, scope):
     """Index only final responses for historical invalid-format slots; no solver calls."""
-    units = {}
+    units, saved_grading = {}, {}
     for group in scope['groups']:
         for sid, entry in group['originals'].items():
             row = value(repo, checked(repo, entry))
             if row['trace']['error_category'] == 'invalid_harness_answer':
                 units[str((repo/entry['path']).parent.relative_to(repo))] = []
+            elif row['trace']['error_category'] == 'synthetic_judge_failed' and row['trace'].get('answer'):
+                saved_grading[str((repo/entry['path']).parent.relative_to(repo))] = {'outcome': entry}
     if not units:
-        return {}
+        return saved_grading
     # Older outcomes lack native call references; source_path is their exact routing metadata.
     pattern = re.compile(rb'"source_path"\s*:\s*"([^"\\]+)/question.md"')
     for config in (repo/'results').glob('pipe-*/config.json'):
@@ -120,8 +160,8 @@ def existing_answer_sources(repo, scope):
             if (record.get('source_path') == unit+'/question.md' and family in {'direct', 'check', 'format'}
                     and record.get('status') == 'success' and record.get('answer_markdown', '').strip()):
                 units[unit].append((record.get('started_at', ''), pin(repo, job), pin(repo, config)))
-    return {unit: {'job': max(rows, key=lambda row: row[0])[1],
-                   'config': max(rows, key=lambda row: row[0])[2]} for unit, rows in units.items() if rows}
+    return {**saved_grading, **{unit: {'job': max(rows, key=lambda row: row[0])[1],
+                   'config': max(rows, key=lambda row: row[0])[2]} for unit, rows in units.items() if rows}}
 
 
 def pending_inventory(repo, parent_id):
@@ -136,7 +176,7 @@ def pending_inventory(repo, parent_id):
             continue
         spec = validate_spec(value(repo, folder/'course-spec.json'))
         slots = expand_roster(spec['models'], spec['samples']['coaching'])
-        policies, _ = conditions(spec['has_context'])
+        policies, _ = conditions(spec['has_context'], spec.get('allow_review', True))
         for policy in policies:
             policy['prompt_edits'] = deepcopy(spec['initial_prompt_edits'])
             identity = fingerprint([fingerprint(spec), policy, 'coaching', slots])
@@ -152,14 +192,110 @@ def pending_inventory(repo, parent_id):
     return scope
 
 
-def freeze(repo, parent_id, retry_id, *, pending=False):
+def restrict_scope(repo, scope, *, models=None, categories=None, disjoint=False):
+    """Filter failed slots and reserve every unit already owned by a live pass."""
+    manifest = read_json(checked(repo, scope['manifest']))
+    if models is not None and (not models or len(set(models)) != len(models) or not set(models) <= set(manifest['panel'])):
+        raise PipelineError('Retry models must be distinct members of the original practice panel.')
+    if categories is not None and (not categories or not set(categories) <= RETRYABLE):
+        raise PipelineError('Choose supported retry failure categories.')
+    scope = deepcopy(scope)
+    reserved, proofs = set(), []
+    def key(group, sid):
+        return group['course'], group['cases']['sha256'], group['split'], fingerprint(group['policy']), sid
+    if disjoint:
+        from ai_scientist.processes import process_alive as _alive
+        for path in sorted((repo/'results/optimizer-retries').glob('*/plan.json')):
+            process = path.with_name('process.json')
+            if not process.exists() or not _alive(read_json(process)):
+                continue
+            plan = _read(repo, path)
+            if plan['parent_run_id'] != scope['parent_run_id']:
+                continue
+            reserved.update(key(group, sid) for group in plan['groups'] for sid in group['selected'])
+            proofs.append(pin(repo, path))
+    groups, counts, excluded = [], Counter(), 0
+    for group in scope['groups']:
+        spec = value(repo, checked(repo, group['spec']))
+        slots = {slot['id']: slot['model'] for slot in expand_roster(spec['models'], spec['samples'][group['split']])}
+        selected = []
+        for sid in group['selected']:
+            category = value(repo, checked(repo, group['originals'][sid]))['trace']['error_category']
+            if models is not None and slots[sid] not in models or categories is not None and category not in categories:
+                continue
+            if key(group, sid) in reserved:
+                excluded += 1
+                continue
+            selected.append(sid)
+            counts[category] += 1
+        if selected:
+            groups.append({**group, 'selected': selected, 'originals': {sid: group['originals'][sid] for sid in selected}})
+    scope.update(groups=groups, counts=dict(counts), filters={'models': models, 'categories': categories},
+        disjoint=disjoint, excluded_active_passes=proofs, excluded_reserved_units=excluded)
+    return scope
+
+
+def unstarted_scope(repo, previous):
+    """Continue only units with no prepared request in an exactly stopped pass."""
+    from ai_scientist.processes import process_alive as _alive
+    if (previous/'EXCLUDED.json').exists() or (previous/'human-stop.json').exists():
+        raise PipelineError('Human-stopped or excluded experiments cannot be continued.')
+    process = read_json(previous/'process.json')
+    status = _read(repo, previous/'status.json')
+    if _alive(process) or status['status'] not in {'interrupted', 'failed', 'partial'}:
+        raise PipelineError('A continuation needs an exactly stopped partial pass.')
+    prior = _read(repo, previous/'plan.json')
+    scope = {k: deepcopy(v) for k, v in prior.items()
+        if k not in {'schema_version', 'retry_id', 'source', 'existing_answers', 'policy', 'continuation'}}
+    groups, counts, excluded, checkpoints = [], Counter(), 0, []
+    for group in scope['groups']:
+        spec = value(repo, checked(repo, group['spec']))
+        roster = expand_roster(spec['models'], spec['samples'][group['split']])
+        started = set()
+        for path in (previous/'courses'/group['course']/'evaluations').glob('*/config.json'):
+            config = value(repo, path)
+            if config['policy'] != group['policy'] or config['roster'] != roster:
+                continue
+            checkpoints.append(pin(repo, path))
+            started.update(sid for sid in group['selected'] if (path.parent/sid).exists())
+        selected = [sid for sid in group['selected'] if sid not in started]
+        excluded += len(started)
+        if selected:
+            groups.append({**group, 'selected': selected,
+                'originals': {sid: group['originals'][sid] for sid in selected}})
+            for sid in selected:
+                counts[value(repo, checked(repo, group['originals'][sid]))['trace']['error_category']] += 1
+    scope.update(groups=groups, counts=dict(counts), continuation={'run': previous.name,
+        'plan': pin(repo, previous/'plan.json'), 'process': pin(repo, previous/'process.json'),
+        'status': pin(repo, previous/'status.json'), 'prepared_evaluations': checkpoints,
+        'excluded_started_units': excluded, 'rule': 'Never replay a started or unknown request; retain every spent attempt.'})
+    return scope
+
+
+def freeze(repo, parent_id, retry_id, *, pending=False, include_previous=False, models=None, categories=None, disjoint=False, continuation_parent=None):
     """Freeze the maintained application source used by this explicit retry pass."""
     _identifier(retry_id)
     directory = repo/'results/optimizer-retries'/retry_id
     require_private(repo, [directory])
     if directory.exists():
         raise PipelineError('Retry ID already exists; resume its existing frozen worker instead.')
-    scope = pending_inventory(repo, parent_id) if pending else inventory(repo, parent_id)
+    if pending and include_previous:
+        raise PipelineError('Previous-pass retry coverage is separate from never-started initial work.')
+    if continuation_parent is not None:
+        _identifier(continuation_parent)
+        if pending or include_previous or models is not None or categories is not None or disjoint:
+            raise PipelineError('A continuation retains its parent scope without new filters.')
+        scope = unstarted_scope(repo, repo/'results/optimizer-retries'/continuation_parent)
+        if scope['parent_run_id'] != parent_id or not scope['groups']:
+            raise PipelineError('Continuation has no unstarted units in this parent.')
+    else:
+        scope = pending_inventory(repo, parent_id) if pending else inventory(repo, parent_id, include_previous=include_previous)
+    if models is not None or categories is not None or disjoint:
+        if pending:
+            raise PipelineError('Filtered recovery cannot launch never-started work.')
+        scope = restrict_scope(repo, scope, models=models, categories=categories, disjoint=disjoint)
+        if not scope['groups']:
+            raise PipelineError('No unreserved failed outcomes match this retry scope.')
     from .optimizer_course_command import validate_manifest, verify_source_mapping
     manifest = read_json(checked(repo, scope['manifest']))
     validate_manifest(repo, manifest)
@@ -168,8 +304,7 @@ def freeze(repo, parent_id, retry_id, *, pending=False):
     directory.mkdir(parents=True, mode=0o700)
     source = Path(__file__).resolve().parents[1]
     for package in ('ai_scientist', 'ai_scientist_harness'):
-        shutil.copytree(source/package, directory/'runtime/src'/package,
-            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        freeze_package(repo, source/package, directory/'runtime/src'/package)
     for path in (directory/'runtime').rglob('*'):
         if path.is_file():
             path.chmod(0o400)
@@ -233,8 +368,7 @@ def upgrade_runtime(repo, retry_id):
         revisions = directory/'runtime-revisions'
         revision = revisions/f'{len(list(revisions.glob("*")))+1:04d}'
         for package in ('ai_scientist', 'ai_scientist_harness'):
-            shutil.copytree(source/package, revision/'src'/package,
-                ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            freeze_package(repo, source/package, revision/'src'/package)
         for path in revision.rglob('*.py'):
             path.chmod(0o400)
         _write(repo, directory/'active-runtime.json', {'plan': pin(repo, directory/'plan.json'),
@@ -248,13 +382,25 @@ async def grade_existing(adapter, group, sid, identity, sources):
     repo = adapter.repo
     original_path = checked(repo, group['originals'][sid])
     original = value(repo, original_path)
-    if original['status'] != 'failed' or original['trace']['error_category'] != 'invalid_harness_answer':
-        raise PipelineError('Existing-answer grading is restricted to invalid-format outcomes.')
+    if original['status'] != 'failed' or original['trace']['error_category'] not in {'invalid_harness_answer', 'synthetic_judge_failed'}:
+        raise PipelineError('Existing-answer grading requires a format or judge failure.')
     descriptor = sources.get(str(original_path.parent.relative_to(repo)))
     if descriptor is None:
-        raise PipelineError('The saved final answer has no verified native provenance.')
-    checked(repo, descriptor['config'])
-    record = read_json(checked(repo, descriptor['job']))
+        from .optimizer_course_runtime import _bind
+        row = deepcopy(original)
+        row['trace'].update(evaluation_identity=identity, error_category='existing_answer_unrecoverable',
+            original_outcome=group['originals'][sid])
+        row['usage'] = {'requests': 0, 'request_starts': 0}
+        row['elapsed_seconds'] = 0
+        _bind(repo, adapter.directory/'evaluations'/identity/sid/'result.json', row)
+        return row
+    if 'outcome' in descriptor:
+        if checked(repo, descriptor['outcome']) != original_path or original['trace']['error_category'] != 'synthetic_judge_failed':
+            raise PipelineError('Saved judge answer differs from its original failed outcome.')
+        record = {'status': 'success', 'answer_markdown': json.dumps({'answers': [original['trace']['answer']]})}
+    else:
+        checked(repo, descriptor['config'])
+        record = read_json(checked(repo, descriptor['job']))
     if record.get('status') != 'success' or not record.get('answer_markdown', '').strip():
         raise PipelineError('Existing-answer grading needs a preserved nonempty completed response.')
     case_id = next(slot['case_id'] for slot in expand_roster(adapter.models,
@@ -333,6 +479,8 @@ def claim_slots(repo, parent, group):
 async def retry_pass(repo, retry_id, execution, *, input_counter=None):
     _identifier(retry_id)
     directory = repo/'results/optimizer-retries'/retry_id
+    if (directory/'EXCLUDED.json').exists() or (directory/'human-stop.json').exists():
+        raise PipelineError('Human-stopped or excluded experiments cannot resume.')
     plan = _read(repo, directory/'plan.json')
     revision = None
     if plan['source'] != _code():
@@ -342,7 +490,7 @@ async def retry_pass(repo, retry_id, execution, *, input_counter=None):
     manifest = read_json(checked(repo, plan['manifest']))
     parent = repo/'results/optimizers'/plan['parent_run_id']
     pending = plan.get('mode') == 'pending_initial'
-    shared_lock = parent/'.pending-initial.lock' if pending else parent/'.retry.lock'
+    shared_lock = parent/('.pending-initial.lock' if pending else '.retry-disjoint.lock' if plan.get('disjoint') else '.retry.lock')
     require_private(repo, [shared_lock, directory/'.lock'])
     with shared_lock.open('a+b') as parent_lock, (directory/'.lock').open('a+b') as lock:
         try:
@@ -350,6 +498,12 @@ async def retry_pass(repo, retry_id, execution, *, input_counter=None):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise PipelineError('A coaching or retry worker is already active.') from None
+        for entry in plan.get('excluded_active_passes', []):
+            checked(repo, entry)
+        if plan.get('continuation'):
+            lineage = plan['continuation']
+            for entry in [lineage['plan'], lineage['process'], lineage['status'], *lineage['prepared_evaluations']]:
+                checked(repo, entry)
         for name, digest in plan['preserved_outcomes'].items():
             checked(repo, {'path': name, 'sha256': digest})
         status = {'status': 'running', 'stage': 'pending_initial' if pending else 'retry', 'retry_id': retry_id,
@@ -380,6 +534,8 @@ async def retry_pass(repo, retry_id, execution, *, input_counter=None):
                     checked(repo, entry)
                 if group['parent_evaluation']:
                     checked(repo, group['parent_evaluation'])
+                for entry in group.get('source_evaluations', []):
+                    checked(repo, entry)
                 if cid not in adapters:
                     old_spec = value(repo, checked(repo, group['spec']))
                     cases = value(repo, checked(repo, group['cases']))
@@ -389,6 +545,7 @@ async def retry_pass(repo, retry_id, execution, *, input_counter=None):
                         limits=manifest['limits'], answer_allowances=manifest.get('answer_allowances', {}),
                         answer_budget_mode=manifest.get('answer_budget', {}).get('mode'),
                         synthetic_qdrant_url=manifest.get('synthetic_rag', {}).get('qdrant_url', 'http://qdrant:6333'))
+                    adapter.allow_review = old_spec.get('allow_review', True)
                     if revision:
                         configuration = adapter.configuration()
                         configuration['runtime'] = plan['source']
@@ -403,7 +560,8 @@ async def retry_pass(repo, retry_id, execution, *, input_counter=None):
                         saved = adapter.directory/'evaluations'/identity/sid/'result.json'
                         if saved.exists():
                             count(value(repo, saved))
-                        elif sid in group['originals'] and value(repo, checked(repo, group['originals'][sid]))['trace']['error_category'] == 'invalid_harness_answer':
+                        elif sid in group['originals'] and (value(repo, checked(repo, group['originals'][sid]))['trace']['error_category'] == 'invalid_harness_answer'
+                                or str((repo/group['originals'][sid]['path']).parent.relative_to(repo)) in plan['existing_answers']):
                             await completed(await grade_existing(adapter, group, sid, identity, plan['existing_answers']))
                     publish()
                     try:
@@ -434,6 +592,11 @@ def main(argv=None):
     parser.add_argument('--freeze', action='store_true')
     parser.add_argument('--inspect', action='store_true')
     parser.add_argument('--pending-initial', action='store_true', help='Run only never-started initial coaching evaluations alongside retries.')
+    parser.add_argument('--include-previous', action='store_true', help='Retry unresolved failures across the parent and completed separate coaching passes; preserve every recovered success.')
+    parser.add_argument('--continuation-parent', help='Carry only unstarted units from an exactly stopped partial pass.')
+    parser.add_argument('--models', nargs='+', help='Restrict additional recovery to original panel models.')
+    parser.add_argument('--categories', nargs='+', help='Restrict additional recovery to these failure categories.')
+    parser.add_argument('--disjoint', action='store_true', help='Exclude every unit reserved by live recovery workers.')
     parser.add_argument('--upgrade-runtime', action='store_true', help='Freeze compatible latest source after the worker stops.')
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
@@ -441,14 +604,22 @@ def main(argv=None):
         print(upgrade_runtime(repo, args.retry_id))
         return 0
     if args.inspect:
-        scope = pending_inventory(repo, args.parent_run) if args.pending_initial else inventory(repo, args.parent_run)
+        scope = (unstarted_scope(repo, repo/'results/optimizer-retries'/args.continuation_parent) if args.continuation_parent else
+            pending_inventory(repo, args.parent_run) if args.pending_initial else inventory(repo, args.parent_run, include_previous=args.include_previous))
+        if args.models is not None or args.categories is not None or args.disjoint:
+            if args.pending_initial:
+                raise PipelineError('Filtered recovery cannot launch never-started work.')
+            scope = restrict_scope(repo, scope, models=args.models, categories=args.categories, disjoint=args.disjoint)
         print({'failures': scope['counts'], 'evaluations': len(scope['groups'])})
         return 0
     if args.freeze:
-        print(freeze(repo, args.parent_run, args.retry_id, pending=args.pending_initial))
+        print(freeze(repo, args.parent_run, args.retry_id, pending=args.pending_initial, include_previous=args.include_previous,
+            models=args.models, categories=args.categories, disjoint=args.disjoint, continuation_parent=args.continuation_parent))
         return 0
     if any(os.environ.get(name, '').lower() in {'true', '1'} for name in TRACING):
         raise PipelineError('Disable external tracing before processing private coaching data.')
+    if args.models is not None or args.categories is not None or args.disjoint or args.continuation_parent is not None:
+        raise PipelineError('Execution uses frozen filters and lineage; supply changes only with --freeze or --inspect.')
     keys = _api_keys(repo, 3)
     async def run():
         async with StudyExecution(repo, keys[0], api_keys=keys[1:],

@@ -25,7 +25,16 @@ def requested_export(repo, run_id, index, version='edited'):
         selection_sha256=fingerprint(requested), requested=requested)
 
 
-def validate_export(repo, export):
+def validate_export(repo, export, *, frozen_pilot=None):
+    if frozen_pilot is not None:
+        from .optimizer_pilot import verify_pilot_completion
+        from ai_scientist.storage import read_json
+        _identifier(frozen_pilot)
+        parent=repo/'results/optimizer-pilots'/frozen_pilot
+        verify_pilot_completion(repo,parent)
+        if export!=read_json(parent/'config.json')['signature']['export']:
+            raise PipelineError('The new run must preserve the verified parent pilot export exactly.')
+        return
     if 'requested' in export:
         request = export['requested']
         if (not isinstance(request, dict) or request.get('kind') != 'user_requested'

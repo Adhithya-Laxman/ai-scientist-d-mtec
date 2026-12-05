@@ -10,6 +10,7 @@ from subprocess import Popen, STDOUT
 from ai_scientist import PipelineError
 from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private
+from ai_scientist.source_store import SourceStore
 from .optimizer import _read, _write
 
 IMAGE_SHA256 = 'ec8f30918fd0c792b5ec2a04ba8aedda3abe6ac3d94e0afd3a538283ac0a3889'
@@ -54,7 +55,7 @@ def prepare_launch(repo, run_id, manifest_path, *, python=None):
         raise PipelineError('The launch interpreter is unavailable.')
     _source(repo, repo/'src/ai_scientist_harness/optimizer_course_command.py')
     files = []
-    for folder in ('src/ai_scientist', 'src/ai_scientist_harness', 'tests'):
+    for folder in ('src/ai_scientist', 'src/ai_scientist_harness', 'tests', 'dashboard'):
         for path in sorted((repo/folder).rglob('*')):
             if '__pycache__' not in path.parts and path.suffix in (ASSETS if folder != 'tests' else {'.py'}):
                 files.append(_source(repo, path))
@@ -62,10 +63,11 @@ def prepare_launch(repo, run_id, manifest_path, *, python=None):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
     runtime.mkdir(parents=True, mode=0o700)
+    source_store = SourceStore(repo, runtime)
     for path in files:
         target = runtime/path.relative_to(repo)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        copyfile(path, target)
+        source_store.copyfile(path, target)
         target.chmod(0o400)
     copyfile(manifest, runtime/'manifest.json')
     (runtime/'manifest.json').chmod(0o400)

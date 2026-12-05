@@ -83,6 +83,12 @@ def _external_history(repo, parent):
 
 def _cache_contract(repo, files):
     from ai_scientist.proof_store import dependencies
+    from ai_scientist.request_text_store import snapshot
+    text_paths=[repo/name for name in files if name.endswith('.json') and b'"_local_request_text"' in (repo/name).read_bytes()]
+    if text_paths:
+        saved=snapshot(repo,repo/'results/request-text/snapshots',paths=text_paths)
+        if saved is None:raise PipelineError('Request text objects are missing.')
+        files[str(saved.relative_to(repo))]=file_hash(saved)
     for name in list(files):
         if not name.endswith('.json'):
             continue

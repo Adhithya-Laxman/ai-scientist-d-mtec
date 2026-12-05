@@ -200,7 +200,8 @@ async def bounded_json_call(pipeline, source, paper, model, name, prompt, valida
         try:
             await verify_required_packet(pipeline, paper, model, request, run_id)
         except BudgetError as error:
-            if error.category not in _RETRYABLE_TOKENIZER_ERRORS:
+            # An unknown preflight spends this role attempt; never replay its reservation.
+            if error.category not in _RETRYABLE_TOKENIZER_ERRORS | {'tokenize_outcome_unknown'}:
                 raise
             feedback = error.category
             continue
@@ -272,7 +273,7 @@ def validate_case(case, *, verify_calculation=True):
         expected = guide['expected']
         if type(expected) not in (int, float) or not math.isfinite(expected) or not guide['calculation']:
             raise PipelineError('Numeric case needs a finite independently checked calculation.')
-        from .calculator import evaluate
+        from .calculation_tools import evaluate
         try:
             values = evaluate(guide['calculation'])
             value = values[-1][1]
@@ -375,6 +376,7 @@ async def course_request(calls, role, prompt):
     if getattr(calls.pipeline, 'fidelity_token', None) is not None:
         from .optimizer_course_fidelity import native_alias
         identity, source = native_alias(calls, identity)
+        response_format=identity.get('response_format')
     calls.paper = await fit_optional_evidence(calls, role, prompt, identity)
     identity['input'] = calls.paper.fingerprint
     if getattr(calls.pipeline, 'fidelity_token', None) is not None:
@@ -409,7 +411,7 @@ async def course_text(calls, prompt, step):
             record = await calls._request(calls.variant.name + ':' + step + '-attempt-' + str(attempt), prompt)
         except BudgetError as error:
             if error.category not in _RETRYABLE_TOKENIZER_ERRORS:
-                raise
+                return {'status': 'error', 'text': '', 'error_category': error.category}
             record = {'status': 'unsupported_input', 'answer_markdown': '', 'error_category': error.category}
         except PipelineError:
             if getattr(calls, 'course_resource_violation', False):
@@ -433,7 +435,7 @@ async def course_final(calls, prompt, step):
             record = await calls._request(calls.variant.name + ':' + step + '-attempt-' + str(attempt), request)
         except BudgetError as error:
             if error.category not in _RETRYABLE_TOKENIZER_ERRORS:
-                raise
+                return {'answer': None, 'error_category': error.category}
             record = {'status': 'unsupported_input', 'answer_markdown': '', 'error_category': error.category}
         except PipelineError:
             if getattr(calls, 'course_resource_violation', False):
@@ -621,8 +623,8 @@ class CourseRuntime:
         if hasattr(self, '_frozen_configuration'):
             return deepcopy(self._frozen_configuration)
         source = Path(__file__).resolve().parents[1]
-        value = {'runtime': {str(p.relative_to(source)): file_hash(p) for package in
-                ('ai_scientist', 'ai_scientist_harness') for p in sorted((source/package).rglob('*.py'))},
+        from ai_scientist.source_inventory import execution_sources
+        value = {'runtime': execution_sources(source),
             'panel': [asdict(get_model(model).MODEL) for model in self.models],
             'coach': asdict(get_model(self.coach).MODEL), 'judge': asdict(get_model(self.judge).MODEL),
             'limits': self.limits, 'options': asdict(self.execution.options),
@@ -695,6 +697,8 @@ class CourseRuntime:
             'resources': resources, 'identities': {'runtime': fingerprint(configuration),
                 'cases': fingerprint(cases), 'resources': fingerprint(resources),
                 'scorer': scorer or getattr(self, 'recovery_scorer_sha256', file_hash(Path(__file__)))}, 'initial_prompt_edits': {}}
+        if getattr(self, 'allow_review', True) is False:
+            spec['allow_review'] = False
         spec = validate_spec(spec)
         if publish:
             counts = {split:[len(case['resources']['rag']) for case in cases if case['split'] == split]
@@ -954,6 +958,8 @@ class CourseRuntime:
             raise PipelineError('A retry must select explicit IDs from the complete frozen roster.')
         if policy['condition']['rag'] and not self.spec['has_context']:
             raise PipelineError('RAG is not applicable without approved context.')
+        if policy['review'] and not self.spec.get('allow_review', True):
+            raise PipelineError('Review is forbidden by the frozen course specification.')
         if hasattr(self, 'fidelity_token'):
             from .optimizer_course_fidelity import start_evaluation_transfer
             start_evaluation_transfer(self, identity, policy, roster, split)
@@ -1036,7 +1042,7 @@ class CourseRuntime:
             elif result['answer']:
                 try:
                     grade = await self._grade(pipeline, source, case, result['answer'])
-                except PipelineError:
+                except (PipelineError, BudgetError):
                     failure = 'synthetic_judge_failed'
             records = {(record['run_id'], record['job_id']): record for record in calls.records}
             for meta_path in (pipeline.directory/'calls').glob('*.json'):
@@ -1279,6 +1285,13 @@ async def fit_optional_evidence(calls, role, prompt, identity):
                 raise budgets.BudgetError('context_limit')
             calls.optional_chunks = chunks
             return paper
+        except budgets.BudgetError as error:
+            if error.category in _RETRYABLE_TOKENIZER_ERRORS or error.category == 'tokenize_outcome_unknown':
+                raise
+            if error.category != 'context_limit':
+                # The runner records the cached terminal preflight without replaying it.
+                calls.optional_chunks = chunks
+                return paper
         except UnsupportedInput as error:
             if getattr(error, 'category', '') != 'context_limit':
                 raise
@@ -1450,7 +1463,7 @@ async def verify_required_packet(pipeline, paper, model_key, prompt, run_id):
 
 
 def constraints_satisfied(guide, answer):
-    from .calculator import evaluate
+    from .calculation_tools import evaluate
     if (not isinstance(guide, dict) or set(guide) != {'variables', 'predicates', 'witness'} or
             not isinstance(guide['variables'], list) or not guide['variables'] or
             any(not isinstance(key, str) or not re.fullmatch('[a-zA-Z][a-zA-Z0-9_]*', key) for key in guide['variables']) or
@@ -1496,7 +1509,7 @@ async def course_budget(pipeline, model, paper, payload, run_id):
         if saved.get('identity') != identity or saved.get('sha256') != fingerprint(saved.get('state')):
             raise PipelineError('Tokenizer reservation changed; execution refused.')
         if saved['state']['status'] == 'pending' and not native.exists():
-            raise PipelineError('Tokenizer outcome unknown; original reservation prevents replay.')
+            raise BudgetError('tokenize_outcome_unknown')
     def publish(status):
         state = {'status': status}
         write_json(guard, {'identity': identity, 'state': state, 'sha256': fingerprint(state)})

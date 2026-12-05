@@ -1,0 +1,248 @@
+"""Sequential fresh plain baselines using the current exam roster and frozen judges."""
+import asyncio
+from collections import Counter
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+
+from ai_scientist import PipelineError
+from ai_scientist.pipeline import Pipeline, _answers, _checkpoint, _strict_json
+from ai_scientist.pipeline_prompts import NORMALIZE
+from ai_scientist.documents import PreparedPaper
+from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
+from . import benchmark_refresh as grading
+from .optimizer_pilot import _load
+from .run import _code, _inherit_frozen
+from .stage import _unit_paper
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def alive(proof):
+    path=Path('/proc')/str(proof['pid'])/'stat'
+    try:
+        fields=path.read_text().rsplit(')',1)[1].split()
+        return int(fields[19])==proof['process_start_ticks'] and fields[0]!='Z'
+    except FileNotFoundError:
+        return False
+
+
+def current_models(signature):
+    models=signature['models'];excluded=signature['skipped']+signature['deployment_unavailable']
+    if len(models)!=len(set(models)) or not set(excluded)<=set(models):
+        raise PipelineError('Invalid original exam roster.')
+    selected=[m for m in models if m not in excluded]
+    if not selected:raise PipelineError('The current exam roster is empty.')
+    return selected
+
+
+def answer_status(answer):
+    if answer is None:return 'missing_answer'
+    if answer.get('answerable') is False:return 'unanswered'
+    final=answer.get('final_answer')
+    blank=final is None or isinstance(final,str) and not final.strip() or final==[] or final=={}
+    if blank and not str(answer.get('worked_solution') or '').strip():
+        return 'empty_answer'
+    return 'ready'
+
+
+def verify_plan(repo, plan):
+    numbers=[t['paper'] for t in plan['tasks']]
+    if (numbers!=[11,12,13,15,16,17,18] or plan['blocked_papers']!={'14':'unverified_question_source'}
+            or plan['credential_slots'] not in ([1,2],[1,2,3]) or plan['credential_rates']!=[15]*len(plan['credential_slots'])
+            or plan['protocol']!='structured-baseline-v1-frozen-pilot-judge-v1'
+            or type(plan.get('parallel_with_exam',False)) is not bool):
+        raise PipelineError('Keep the authorized Papers11–18 baseline scope and credential policy.')
+    if plan['code']!=_code():raise PipelineError('Frozen baseline runtime changed.')
+    if not plan['models'] or len(plan['models'])!=len(set(plan['models'])):
+        raise PipelineError('Use distinct current exam models.')
+    for name,digest in plan['pins'].items():
+        path=(repo/name).resolve()
+        if not path.is_relative_to(repo) or file_hash(path)!=digest:
+            raise PipelineError('A frozen baseline input changed.')
+
+
+def save_identity(repo, root, path, identity, plan):
+    if not path.exists():
+        write_json(path, identity)
+        return
+    saved = read_json(path)
+    if saved == identity:
+        return
+    parent = plan.get('scheduler_parent', {})
+    old_code, new_code = saved.get('code', {}), identity['code']
+    changed = {name for name in old_code.keys() | new_code.keys() if old_code.get(name) != new_code.get(name)}
+    allowed = {'ai_scientist/batching.py', 'ai_scientist_harness/baseline_queue.py'}
+    pin = str(path.relative_to(repo))
+    if (not changed or not changed <= allowed or old_code != parent.get('code')
+            or parent.get('configs', {}).get(pin) != file_hash(path)
+            or plan['pins'].get(pin) != file_hash(path)
+            or {k:v for k,v in saved.items() if k != 'code'} != {k:v for k,v in identity.items() if k != 'code'}):
+        raise PipelineError('Baseline identity changed.')
+    # Keep the original scientific config immutable; pin the scheduling-only continuation separately.
+    write_json(root / (path.parent.name + '-scheduler.json'),
+               dict(parent_config=pin, parent_sha256=file_hash(path), code=new_code, changed=sorted(changed)))
+
+
+def frozen_baseline_grader(pipeline, pilot, paper, prepared, protocol):
+    """Grade saved cells with the pilot's frozen judge; never solve or normalize."""
+    repo=pipeline.repo;directory=pipeline.directory;execution=pipeline.execution
+    plan=dict(protocol=protocol,models=pipeline.models,toolkit=pipeline.toolkit)
+    config=read_json(pilot/'config.json');number=config['plan']['papers'][0]['number']
+    parent=read_json(repo/config['signature']['paper_entry']['config'])
+    guide=read_json(paper/'rubric/grading.json');documents=pipeline.documents(prepared)
+    question=documents['questions'].as_paper(markdown=prepared['texts']['questions'])
+    source=repo/prepared['documents']['questions']['source']
+    mapping_path=repo/'results/pipelines'/pilot.name/'papers'/paper.name/'question_map.json'
+    mapping=_checkpoint(repo,mapping_path) if mapping_path.exists() else None
+    old_packet,old_judge=grading.grade_packet,grading.judge_answer
+    try:
+        metadata=_load(pilot/'inputs/grading.py').install(repo,config['plan'])
+        packet_builder,judge=grading.grade_packet,grading.judge_answer
+    finally:
+        grading.grade_packet,grading.judge_answer=old_packet,old_judge
+    if metadata['judge_prompt_sha256']!=read_json(pilot/'inputs/correction/manifest.json')['judge_prompt_sha256']:
+        raise PipelineError('The frozen exam judge changed.')
+    # Grade cells individually, using the same frozen judge as their harness counterparts.
+    async def grade_cell(model,qid,answer):
+        unit=directory/'units'/fingerprint([model,qid])[:24];path=unit/'result.json'
+        identity=fingerprint([model,qid,answer,metadata,plan['protocol']])
+        if path.exists():
+            saved=read_json(path)
+            if saved['identity']!=identity:raise PipelineError('A baseline cell changed.')
+            return saved['row']
+        row=dict(paper=number,model=model,qid=qid,condition='none',status=answer_status(answer))
+        if row['status']=='ready':
+            criteria=[c for c in guide['criteria'] if c['question_id']==qid]
+            correction=config['plan']['corrected_grading'].get(str(number),{})
+            corrected=qid in correction.get('qids',[])
+            target=([c for c in read_json(repo/correction['guide'])['criteria'] if c['question_id']==qid] if corrected else criteria)
+            rubric=repo/correction['rubric'] if corrected else paper/'rubric/exam_config.json'
+            try:
+                candidate=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False))
+                packet=packet_builder(prepared,documents,_unit_paper(prepared,question,mapping,qid),criteria,candidate,qid)
+                unit_root=(unit/fingerprint([pipeline.grading_namespace,model,qid])[:32] if getattr(pipeline,'grading_namespace',None) else unit)
+                unit_pipeline=Pipeline(repo,unit_root,plan['models'],plan['toolkit'],execution,parent['limits'],None,
+                                       parent['author'],parent['judge'],parent['schema_attempts'])
+                value=await judge(unit_pipeline,source,packet,criteria,paper/'rubric/exam_config.json')
+                grading.validate_grade(plan['toolkit'],rubric,value,{c['rubric_item'] for c in target})
+                write_json(unit/'validated-grade.json',value)
+                row.update(status='validated',awarded=sum(float(g['awarded_points']) for g in value['grades']),
+                           maximum=sum(float(g['max_points']) for g in value['grades']))
+            except (PipelineError, ValueError, TypeError, KeyError) as error:
+                row.update(status='grade_failed',error_category=type(error).__name__)
+        write_json(path,dict(identity=identity,row=row,saved_at=now(),saved_timestamp=datetime.now(timezone.utc).timestamp()))
+        return row
+    return grade_cell
+
+
+async def run_paper(repo, root, task, plan, execution):
+    number=task['paper'];pilot=repo/task['pilot'];config=read_json(pilot/'config.json')
+    parent=read_json(repo/config['signature']['paper_entry']['config'])
+    original=repo/config['signature']['paper_entry']['prepared'];prepared=_checkpoint(repo,original)
+    directory=repo/'results/pipelines'/task['run_id'];paper=directory/'papers'/original.parent.name
+    require_private(repo,[directory]);directory.mkdir(parents=True,exist_ok=True)
+    identity=dict(protocol=plan['protocol'],models=plan['models'],pilot_config_sha256=file_hash(pilot/'config.json'),
+                  execution=vars(execution.options),code=plan['code'],credential_slots=plan['credential_slots'],credential_rates=plan['credential_rates'])
+    path=directory/'config.json'
+    save_identity(repo,root,path,identity,plan)
+    pipeline=Pipeline(repo,directory,plan['models'],plan['toolkit'],execution,parent['limits'],None,
+                      parent['author'],parent['judge'],parent['schema_attempts'])
+    _inherit_frozen(pipeline,original.parent,paper);pipeline.check_guide(paper,prepared)
+    def progress(stage,**values):
+        write_json(directory/'progress.json',dict(paper=number,stage=stage,updated_at=now(),**values))
+    progress('solving',planned_models=len(plan['models']),planned_grades=None)
+    baseline=await pipeline.baseline(repo/prepared['documents']['questions']['source'],paper,prepared)
+    records=list(pipeline.records(baseline));guide=read_json(paper/'rubric/grading.json')
+    documents=pipeline.documents(prepared);question=documents['questions'].as_paper(markdown=prepared['texts']['questions'])
+    ids={q['id'] for q in guide['questions']};rows=[]
+    mapping_path=repo/'results/pipelines'/pilot.name/'papers'/original.parent.name/'question_map.json'
+    mapping=_checkpoint(repo,mapping_path) if mapping_path.exists() else None
+    source=repo/prepared['documents']['questions']['source']
+    grade_cell=frozen_baseline_grader(pipeline,pilot,paper,prepared,plan['protocol'])
+    normalized=[]
+    progress('normalizing',solving_complete=True,planned_grades=None)
+    for record in records:
+        model=record['model_key'];answers={};error=None
+        if record['status']!='success' or not record['answer_markdown'].strip():
+            error=record.get('error_category') or record['status']
+        else:
+            try:
+                try:answers=_answers(_strict_json(record['answer_markdown']),ids)
+                except (ValueError,PipelineError,KeyError,TypeError):
+                    text=json.dumps(dict(question_ids=sorted(ids),candidate_text=record['answer_markdown']))
+                    packet=PreparedPaper(fingerprint(text),'markdown',text,(),fingerprint(text))
+                    answers=await pipeline.call(source,packet,pipeline.judge,'normalize',NORMALIZE,lambda v:_answers(v,ids))
+            except PipelineError as failure:error=type(failure).__name__
+        normalized.append((model,answers,error))
+    planned=sum(answer_status(a)=='ready' for _,answers,error in normalized if not error for a in answers.values())
+    semaphore=asyncio.Semaphore(17)
+    async def save_cell(model,qid,answer,error):
+        async with semaphore:
+            row=(dict(paper=number,model=model,qid=qid,condition='none',status='solver_failed',error_category=error)
+                 if error else await grade_cell(model,qid,answer))
+            rows.append(row)
+            write_json(directory/'grades-private.json',rows)
+            progress('grading',solving_complete=True,planned_grades=planned,processed_cells=len(rows),
+                     planned_cells=len(plan['models'])*len(ids),counts=dict(Counter(r['status'] for r in rows)))
+    tasks=[asyncio.create_task(save_cell(model,qid,answers.get(qid),error))
+           for model,answers,error in normalized for qid in sorted(ids)]
+    pending=asyncio.gather(*tasks,return_exceptions=True)
+    try:
+        settled=await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        await pending
+        raise
+    for result in settled:
+        if isinstance(result,BaseException):raise result
+    if {r['model_key'] for r in records}!=set(plan['models']):raise PipelineError('Incomplete model checkpoint.')
+    write_json(directory/'grades-private.json',rows)
+    counts=dict(Counter(r['status'] for r in rows));summary=dict(paper=number,models=len(plan['models']),questions=len(ids),
+        planned_grades=planned,counts=counts,status='complete' if counts.get('validated',0)==len(rows) else 'partial',completed_at=now())
+    write_json(directory/'summary.json',summary)
+    pins={str(p.relative_to(repo)):file_hash(p) for p in [directory/'config.json',directory/'grades-private.json',directory/'summary.json',paper/'baseline.json']}
+    pins.update({str(p.relative_to(repo)):file_hash(p) for p in (directory/'units').glob('*/result.json')})
+    pins.update({str(p.relative_to(repo)):file_hash(p) for p in (directory/'units').glob('*/validated-grade.json')})
+    write_json(directory/'completion.json',dict(pins=pins,completed_at=now()))
+    progress('finished',**{k:v for k,v in summary.items() if k!='paper'})
+    return summary
+
+
+async def run_queue(repo, root, execution):
+    repo=Path(repo).resolve();root=Path(root);plan=read_json(root/'plan.json');verify_plan(repo,plan)
+    if execution.credential_count!=len(plan['credential_slots']) or execution.credential_rates!=plan['credential_rates']:
+        raise PipelineError('Use exactly the frozen credential slots at15 starts/minute each.')
+    states={str(t['paper']):dict(status='queued',run_id=t['run_id']) for t in plan['tasks']}
+    states['14']=dict(status='blocked',reason='unverified_question_source')
+    def publish(status,**values):write_json(root/'status.json',dict(status=status,tasks=states,updated_at=now(),**values))
+    with (root/'.lock').open('a+b') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        write_json(root/'process.json',dict(pid=os.getpid(),process_start_ticks=int(Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]),started_at=now()))
+        try:
+            while not plan.get('parallel_with_exam',False) and alive(plan['wait_process']):
+                publish('waiting_for_exam_worker_exit');await asyncio.sleep(30)
+            gate=[]
+            for pilot in plan['wait_pilots']:
+                from .optimizer_pilot import verify_pilot_completion
+                complete=(repo/pilot/'completion.json').exists()
+                if complete:verify_pilot_completion(repo,repo/pilot)
+                gate.append(dict(pilot=pilot,completion_verified=complete))
+            write_json(root/'exam-gate.json',dict(worker_exited=not alive(plan['wait_process']),parallel_with_exam=plan.get('parallel_with_exam',False),pilots=gate,checked_at=now()))
+            verify_plan(repo,plan)
+            for task in plan['tasks']:
+                states[str(task['paper'])]['status']='running';publish('running',active_paper=task['paper'])
+                try:
+                    summary=await run_paper(repo,root,task,plan,execution)
+                    states[str(task['paper'])].update(summary,stage='finished')
+                except Exception as error:
+                    states[str(task['paper'])].update(status='failed',error_category=type(error).__name__)
+                    import traceback
+                    (root/f"paper{task['paper']}-error.log").write_text(traceback.format_exc())
+                publish('running',active_paper=task['paper'])
+            publish('blocked',reason='Paper14 requires a verified question-only source; ready-paper pass finished.')
+        except BaseException as error:
+            publish('failed',error_category=type(error).__name__);raise

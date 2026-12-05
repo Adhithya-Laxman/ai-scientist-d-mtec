@@ -3,6 +3,21 @@
 Use the [experiment matrix](HARNESS_MATRIX.md) for the integrated calculator,
 web and course-RAG combinations, independent answers, paired reports and resume.
 
+Frozen course launches, retries, performance revisions and grading audits share
+source through `ai_scientist.source_store`. Each content hash identifies one
+read-only object in `results/runtime-sources/objects`; original runtime paths
+are hard-link references, so Python imports, existing hash manifests and exports
+still work. Working source files are copied into this store, never linked to it.
+Do not edit frozen files in place or make shared objects writable. A code change
+requires a fresh freeze. Existing live runtimes are left unchanged.
+
+`scripts/compact_runtime_sources.py --repo "$PWD" --apply` migrates eligible
+historical source/assets while preserving file contents and their existing
+hashes. It skips live/locked, excluded, external and executable snapshots, keeps
+original modes/timestamps in `results/source-compaction/20261205-001`, and can
+restore independent files with `--restore` (refusing changed source). Read the
+saved summary for measured savings; disk growth by other workers is separate.
+
 Optional [C3 question targeting](HARNESS_C3.md) uses `--harness-c3` for a new,
 separately recorded configuration; it does not change an active frozen run.
 
@@ -61,7 +76,7 @@ better/same/worse counts), `comparison.csv` (one row per paper and model),
   created one, otherwise from the same `QUESTION_MAP` author call. If no map can be
   made, every question gets the full paper (recorded as an adaptation).
 - **solve**: free-text worked solution for one question, on its pages only.
-- **calculate**: the model writes ```` ```calc ```` blocks; `calculator.py` evaluates them
+- **calculate**: the model writes ```` ```calc ```` blocks; `calculation_tools.py` evaluates them
   (arithmetic, lists, comprehensions, `npv`, `irr`, annuity helpers). It walks the
   syntax tree itself and never uses `eval`/`exec`. At most 3 rounds per question.
   Variables persist across rounds within one question and are isolated between
@@ -127,7 +142,7 @@ flowchart LR
 - **Format**: the answer contract per question type. Representation slips ("True",
   "1,234.5 kg", "12%") are repaired locally without a model call.
 - **Calculations**: pure-number equations in the working are recomputed with
-  `calculator.py`, allowing for displayed rounding and 0.1% relative error. A numeric final
+  `calculation_tools.py`, allowing for displayed rounding and 0.1% relative error. A numeric final
   answer must also appear in the working. Equations with variables are not checked.
 - **Citations**: `[S1]` markers must match sources a tool returned, and a solution with
   sources available must cite one. This does **not** decide whether a source really
@@ -220,3 +235,20 @@ new manifest so compatible successful intermediate calls keep their identities.
 The repair must copy checkpoints, preserve terminal outcomes and references, and
 retain spent attempts when moving an unfinished request to a new identity; this
 field does not authorize resetting request budgets or replaying graded answers.
+
+### Shared arithmetic and statistics tool
+
+`calculation_tools.py` is the canonical bounded evaluator for arithmetic, finance,
+scientific functions and OLS/HC1 regression. Every calculator-enabled paper uses
+this shared implementation. `calculator.py` retains compatibility imports; the
+policy key `calculator` and model fence `calc` retain their original meaning.
+No-calculator policies do not receive the tool. Empirical observations require a
+separate verified dataset descriptor and are never enabled by the tool name alone.
+
+New harness/pilot configurations record `calculation_tools`: its version, function
+inventory and implementation hash. Resume rejects changed tool identities through
+normal frozen configuration checks. Historical runs retain their original source
+hashes and are labelled as historical when no explicit tool version was recorded.
+A shared version supports a consistent future protocol; it does not retroactively
+make old and new tool versions equivalent. Any rerun with new functions or data
+must remain a separately identified condition, retaining all scores and regressions.

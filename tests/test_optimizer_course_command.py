@@ -302,6 +302,13 @@ class SequentialCourseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({stage:value['completed'] for stage,value in summary['accounting']['stages'].items()},
                 {'deployment-admission':0,'generation':2,'practice-search':2,'shared-paper-preparation':9,'selected-exam-workflow':27})
             self.assertEqual(summary['accounting']['pending_unknown'],0)
+            events.clear()
+            ordered = dict(manifest,coach_all_before_pilots=True,pilot_workflows=1)
+            await run_scoped_study(repo,'all-coached-first',execution,ordered,
+                runtime_factory=Runtime,pilot=pilot,resource_preparer=resources)
+            self.assertEqual([n for stage,n in events if stage=='paper'],[1,3,4,5,6,7,8,19,20])
+            self.assertLess(max(i for i,(stage,_) in enumerate(events) if stage=='coaching'),
+                            min(i for i,(stage,_) in enumerate(events) if stage=='paper'))
             fail_second = True
             coaching_started.clear()
             events.clear()
@@ -439,3 +446,45 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             async with Execution('one',options=options,transport=httpx.MockTransport(handler)) as execution:
                 with self.assertRaises(PipelineError):
                     await verify_deployments(repo,directory,manifest,execution)
+
+class PilotAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_coaching_panel_is_not_required_to_admit_exam_only_work(self):
+        from ai_scientist_harness.optimizer_course_command import verify_deployments,PANEL
+        from ai_scientist.models.registry import get_model
+        manifest=dict(panel=PANEL,coach='deepseek-v4.1-flash-1017',judge='qwen3.8-27b',exam_models=['qwen3.8-27b','gemma4-31b'])
+        calls=[]
+        def handler(request):
+            calls.append(request.method)
+            return httpx.Response(200,json={'data':[dict(id=get_model('qwen3.8-27b').MODEL.model_id,status='ready')]})
+        with tempfile.TemporaryDirectory() as temporary:
+            repo=Path(temporary);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\ndata/\n')
+            options=RunOptions(concurrency=29,max_attempts=1,requests_per_minute=15,request_timeout=600,remote_tokenizer=True,provider_budget_fallback=True)
+            async with Execution('one',api_keys=['two','three'],options=options,credential_rates=[15,15,15],rate_limit_dir=repo/'data/rag/rate_limits',transport=httpx.MockTransport(handler)) as execution:
+                root=repo/'results/admission'
+                result=await verify_deployments(repo,root,manifest,execution,pilot_only=True)
+                self.assertEqual(result['deployment_unavailable'],['gemma4-31b'])
+                await verify_deployments(repo,root,manifest,execution,pilot_only=True)
+                self.assertEqual(calls,['GET'])
+                with self.assertRaises(PipelineError):await verify_deployments(repo,repo/'results/coaching',manifest,execution)
+
+
+class ReducedCredentialPilotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exam_only_can_use_two_independent_credentials_without_raising_rates(self):
+        from ai_scientist_harness.optimizer_course_command import verify_deployments, PANEL
+        from ai_scientist.models.registry import get_model
+        manifest=dict(panel=PANEL,coach='deepseek-v4.1-flash-1017',judge='qwen3.8-27b',exam_models=['qwen3.8-27b'])
+        def handler(request):
+            return httpx.Response(200,json={'data':[dict(id=get_model('qwen3.8-27b').MODEL.model_id,status='ready')]})
+        with tempfile.TemporaryDirectory() as temporary:
+            repo=Path(temporary);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\ndata/\n')
+            options=RunOptions(concurrency=29,max_attempts=1,requests_per_minute=15,request_timeout=600,remote_tokenizer=True,provider_budget_fallback=True)
+            async with Execution('one',api_keys=['two'],options=options,credential_rates=[15,15],rate_limit_dir=repo/'data/rag/rate_limits',transport=httpx.MockTransport(handler)) as execution:
+                proof=await verify_deployments(repo,repo/'results/admission',manifest,execution,pilot_only=True)
+                self.assertEqual(proof['configuration']['credential_rates'],[15,15])
+                with self.assertRaises(PipelineError):
+                    await verify_deployments(repo,repo/'results/coaching',manifest,execution)
+                execution.credential_rates=[15,30]
+                with self.assertRaises(PipelineError):
+                    await verify_deployments(repo,repo/'results/invalid',manifest,execution,pilot_only=True)

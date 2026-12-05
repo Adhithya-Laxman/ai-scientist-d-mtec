@@ -69,6 +69,21 @@ class CourseSearchTests(unittest.IsolatedAsyncioTestCase):
         subprocess.run(["git", "init", "--quiet", str(self.repo)], check=True)
         (self.repo / ".gitignore").write_text("results/\n")
 
+    async def test_no_review_scope_excludes_review_from_coaching_and_selected_exports(self):
+        from ai_scientist_harness.optimizer_course import search_course, export_shortlist
+        spec = dict(specification(), allow_review=False)
+        async def evaluate(policy, slots, split, identity):
+            self.assertFalse(policy['review'])
+            return outcomes(slots)
+        async def propose(stage, parent, history, identity):
+            self.assertFalse(parent['review'])
+            return {'policy':parent,'feedback':'Invented unchanged policy.'}
+        await search_course(self.repo,'no-review',spec,propose,evaluate)
+        selected = export_shortlist(self.repo,'no-review')
+        self.assertEqual(len(selected['ranking']),4)
+        self.assertTrue(all(not row['policy']['review'] for row in selected['ranking']))
+        await search_course(self.repo,'no-review',spec,propose,evaluate,resume=True)
+
     async def test_full_coaching_barrier_frozen_selection_and_resume_without_replay(self):
         from ai_scientist_harness.optimizer_course import search_course, export_shortlist
         from ai_scientist.storage import read_json

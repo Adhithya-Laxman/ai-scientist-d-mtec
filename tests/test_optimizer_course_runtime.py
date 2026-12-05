@@ -11,6 +11,31 @@ from ai_scientist_harness.optimizer_course_runtime import variant_for_policy, Fr
 
 
 class CourseRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exhausted_judge_budget_is_saved_per_sample_and_not_replayed(self):
+        from unittest.mock import AsyncMock, patch
+        from ai_scientist.budgets import BudgetError
+        from ai_scientist_harness.optimizer_course_runtime import CourseRuntime
+        from ai_scientist_harness.optimizer_course import roster
+        with tempfile.TemporaryDirectory() as directory:
+            repo=Path(directory);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\ndata/\n')
+            async def jobs(items, calls, variant, **kwargs):
+                for index, item in enumerate(items):
+                    await kwargs['on_result'](dict(index=index,answer={'answerable':True},
+                        error_category=None,steps=1,calc_results=[],search_results=[]))
+            async with Execution('invented',transport=httpx.MockTransport(lambda request: self.fail('No HTTP expected'))) as execution:
+                runtime=CourseRuntime(repo,repo/'results/course',execution,panel=PANEL,
+                    coach='deepseek-v4.1-flash',judge='qwen3.8-27b',limits={})
+                spec=runtime.make_spec('invented',fixture_suite(),has_context=False,resources={})
+                slots=roster(PANEL,spec['samples']['coaching'])
+                policy={'schema_version':2,'condition':{'id':'none','calculator':False,'web':False,'rag':False},'review':False,'prompt_edits':{}}
+                with patch('ai_scientist_harness.optimizer_course_runtime.run_jobs',jobs), patch.object(runtime,'_grade',AsyncMock(side_effect=BudgetError('transport_error'))) as grade:
+                    result=await runtime.evaluate(policy,slots,'coaching','e'*64)
+                    self.assertEqual(len(result['samples']),36)
+                    self.assertTrue(all(x['status']=='failed' and x['trace']['error_category']=='synthetic_judge_failed' for x in result['samples']))
+                    self.assertEqual(await runtime.evaluate(policy,slots,'coaching','e'*64),result)
+                    self.assertEqual(grade.await_count,36)
+
     async def test_explicit_suite_repair_pass_allows_exactly_one_new_semantic_version(self):
         from copy import deepcopy
         from ai_scientist.storage import fingerprint, file_hash, write_json
@@ -1135,8 +1160,9 @@ class CourseRuntimeTests(unittest.IsolatedAsyncioTestCase):
                         job={'model': 'qwen3.8-27b', 'qid': 'Q1'}, policy=policy)
                 with self.assertRaises(asyncio.CancelledError):
                     await make().final('Invented answer contract.', 'direct')
-                with self.assertRaisesRegex(PipelineError, 'original reservation prevents replay'):
-                    await make().final('Invented answer contract.', 'direct')
+                result=await make().final('Invented answer contract.', 'direct')
+                self.assertIsNone(result['answer'])
+                self.assertEqual(result['error_category'],'tokenize_outcome_unknown')
                 self.assertEqual(len(starts), 1)
 
     async def test_registered_hybrid_service_failures_continue_with_labeled_fallbacks_and_unavailable_answers(self):
