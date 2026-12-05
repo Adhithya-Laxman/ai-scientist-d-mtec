@@ -28,6 +28,28 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PipelineError):
             await queue.run_queues(Path('/synthetic'),['first','first'],execution)
 
+    async def test_independent_papers_start_together_and_keep_one_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);root=repo/'results/optimizer-pilot-queues/parallel';root.mkdir(parents=True)
+            write_json(repo/'manifest.json',dict(answer_allowances={},judge='invented'))
+            write_json(repo/'parent.json',dict(author='invented'))
+            tasks=[dict(paper=n,pilot_id=f'invented-{n}',workflow='format',entry={'config':'parent.json'},
+                        export={'policy':{'review':False,'condition':{'web':False,'rag':False}}}) for n in (1,4,5)]
+            write_json(root/'plan.json',dict(code=queue._code(),manifest='manifest.json',
+                manifest_sha256=file_hash(repo/'manifest.json'),tasks=tasks,parent='parent',qdrant_url=None))
+            entered=[];ready=asyncio.Event();execution=object()
+            async def pilot(repo,name,export,actual,**kwargs):
+                self.assertIs(actual,execution);entered.append(name)
+                if len(entered)==3:ready.set()
+                await ready.wait()
+                return None,dict(status='complete',counts={'validated':1})
+            with patch.object(queue,'validate_export'),patch.object(queue,'verify_deployments',AsyncMock(return_value={})),\
+                    patch.object(queue,'prepare_resources',AsyncMock(return_value=dict(modules_file=None,module_resources={},descriptor={}))),\
+                    patch.object(queue,'run_pilot',side_effect=pilot):
+                await asyncio.wait_for(queue.run_queue(repo,'parallel',execution,parallel=True),2)
+            self.assertEqual(len(entered),3)
+            self.assertEqual(read_json(root/'status.json')['status'],'complete')
+
     async def test_sequential_order_failure_isolated_and_no_critique(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo=Path(tmp);root=repo/'results/optimizer-pilot-queues/invented';root.mkdir(parents=True)

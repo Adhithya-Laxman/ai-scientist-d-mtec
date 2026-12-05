@@ -61,7 +61,7 @@ def prepare_queue(repo,parent_id,queue_id,choices,*,qdrant_url=None):
     return root
 
 
-async def run_queue(repo,queue_id,execution,*,wait_for_process=None):
+async def run_queue(repo,queue_id,execution,*,wait_for_process=None,parallel=False):
     repo=Path(repo).resolve();_identifier(queue_id);root=repo/'results/optimizer-pilot-queues'/queue_id
     plan=read_json(root/'plan.json')
     if plan['code']!=_code() or plan['manifest_sha256']!=file_hash(repo/plan['manifest']):
@@ -94,11 +94,11 @@ async def run_queue(repo,queue_id,execution,*,wait_for_process=None):
             if any(read_json(repo/t['entry']['config'])['author']!=manifest['judge'] for t in plan['tasks']):
                 raise PipelineError('Exam-only admission requires the original author and judge deployment.')
             access=await verify_deployments(repo,root/'admission',manifest,execution,pilot_only=True)
-            for task in plan['tasks']:
+            async def dispatch(task):
                 child=repo/'results/optimizer-pilots'/task['pilot_id']
                 if (child/'completion.json').exists():
                     verify_pilot_completion(repo,child)
-                    publish(task,'finished',read_json(child/'summary.json')['status'],counts=read_json(child/'summary.json')['counts']);continue
+                    publish(task,'finished',read_json(child/'summary.json')['status'],counts=read_json(child/'summary.json')['counts']);return
                 write_json(repo/'results/optimizers'/plan['parent']/'active-user-pilot.json',dict(pilot_id=task['pilot_id']))
                 try:
                     publish(task,'paper_resources')
@@ -133,6 +133,10 @@ async def run_queue(repo,queue_id,execution,*,wait_for_process=None):
                 except Exception as error:
                     (child/'queue-error.log').write_text(traceback.format_exc())
                     publish(task,'failed','failed',error_category=type(error).__name__)
+            if parallel:
+                await asyncio.gather(*(dispatch(t) for t in plan['tasks']))
+            else:
+                for task in plan['tasks']:await dispatch(task)
             failed=sum(t['status']=='failed' for t in states.values())
             write_json(root/'status.json',dict(status='partial' if failed else 'complete',tasks=states,failed_papers=failed,
                 updated_at=datetime.now(timezone.utc).isoformat()))
@@ -148,11 +152,11 @@ async def run_queue(repo,queue_id,execution,*,wait_for_process=None):
                 while process_alive(wait_for_process):await asyncio.sleep(1)
 
 
-async def run_queues(repo,queue_ids,execution,*,wait_for_process=None):
+async def run_queues(repo,queue_ids,execution,*,wait_for_process=None,parallel=False):
     """Independent queues share one request scheduler and retain their own leases."""
     if len(queue_ids)!=len(set(queue_ids)):
         raise PipelineError('Parallel queues must be distinct.')
-    return await asyncio.gather(*(run_queue(repo,q,execution,wait_for_process=wait_for_process)
+    return await asyncio.gather(*(run_queue(repo,q,execution,wait_for_process=wait_for_process,parallel=parallel)
                                   for q in queue_ids),return_exceptions=True)
 
 

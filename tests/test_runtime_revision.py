@@ -54,3 +54,14 @@ class DiskAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await execution.post({},lambda:None),'synthetic-response')
                 execution.sleep.assert_awaited_once_with(30);post.assert_awaited_once()
         finally:await execution.client.aclose()
+
+
+class ParallelRevisionTests(unittest.TestCase):
+    def test_pool_change_cannot_change_wire_payload(self):
+        from ai_scientist_harness.runtime_revision import verify_parallel_sources
+        name='ai_scientist/streaming_transport.py'
+        old='def transport():\n    inner=httpx.AsyncHTTPTransport()\n    return {"stream":True}\n'
+        new=old.replace('httpx.AsyncHTTPTransport()','httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=None))')
+        verify_parallel_sources({name:old},{name:new})
+        with self.assertRaises(PipelineError):
+            verify_parallel_sources({name:old},{name:new.replace('True','False')})
