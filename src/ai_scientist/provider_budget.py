@@ -27,7 +27,7 @@ def _load(repo, path, expected):
 def _validate_proofs(repo, proofs):
     proofs=list(proofs)
     sources=[repo/proof['path'] for proof in proofs]
-    if sources:require_private(repo,sources)
+    if sources:require_private(repo,sources,read_only=True)
     for proof,source in zip(proofs,sources):
         if file_hash(source)!=proof['sha256']:raise PipelineError('Provider budget source changed.')
 

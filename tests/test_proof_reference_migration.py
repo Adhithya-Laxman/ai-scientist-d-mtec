@@ -9,6 +9,8 @@ import tempfile
 import unittest
 import shutil
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from ai_scientist import PipelineError
 from ai_scientist.storage import read_json, fingerprint
@@ -20,6 +22,12 @@ spec.loader.exec_module(migration)
 
 class ProofReferenceMigrationTests(unittest.TestCase):
     def setUp(self):
+        actual=os.statvfs
+        def ample(path):
+            info=actual(path)
+            return SimpleNamespace(**{name:(10**9 if name=='f_bavail' else getattr(info,name))
+                for name in dir(info) if name.startswith('f_')})
+        space=patch('os.statvfs',side_effect=ample);space.start();self.addCleanup(space.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
@@ -144,6 +152,14 @@ class ProofReferenceMigrationTests(unittest.TestCase):
         selection_raw = json.dumps(selection).encode()
         (out/'private-selection.json').write_bytes(selection_raw)
         runner = (source_repo/'results/diagnostics/proof-reference-20261124-001/run.py').read_text()
+        runner=runner.replace('REPO = Path.cwd()', '''from types import SimpleNamespace
+_actual_statvfs=os.statvfs
+def _ample_statvfs(path):
+    info=_actual_statvfs(path)
+    return SimpleNamespace(**{name:(10**9 if name=='f_bavail' else getattr(info,name))
+        for name in dir(info) if name.startswith('f_')})
+os.statvfs=_ample_statvfs
+REPO = Path.cwd()''')
         runner = runner.replace("SELECTION_SHA = '3b8a779ca448cc3d2fa046993caed2307723c264927df632f09f6f901cd83d99'",
                                 f"SELECTION_SHA = '{hashlib.sha256(selection_raw).hexdigest()}'")
         (out/'run.py').write_text(runner)

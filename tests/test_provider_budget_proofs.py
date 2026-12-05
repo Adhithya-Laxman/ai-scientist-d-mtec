@@ -1,5 +1,6 @@
 """Invented provider-admission proofs retain every check with one Git batch."""
 from pathlib import Path
+import json
 import subprocess
 import tempfile
 import unittest
@@ -45,6 +46,28 @@ class ProviderBudgetProofTests(unittest.TestCase):
             provider_budget._validate_proofs(self.repo, [])
         private.assert_not_called()
         hashes.assert_not_called()
+
+    def test_registered_offload_is_readable_but_never_writable_and_still_hash_checked(self):
+        target = self.repo.parent/'ssd'/'closed'
+        target.mkdir(parents=True)
+        evidence = target/'evidence.json'
+        evidence.write_text('Invented frozen admission evidence.')
+        link = self.repo/'results/closed'
+        link.symlink_to(target, target_is_directory=True)
+        registry = self.repo/'results/storage-offloads/links.json'
+        registry.parent.mkdir()
+        registry.write_text(json.dumps({'results/closed':str(target)}))
+        proof = {'path':'results/closed/evidence.json','sha256':file_hash(evidence)}
+        provider_budget._validate_proofs(self.repo,[proof])
+        with self.assertRaises(PipelineError):require_private(self.repo,[link/'evidence.json'])
+        evidence.write_text('Changed evidence.')
+        with self.assertRaisesRegex(PipelineError,'Provider budget source changed'):
+            provider_budget._validate_proofs(self.repo,[proof])
+        evidence.unlink()
+        outside = self.repo.parent/'outside.json'
+        outside.write_text('Unregistered evidence.')
+        evidence.symlink_to(outside)
+        with self.assertRaises(PipelineError):provider_budget._validate_proofs(self.repo,[proof])
 
     def test_generator_proofs_still_hash_and_reject_changed_evidence(self):
         proof = self.proof('results/generator.json')
