@@ -71,6 +71,55 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
         for units in [[],[['invented','missing']],[['invented','Q1'],['invented','Q1']]]:
             with self.assertRaises(PipelineError):explicit_targets(rows,units)
 
+    async def test_failed_grade_uses_exact_saved_answer_without_solving(self):
+        import json,subprocess
+        from ai_scientist.pipeline import _checkpoint
+        from ai_scientist.storage import fingerprint,read_json
+        from ai_scientist_harness import pilot_retry as retry
+        with TemporaryDirectory() as tmp:
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            parent=repo/'results/optimizer-pilots/parent';source='data/invented.pdf'
+            prepared_path=repo/'results/original/papers/paper/preprocessed.json'
+            prepared=dict(documents={'questions':{'source':source}},texts={'questions':'Invented question'})
+            _checkpoint(repo,prepared_path,prepared)
+            write_json(repo/'results/original/config.json',dict(limits={}))
+            signature=dict(export={'schema_version':2,'policy':{}},paper_entry=dict(number=1,
+                prepared=str(prepared_path.relative_to(repo)),config='results/original/config.json'),
+                answer_allowances={},answer_budget_mode=None,models=['invented'],modules_file=None,module_resources={})
+            plan=dict(author='invented',judge='judge',schema_attempts=1,corrected_grading={},conditions=[])
+            write_json(parent/'config.json',dict(signature=signature,plan=plan));write_json(parent/'completion.json',{})
+            write_json(parent/'grades-private.json',[dict(paper=1,model='invented',qid='Q1',condition='optimized',status='failed')])
+            write_json(parent/'inputs/correction/manifest.json',dict(judge_prompt_sha256='frozen'))
+            write_json(parent/'inputs/corrected-baseline.json',[]);write_json(parent/'inputs/current-reference.json',{'items':[]})
+            original=repo/'results/pipelines/parent/papers'/fingerprint(source)[:24]
+            write_json(original/'harness_trace.json',dict(models={}))
+            _checkpoint(repo,original/'harness.json',dict(run_id='original-answer'))
+            answer=dict(question_id='Q1',answerable=True,final_answer=7,worked_solution='Invented work',unit='',limitation='')
+            write_json(parent/'units'/fingerprint(['invented','Q1'])[:24]/'identity.json',dict(answer_sha256=fingerprint(answer)))
+            guide=dict(questions=[{'id':'Q1'}],criteria=[{'question_id':'Q1','rubric_item':'R1'}])
+            packet=PreparedPaper('invented','markdown','invented',(),'invented');seen=[]
+            def factory(repo,directory,*args):
+                return SimpleNamespace(repo=repo,directory=directory,check_guide=lambda *a:None,
+                    documents=lambda *a:{'questions':SimpleNamespace(as_paper=lambda **kw:packet)},
+                    records=lambda *a:iter([dict(model_key='invented',answer_markdown=json.dumps({'answers':[answer]}))]))
+            def inherit(pipeline,original,paper):write_json(paper/'rubric/grading.json',guide)
+            judge=AsyncMock(return_value={'grades':[dict(awarded_points=1,max_points=1)]})
+            def install(*args):
+                retry.grading.grade_packet=lambda prepared,docs,question,criteria,a,qid:seen.append(a) or packet
+                retry.grading.judge_answer=judge
+                return dict(judge_prompt_sha256='frozen')
+            with patch.object(retry,'verify_pilot_completion'),patch.object(retry,'CoursePipeline',side_effect=factory),\
+                    patch.object(retry,'_inherit_frozen',side_effect=inherit),patch.object(retry,'remember_context_limits'),\
+                    patch.object(retry,'_load',return_value=SimpleNamespace(install=install)),\
+                    patch.object(retry.grading,'validate_grade'),patch.object(retry,'_comparisons',return_value=[]),\
+                    patch.object(retry,'solve_paper',new_callable=AsyncMock) as solve:
+                root,summary=await retry.retry_pilot(repo,'parent','recovery',SimpleNamespace(options=SimpleNamespace()),
+                    units=[['invented','Q1']],require_locators=True)
+                solve.assert_not_awaited();self.assertEqual(judge.await_count,1)
+                self.assertEqual(json.loads(seen[0]['worked_solution']),answer)
+                self.assertEqual(read_json(root/'status.json')['success'],1)
+
     async def test_required_locator_failure_stops_before_solving(self):
         import subprocess
         from ai_scientist_harness.stage import _question_locators

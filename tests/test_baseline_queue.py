@@ -111,3 +111,13 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary['planned_grades'],1);self.assertEqual(judge.await_count,1)
                 await queue.run_paper(repo,repo,task,plan,execution)
                 self.assertEqual(judge.await_count,1)
+                # A targeted saved-answer pass cannot solve, normalize or regrade unrelated cells.
+                _checkpoint(repo,paper/'saved-baseline.json',{})
+                fake.baseline.reset_mock()
+                task['saved_baseline']=str((paper/'saved-baseline.json').relative_to(repo))
+                task['target_units']=[['a','Q1']]
+                (directory/'config.json').unlink()
+                summary=await queue.run_paper(repo,repo,task,plan,execution)
+                fake.baseline.assert_not_awaited()
+                self.assertEqual(summary['counts'],dict(validated=1))
+                self.assertEqual(len(read_json(directory/'grades-private.json')),1)

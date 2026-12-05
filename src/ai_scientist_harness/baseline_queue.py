@@ -148,16 +148,20 @@ async def run_paper(repo, root, task, plan, execution):
     require_private(repo,[directory]);directory.mkdir(parents=True,exist_ok=True)
     identity=dict(protocol=plan['protocol'],models=plan['models'],pilot_config_sha256=file_hash(pilot/'config.json'),
                   execution=vars(execution.options),code=plan['code'],credential_slots=plan['credential_slots'],credential_rates=plan['credential_rates'])
+    if 'target_units' in task:
+        identity.update(target_units=task['target_units'],saved_baseline=task.get('saved_baseline'))
     path=directory/'config.json'
     save_identity(repo,root,path,identity,plan)
     pipeline=Pipeline(repo,directory,plan['models'],plan['toolkit'],execution,parent['limits'],None,
                       parent['author'],parent['judge'],parent['schema_attempts'])
+    if 'target_units' in task:pipeline.grading_namespace=directory.name
     _inherit_frozen(pipeline,original.parent,paper);pipeline.check_guide(paper,prepared)
     def progress(stage,**values):
         write_json(directory/'progress.json',dict(paper=number,stage=stage,updated_at=now(),**values))
     progress('solving',planned_models=len(plan['models']),planned_grades=None)
-    baseline=await pipeline.baseline(repo/prepared['documents']['questions']['source'],paper,prepared)
-    records=list(pipeline.records(baseline));guide=read_json(paper/'rubric/grading.json')
+    baseline=(_checkpoint(repo,repo/task['saved_baseline']) if task.get('saved_baseline') else
+        await pipeline.baseline(repo/prepared['documents']['questions']['source'],paper,prepared))
+    records=[r for r in pipeline.records(baseline) if r['model_key'] in plan['models']];guide=read_json(paper/'rubric/grading.json')
     documents=pipeline.documents(prepared);question=documents['questions'].as_paper(markdown=prepared['texts']['questions'])
     ids={q['id'] for q in guide['questions']};rows=[]
     mapping_path=repo/'results/pipelines'/pilot.name/'papers'/original.parent.name/'question_map.json'
@@ -174,6 +178,7 @@ async def run_paper(repo, root, task, plan, execution):
             try:
                 try:answers=_answers(_strict_json(record['answer_markdown']),ids)
                 except (ValueError,PipelineError,KeyError,TypeError):
+                    if task.get('saved_baseline'):raise PipelineError('Saved baseline is not structured; no normalization permitted.')
                     text=json.dumps(dict(question_ids=sorted(ids),candidate_text=record['answer_markdown']))
                     packet=PreparedPaper(fingerprint(text),'markdown',text,(),fingerprint(text))
                     answers=await pipeline.call(source,packet,pipeline.judge,'normalize',NORMALIZE,lambda v:_answers(v,ids))
@@ -189,8 +194,10 @@ async def run_paper(repo, root, task, plan, execution):
             write_json(directory/'grades-private.json',rows)
             progress('grading',solving_complete=True,planned_grades=planned,processed_cells=len(rows),
                      planned_cells=len(plan['models'])*len(ids),counts=dict(Counter(r['status'] for r in rows)))
+    targets={tuple(k) for k in task['target_units']} if 'target_units' in task else None
     tasks=[asyncio.create_task(save_cell(model,qid,answers.get(qid),error))
-           for model,answers,error in normalized for qid in sorted(ids)]
+           for model,answers,error in normalized for qid in sorted(ids)
+           if targets is None or (model,qid) in targets]
     pending=asyncio.gather(*tasks,return_exceptions=True)
     try:
         settled=await asyncio.shield(pending)

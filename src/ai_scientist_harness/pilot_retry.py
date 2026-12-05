@@ -19,7 +19,7 @@ RETRY_ERRORS = {'retry_budget_exhausted', 'incomplete_answer', 'http_400'}
 
 
 def explicit_targets(rows, units):
-    available={(r['model'],r['qid']) for r in rows if r['status'] in {'validated','solver_unanswered'}}
+    available={(r['model'],r['qid']) for r in rows if r['status'] in {'validated','solver_unanswered','failed','deployment_unavailable'}}
     if (not isinstance(units,list) or not units or any(not isinstance(x,list) or len(x)!=2
             or any(not isinstance(v,str) for v in x) for x in units)):
         raise PipelineError('Explicit retry units must be nonempty model/question pairs.')
@@ -123,7 +123,9 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
     rows = read_json(parent/'grades-private.json')
     retry, prose = targets(rows, trace, categories)
     if units is not None:
-        retry,prose=explicit_targets(rows,units),set()
+        selected=explicit_targets(rows,units)
+        prose={(r['model'],r['qid']) for r in rows if r['status']=='failed' and (r['model'],r['qid']) in selected}
+        retry=selected-prose
     if units is not None and not require_locators:
         raise PipelineError('Explicit targeting recovery requires verified locators.')
     lineage = None
@@ -211,7 +213,7 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
                 row.update(status='solver_unanswered')
             else:
                 packet = packet_builder(prepared, documents, _unit_paper(prepared, question, mapping, qid), criteria, answer, qid)
-                grader = CoursePipeline(repo, unit/'grading', [model], toolkit, execution, parent_config['limits'],
+                grader = CoursePipeline(repo, unit/(run_id+'-'+unit.name), [model], toolkit, execution, parent_config['limits'],
                     input_counter, plan['author'], plan['judge'], plan['schema_attempts'])
                 grader.course_answer_allowances = signature['answer_allowances']
                 grader.course_answer_budget_mode = signature['answer_budget_mode']
@@ -227,7 +229,18 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
             outcomes[key] = row; publish('grading')
         publish('saved_prose_grading')
         for key in sorted(prose):
-            answer, origin = saved_final(repo, pipeline, aggregate, *key)
+            prior=next(r for r in rows if (r['model'],r['qid'])==key)
+            if prior['status']=='failed':
+                record=next(r for r in pipeline.records(aggregate) if r['model_key']==key[0])
+                answer=_answers(_strict_json(record['answer_markdown']), {q['id'] for q in guide['questions']})[key[1]]
+                identity=read_json(parent/'units'/fingerprint(list(key))[:24]/'identity.json')
+                if fingerprint(answer)!=identity['answer_sha256']:
+                    raise PipelineError('Saved grading-only answer differs from its original identity.')
+                import json
+                answer=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False))
+                origin={'run_id':aggregate['run_id'],'grading_only':True}
+            else:
+                answer, origin = saved_final(repo, pipeline, aggregate, *key)
             await grade_unit(key, answer, origin)
         if retry:
             publish('solving')
@@ -254,7 +267,9 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
         publish('finished')
         status = read_json(directory/'status.json'); status['status'] = 'complete'; write_json(directory/'status.json', status)
         write_json(directory/'completion.json', dict(config_sha256=file_hash(path),
-            artifacts={name:file_hash(directory/name) for name in ['summary.json', 'grades-private.json', 'status.json']}))
+            artifacts={str(p.relative_to(directory)):file_hash(p) for p in
+                [directory/name for name in ['summary.json','grades-private.json','status.json']]+
+                list(directory.glob('units/*/result.json'))+list(directory.glob('units/*/validated-grade.json'))}))
         return directory, summary
 
 
