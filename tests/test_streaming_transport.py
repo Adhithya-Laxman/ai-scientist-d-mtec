@@ -45,6 +45,29 @@ class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(meta['wire_response_stored_sha256'],file_hash(wire))
             finally:resumed.close()
 
+    async def test_transport_does_not_add_a_hidden_100_connection_ceiling(self):
+        arrived=0;release=asyncio.Event()
+        async def serve(reader,writer):
+            nonlocal arrived
+            try:
+                header=await reader.readuntil(b'\r\n\r\n')
+                length=int(next(line.split(b':',1)[1] for line in header.split(b'\r\n') if line.lower().startswith(b'content-length:')))
+                await reader.readexactly(length);arrived+=1
+                if arrived==128:release.set()
+                await release.wait()
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}');await writer.drain()
+            except (ConnectionError,asyncio.IncompleteReadError):pass
+            finally:writer.close()
+        server=await asyncio.start_server(serve,'127.0.0.1',0,backlog=256)
+        async with server:
+            url=f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/tokenize'
+            try:
+                async with httpx.AsyncClient(transport=SSEChatTransport(),timeout=httpx.Timeout(3,pool=.5)) as client:
+                    responses=await asyncio.gather(*(client.post(url,json={}) for _ in range(128)))
+                    self.assertEqual(len(responses),128)
+            finally:release.set()
+        self.assertEqual(arrived,128)
+
     async def test_real_http_read_timeout_uses_chunk_progress_without_increasing_timeout(self):
         async def serve(reader,writer):
             try:

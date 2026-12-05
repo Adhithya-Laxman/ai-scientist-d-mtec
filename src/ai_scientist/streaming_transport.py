@@ -71,7 +71,8 @@ def completion_from_sse(body):
 
 class SSEChatTransport(httpx.AsyncBaseTransport):
     def __init__(self, transport=None):
-        self.inner = transport or httpx.AsyncHTTPTransport()
+        # Execution owns the global in-flight cap; a second pool cap rejects admitted work.
+        self.inner = transport or httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=None))
         self.descriptor = {'mode':'sse-chat-v1', 'stream':True, 'include_usage':True, 'preserve_raw_stream':True}
 
     async def handle_async_request(self, request):
