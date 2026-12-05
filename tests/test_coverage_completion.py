@@ -62,6 +62,46 @@ class CoverageCompletionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(c.run_queue(repo,root,execution),1)
             self.assertEqual(len(entered),8)
 
+    async def test_retry_waits_only_for_its_previous_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);root=repo/'results/queue';root.mkdir(parents=True)
+            owner=repo/'results/previous';owner.mkdir()
+            write_json(owner/'status.json',dict(tasks={'h':dict(status='running')}))
+            previous=dict(root='results/previous',task='h',process=dict(pid=1,process_start_ticks=1))
+            write_json(root/'plan.json',dict(parallel_tasks=True,wait_processes=[],tasks=[
+                dict(id='b',paper=1,kind='baseline'),dict(id='h',paper=4,kind='harness',wait_tasks=[previous])]))
+            entered=[]
+            async def baseline(*args):
+                entered.append('baseline');return dict(status='complete',target=0,success=0,failed=0)
+            async def harness(*args):
+                self.assertEqual(read_json(owner/'status.json')['tasks']['h']['status'],'complete')
+                entered.append('harness');return dict(status='complete',target=0,success=0,failed=0)
+            async def sleep(_):
+                self.assertEqual(entered,['baseline'])
+                write_json(owner/'status.json',dict(tasks={'h':dict(status='complete')}))
+            execution=SimpleNamespace(credential_count=5,credential_rates=[15]*5)
+            with patch.object(c,'check_plan'),patch.object(c,'alive',return_value=True),\
+                    patch.object(c.asyncio,'sleep',side_effect=sleep),\
+                    patch.object(c,'baseline_task',side_effect=baseline),patch.object(c,'harness_task',side_effect=harness):
+                await c.run_queue(repo,root,execution)
+            self.assertEqual(entered,['baseline','harness'])
+
+    async def test_failed_task_waits_for_settling_owner_to_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);root=repo/'results/queue';root.mkdir(parents=True)
+            owner=repo/'results/previous';owner.mkdir()
+            write_json(owner/'status.json',dict(tasks={'h':dict(status='failed')}))
+            previous=dict(root='results/previous',task='h',process=dict(pid=1,process_start_ticks=1))
+            write_json(root/'plan.json',dict(parallel_tasks=True,wait_processes=[],tasks=[
+                dict(id='h',paper=4,kind='harness',wait_tasks=[previous])]))
+            harness=AsyncMock(return_value=dict(status='complete',target=0,success=0,failed=0))
+            async def sleep(_):harness.assert_not_awaited()
+            execution=SimpleNamespace(credential_count=5,credential_rates=[15]*5)
+            with patch.object(c,'check_plan'),patch.object(c,'alive',side_effect=[True,False]),\
+                    patch.object(c.asyncio,'sleep',side_effect=sleep),patch.object(c,'harness_task',harness):
+                await c.run_queue(repo,root,execution)
+            harness.assert_awaited_once()
+
     def test_scope_rejects_omitted_papers_or_unbounded_passes(self):
         plan=dict(code=c._code(),papers=list(c.PAPERS),models=[f'm{n}' for n in range(17)],
                   credential_count=5,credential_rates=[15]*5,max_new_passes=1,pins={},tasks=[])

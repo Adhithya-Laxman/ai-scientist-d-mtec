@@ -152,6 +152,12 @@ async def run_queue(repo, root, execution):
         async def task_run(task):
             state=states[task['id']]
             try:
+                for previous in task.get('wait_tasks', []):
+                    owner=repo/previous['root']
+                    while True:
+                        prior=read_json(owner/'status.json')['tasks'][previous['task']]
+                        if prior['status']=='complete' or not alive(previous['process']):break
+                        state['status']='waiting_for_previous_task';publish('running');await asyncio.sleep(30)
                 while any(not (repo/p/'completion.json').exists() for p in task.get('wait_pilots',[])):
                     for p in task['wait_pilots']:
                         child=repo/p
