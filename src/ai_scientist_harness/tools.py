@@ -17,7 +17,7 @@ import inspect
 import re
 
 from . import prompts
-from .calculator import extract_blocks, run_blocks
+from .calculation_tools import extract_blocks, run_blocks
 
 
 @dataclass(frozen=True)
@@ -72,7 +72,7 @@ def add_source(ledger, source):
     return source_id
 
 
-class Calculator:
+class CalculationTools:
     name = "calculator"
     fence = "calc"
     instructions = prompts.CALCULATOR
@@ -81,7 +81,8 @@ class Calculator:
         return ToolOutput(text=run_blocks(requests, job.get('_calculator_variables')))
 
 
-REGISTRY = {"calculator": Calculator()}
+Calculator = CalculationTools  # Preserve the registered tool ID and existing callers.
+REGISTRY = {"calculator": CalculationTools()}
 
 
 def requests_in(text, tools):

@@ -187,6 +187,23 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                                      execution=execution, toolkit=self.toolkit,
                                      input_counter=kwargs.pop("input_counter", lambda *args: 100), **kwargs)
 
+    async def test_empirical_snapshot_is_pinned_and_only_solver_sees_catalog(self):
+        from ai_scientist.storage import write_json, file_hash, read_json
+        await self.baseline()
+        path=self.repo/'results/empirical.json'
+        write_json(path,dict(schema_version=1,catalog='SYNTHETIC_RAW_DATA_AVAILABLE: x, y',
+            variables=dict(x=[0,1,2,3,4],y=[1,3,4,7,9])))
+        descriptor=dict(path=str(path.relative_to(self.repo)),sha256=file_hash(path))
+        await self.harness(empirical_data=descriptor)
+        config=read_json(self.repo/'results/pipelines/harness/config.json')
+        self.assertEqual(config['empirical_data'],descriptor)
+        self.assertEqual(config['calculation_tools']['version'],'arithmetic-statistics-v1')
+        self.assertTrue(any('SYNTHETIC_RAW_DATA_AVAILABLE' in t for t in self.harness_texts))
+        self.assertTrue(all('REFERENCE_SECRET' not in t for t in self.harness_texts))
+        path.write_text('{}')
+        with self.assertRaisesRegex(PipelineError,'changed'):
+            await self.harness(run_id='tampered',empirical_data=descriptor)
+
     async def test_c3_is_recorded_separately_and_reuses_literal_preparation(self):
         self.pdf("questions", "paper.pdf", "Q1. Select the correct blue token after the invented sequence. "
                  "Q2. Explain the red token sequence using your own invented words.")
@@ -292,7 +309,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
                 httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(vector)) as vectors:
             directory, states = await execute_matrix(self.repo, 'matrix', ['base'], execution=execution,
                 toolkit=self.toolkit, papers=[1], models=['qwen3.8-27b'], visual_encoder=Encoder(), vectors=vectors,
-                web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100, monitor=True)
+                web_transport=httpx.MockTransport(web), input_counter=lambda *args: 100)
         expected = ['calc+web+rag', 'calc', 'web', 'rag', 'calc+web', 'calc+rag', 'web+rag', 'none']
         self.assertEqual([state['combination'] for state in states], expected)
         self.assertEqual([state['status'] for state in states], ['complete'] * 8)
@@ -305,7 +322,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(web_requests)
         self.assertTrue((directory / 'report.html').is_file())
         self.assertIn('href="live.html"',(directory / 'report.html').read_text())
-        self.assertTrue((directory / 'live.html').is_file())
+        self.assertFalse((directory / 'live.html').exists())
         self.assertEqual(json.loads((directory / 'snapshot.json').read_text())['finished_cases'],8)
         self.assertTrue((directory / 'tree.json').is_file())
         self.assertEqual(self.roles.count('TASK:retrieval-queries'),1)
@@ -396,7 +413,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         from ai_scientist.storage import file_hash
         await self.baseline()
         old,_,_=await self.harness('before-budget-fix')
-        hashes={str(p.relative_to(self.repo)):file_hash(p) for p in (self.repo/'results').rglob('*') if p.is_file()}
+        hashes={str(p.relative_to(self.repo)):file_hash(p) for p in (self.repo/'results').rglob('*') if p.is_file() and 'request-text' not in p.parts}
         before=len(self.harness_texts)
         judges=self.roles.count('TASK:judge')
         maps=self.roles.count('TASK:question-map')
@@ -459,12 +476,12 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_streaming_run_resumes_without_repeating_finished_grade(self):
         await self.baseline()
-        slow_started=asyncio.Event()
+        slow_started=asyncio.Event();release=asyncio.Event()
         async def handler(request):
             body=json.loads(request.content);content=body['messages'][0]['content']
             text=content if isinstance(content,str) else next(p['text'] for p in content if p['type']=='text')
             if text.startswith('[TASK:harness-') and body['model'].endswith('/Qwen3-8B'):
-                slow_started.set();await asyncio.Event().wait()
+                slow_started.set();await release.wait()
             return self.handler(request)
         run='interrupted-streaming'
         task=asyncio.create_task(self.harness(run,handler=handler))
@@ -476,6 +493,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(grade_saved(),3)
         finally:
             task.cancel()
+            release.set()
             with self.assertRaises(asyncio.CancelledError):await task
         self.assertFalse(list((self.repo/'results/pipelines'/run).glob('papers/*/harness.json')))
         from ai_scientist.storage import read_json,write_json,file_hash
@@ -491,7 +509,7 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         write_json(state_path,original)
         _,status,_=await self.harness(run,resume=True)
         self.assertEqual([v['status'] for v in status.values()],['complete'])
-        self.assertEqual(self.roles.count('TASK:judge'),judges+1)
+        self.assertEqual(self.roles.count('TASK:judge'),judges)
 
     async def test_compilation_leaves_event_loop_available_for_independent_work(self):
         tool=Path(self.temp.name)/'async-toolkit';tool.mkdir()
@@ -663,7 +681,7 @@ if pathlib.Path({str(enabled)!r}).exists():
         await self.baseline()
         self.fail_check_for = 'SwissAI-Research/Qwen/Qwen3-8B'
         old, _, _ = await self.harness('bad-format')
-        hashes = {str(p.relative_to(self.repo)): file_hash(p) for p in (self.repo / 'results').rglob('*') if p.is_file()}
+        hashes = {str(p.relative_to(self.repo)): file_hash(p) for p in (self.repo / 'results').rglob('*') if p.is_file() and 'request-text' not in p.parts}
         before = len(self.harness_texts)
         normalized = []
         def api(request):

@@ -38,13 +38,14 @@ COMPARISON_FIELDS = ("paper_id", "course", "model_key", "baseline_strategy", "ha
                      "baseline_elapsed_seconds", "harness_elapsed_seconds", "harness_module_ids", "harness_module_plan_id")
 
 
+def _actual_code():
+    from ai_scientist.source_inventory import execution_sources
+    return execution_sources(Path(__file__).resolve().parents[1])
+
+
 def _code():
-    hashes = {}
-    import ai_scientist
-    for package in (Path(ai_scientist.__file__).parent, Path(__file__).parent):
-        for path in sorted(package.rglob("*.py")):
-            hashes[f"{package.name}/{path.relative_to(package)}"] = file_hash(path)
-    return hashes
+    from .runtime_revision import logical_code
+    return logical_code(_actual_code())
 
 
 def parent_papers(repo, parent_config):
@@ -137,7 +138,8 @@ def compare(directory, parent_rows, rows, variant):
 async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolkit, papers=None, first=None,
                       models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None,
                       on_api_complete=None, harness_c3=False, policy=None, course_answer_allowances=None, course_answer_budget_mode=None,
-                      course_resource_descriptor=None, course_paper_entry=None):
+                      course_resource_descriptor=None, course_paper_entry=None, on_unit_ready=None, require_question_locators=False,
+                      empirical_data=None, course_export_source=None):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -146,7 +148,7 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     if course_policy:
         from .course_export import validate_export
         from .optimizer_course_runtime import variant_for
-        validate_export(repo, policy)
+        validate_export(repo, policy, frozen_pilot=course_export_source)
         if harness_c3 is not True:
             raise PipelineError('Use C3 for the frozen course policy.')
         expected_variant = variant_for(policy['policy'])
@@ -215,6 +217,11 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
               "author": parent_config["author"], "judge": parent_config["judge"],
               "schema_attempts": parent_config["schema_attempts"], "limits": parent_config["limits"],
               "execution": vars(execution.options), "toolkit": parent_config["toolkit"], "code": _code()}
+    if require_question_locators:
+        config["require_question_locators"] = True
+    if variant.calculator:
+        from .calculation_tools import descriptor
+        config['calculation_tools'] = descriptor()
     config["scheduler"] = {"independent_users": execution.credential_count,
                            "requests_per_minute_per_user": execution.options.requests_per_minute}
     if policy is not None:
@@ -229,6 +236,12 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
         config['course_answer_budget_mode'] = course_answer_budget_mode
         config['course_resource_descriptor'] = course_resource_descriptor
         config['course_paper_entry'] = course_paper_entry
+    if empirical_data is not None:
+        from .empirical_data import load_data
+        load_data(repo, empirical_data)
+        if not variant.calculator:
+            raise PipelineError('Empirical data require a calculator-enabled policy.')
+        config['empirical_data'] = empirical_data
     rates = getattr(execution, 'credential_rates', None)
     if rates is not None and rates != [execution.options.requests_per_minute] * execution.credential_count:
         config['scheduler']['credential_rates'] = rates
@@ -259,7 +272,8 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
         except BlockingIOError:
             raise PipelineError("This harness run is already running in another process.") from None
         if (directory / "config.json").exists():
-            if read_json(directory / "config.json") != config:
+            from .resume_configuration import compatible
+            if not compatible(read_json(directory / "config.json"), config):
                 raise PipelineError("Resume requires the same papers, models, variant, settings and code.")
         else:
             write_json(directory / "config.json", config)
@@ -273,6 +287,8 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
         pipeline = CoursePipeline(repo, directory, selected_models, toolkit, execution, parent_config["limits"], input_counter,
                             parent_config["author"], parent_config["judge"], parent_config["schema_attempts"])
         pipeline.recovery = recovery
+        pipeline.require_question_locators = require_question_locators
+        pipeline.empirical_data = empirical_data
         if course_policy:
             pipeline.course_answer_allowances = course_answer_allowances or {}
             pipeline.course_answer_budget_mode = course_answer_budget_mode
@@ -303,13 +319,18 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                 try:
                     solved = await solve_paper(pipeline, source, paper_dir, prepared, variant, modules=modules,
                                                policy=policy["policy"] if policy is not None else None,
-                        module_resources=module_resources,on_model_ready=None if solve_only else model_ready)
+                        module_resources=module_resources,on_model_ready=None if solve_only else model_ready,
+                        on_unit_ready=on_unit_ready)
                     measurement["solving_wall_seconds"] = perf_counter() - phase
-                    await asyncio.gather(*grading_tasks)
                 finally:
-                    for task in grading_tasks:
-                        if not task.done():task.cancel()
-                    await asyncio.gather(*grading_tasks,return_exceptions=True)
+                    pending=asyncio.gather(*grading_tasks,return_exceptions=True)
+                    try:
+                        settled=await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        await pending
+                        raise
+                for result in settled:
+                    if isinstance(result,BaseException):raise result
                 measurement["solving_and_streaming_grading_wall_seconds"] = perf_counter() - phase
                 if (paper_dir / "harness_timing.json").exists():
                     measurement.update(read_json(paper_dir / "harness_timing.json"))

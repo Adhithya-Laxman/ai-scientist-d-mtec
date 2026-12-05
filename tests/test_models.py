@@ -67,6 +67,16 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(all(callable(model.build_request) for model in models))
         self.assertEqual(select_models(["qwen3-8b", "qwen3-8b"]), [get_model("qwen3-8b")])
 
+    def test_qwen35_preserves_provider_thinking_defaults_with_or_without_schema(self):
+        from ai_scientist.pipeline import _strategy
+        from ai_scientist_harness.optimizer_course_runtime import answer_response_format
+        model = get_model('qwen3.5-397b')
+        paper = PreparedPaper('invented', 'markdown', markdown='Compute 2 times 7.')
+        for schema in (None, answer_response_format('Q1')):
+            request = _strategy('course-test', 'Solve.', response_format=schema).build_request(model, paper)
+            self.assertNotIn('chat_template_kwargs', request)
+            self.assertEqual(request.get('response_format'), schema)
+
     def test_qwen_request_preserves_whole_paper_and_native_settings(self):
         paper = PreparedPaper("synthetic", "markdown", markdown="# Problem 1\nCompute 2 + 2.")
         request = get_model("qwen3-8b").build_request(paper, "Solve every problem.")

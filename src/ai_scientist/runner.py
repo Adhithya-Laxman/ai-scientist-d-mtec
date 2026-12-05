@@ -37,8 +37,8 @@ class RunOptions:
     provider_budget_fallback: bool = False
 
     def __post_init__(self):
-        if not 1 <= self.concurrency <= 32 or not 0 < self.requests_per_minute <= 15:
-            raise PipelineError("Concurrency must be 1..32 and the shared request rate must be >0 and <=15/minute.")
+        if type(self.concurrency) is not int or not 1 <= self.concurrency <= 128 or not 0 < self.requests_per_minute <= 15:
+            raise PipelineError("Concurrency must be 1..128 and each credential's request rate must be >0 and <=15/minute.")
         if not 1 <= self.max_attempts <= 3:
             raise PipelineError("The maximum number of attempts must be 1..3.")
         if self.request_timeout is not None and (not math.isfinite(self.request_timeout) or self.request_timeout <= 0):
@@ -298,6 +298,7 @@ class Execution:
 def _tokenizer_unavailable(model, last):
     return (last['status_code'] in {405, 501}
         or (last['status_code'] == 404 and model.MODEL.model_id.startswith('RCP-AIaaS/'))
+        or (last['status_code'] == 404 and 'unsupported path: /v1/tokenize' in last.get('body', '').lower())
         or (last['status_code'] == 400 and 'no parser registered' in last.get('body', '')
             and '/tokenize' in last.get('body', '')))
 

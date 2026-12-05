@@ -1,5 +1,6 @@
 """Question-only recovery when a whole-paper request exceeds a model's limits."""
 
+import asyncio
 from dataclasses import replace
 import json
 
@@ -62,12 +63,10 @@ async def recover_batches(pipeline, source, paper_dir, prepared, question, guide
     mapping = _map(mapping, ids, count)
     units = {q["id"]: q for q in mapping["questions"]}
     completed, components = {}, {}
-    for record in original:
-        model = record["model_key"]
-        if model not in needed:
-            continue
-        batches = []
-        for unit in guide["questions"]:
+    semaphore = asyncio.Semaphore(pipeline.execution.options.concurrency)
+
+    async def batch(model, unit):
+        async with semaphore:
             selected, visited, pending = set(mapping["shared_pages"]), set(), [unit["id"]]
             while pending:
                 current = pending.pop()
@@ -86,6 +85,7 @@ async def recover_batches(pipeline, source, paper_dir, prepared, question, guide
                 "other questions on its source pages provide context only. Do not answer those.\nQuestion inventory:\n" +
                 json.dumps([{"id": unit["id"], "type": unit["type"]}]))
             run_id = "pipe-" + fingerprint([pipeline.directory.name, paper_dir.name, model, digest, "batch"])[:64]
+            parts = []
             for mode in ("original", "text-fallback"):
                 output = pipeline.repo / "results" / run_id
                 await run_prepared([(source, paper)], [model], repo=pipeline.repo, run_id=run_id,
@@ -94,7 +94,7 @@ async def recover_batches(pipeline, source, paper_dir, prepared, question, guide
                 part = {"run_id": run_id,
                     "records": {p.name: file_hash(p) for p in (output / "jobs").glob("*.json")},
                     "states": {p.name: file_hash(p) for p in (output / "states").glob("*.json")}}
-                components.setdefault(model, []).append(part)
+                parts.append(part)
                 child = next(pipeline.records(part))
                 if not (mode == "original" and child["error_category"] == "context_limit" and images):
                     break
@@ -103,8 +103,23 @@ async def recover_batches(pipeline, source, paper_dir, prepared, question, guide
             child_state = pipeline.state(part, child)
             if mode == "text-fallback":
                 child_state["adaptations"].append("single_question_context_limit_text_fallback")
-            batches.append((unit, child, child_state))
-        completed[model] = batches
+            return model, unit, child, child_state, parts
+
+    # Interleave models by question; preserve guide order when assembling provenance.
+    tasks = [asyncio.create_task(batch(record["model_key"], unit))
+             for unit in guide["questions"] for record in original if record["model_key"] in needed]
+    try:
+        results = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for record in original:
+        model = record["model_key"]
+        if model in needed:
+            completed[model] = [(unit, child, state) for key, unit, child, state, parts in results if key == model]
+            components[model] = [part for key, unit, child, state, parts in results if key == model for part in parts]
 
     run_id = "pipe-" + fingerprint([baseline["run_id"], "batch-aggregation"])[:64]
     config = {"derived": "question_batch_recovery", "whole_paper": baseline, "batches": components}

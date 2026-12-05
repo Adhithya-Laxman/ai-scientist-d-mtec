@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
 import math
+import os
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlsplit
@@ -283,6 +284,13 @@ async def vector_client(url="http://qdrant:6333"):
     if (parsed.scheme != "http" or parsed.hostname not in {"qdrant", "localhost", "127.0.0.1", "::1", "host.docker.internal", "172.18.0.2"}
             or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
         raise PipelineError("Use the local Qdrant service; hosted vector stores are outside this experiment.")
+    if route := os.environ.get('AI_SCIENTIST_LOCAL_QDRANT_ROUTE'):
+        target = urlsplit(route)
+        if (target.scheme != 'http' or target.hostname not in {'127.0.0.1', 'localhost', '::1'}
+                or target.username or target.password or target.path not in {'', '/'}
+                or target.query or target.fragment):
+            raise PipelineError('The local vector route must be a loopback HTTP endpoint.')
+        url = route
     async with httpx.AsyncClient(base_url=url, timeout=60, follow_redirects=False) as client:
         yield client
 

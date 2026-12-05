@@ -8,6 +8,34 @@ from ai_scientist.runner import Execution,RunOptions,run_prepared
 from ai_scientist.storage import fingerprint, read_json
 
 class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_unsupported_tokenizer_path_404_uses_enabled_fallback(self):
+        calls=[]
+        def api(request):
+            calls.append(request.url.path)
+            if request.url.path.endswith('/tokenize'):
+                return httpx.Response(404,json={'error':{'message':
+                    'upstream returned 404 on /v1/tokenize: unsupported path: /v1/tokenize'}})
+            return httpx.Response(200,json={'choices':[{'message':{'content':'Invented answer'},'finish_reason':'stop'}]})
+        async def sleep(_):await asyncio.sleep(0)
+        with tempfile.TemporaryDirectory() as folder:
+            repo=Path(folder);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            paper=PreparedPaper('invented','markdown','Invented question.',(),'invented-fp')
+            async with Execution('invented',options=RunOptions(max_attempts=1,
+                    remote_tokenizer=True,provider_budget_fallback=True),
+                    transport=httpx.MockTransport(api),sleep=sleep) as execution:
+                directory=await run_prepared([(repo/'data/paper.pdf',paper)],['gemma4-31b'],
+                    repo=repo,run_id='unsupported-tokenizer-path',execution=execution)
+            record=read_json(next((directory/'jobs').glob('*.json')))
+            self.assertEqual(record['status'],'success')
+            self.assertEqual(calls,['/v1/tokenize','/v1/chat/completions'])
+
+    def test_generic_404_does_not_hide_missing_model(self):
+        from ai_scientist.models.registry import get_model
+        from ai_scientist.runner import _tokenizer_unavailable
+        self.assertFalse(_tokenizer_unavailable(get_model('gemma4-31b'),
+            {'status_code':404,'body':'model not found on /v1/tokenize'}))
+
     async def test_unknown_prompt_count_does_not_request_the_entire_context_as_output(self):
         calls = []
         async def sleep(_):

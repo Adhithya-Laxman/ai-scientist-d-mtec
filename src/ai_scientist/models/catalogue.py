@@ -18,6 +18,8 @@ def selection(data, keys):
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
         raise PipelineError("Invalid model catalogue; expected a data array.")
     entries = {}
+    ambiguous = set()
+    reviewed = {model.MODEL.model_id: key for key, model in MODELS.items()}
     for item in data["data"]:
         if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
                 or not item["id"] or len(item["id"]) > 512 or any(c in item["id"] for c in "\r\n\t")):
@@ -40,12 +42,15 @@ def selection(data, keys):
         except (ValueError, IndexError, TypeError):
             pass
         if entry["id"] in entries and entries[entry["id"]] != entry:
-            raise PipelineError("Conflicting replicas in model catalogue; retry discovery.")
+            if entry["id"] in reviewed:
+                raise PipelineError("Conflicting replicas in model catalogue; retry discovery.")
+            ambiguous.add(entry["id"])
         entries[entry["id"]] = entry
     eligible, excluded = [], []
-    reviewed = {model.MODEL.model_id: key for key, model in MODELS.items()}
     for identity, entry in entries.items():
-        if entry["status"] not in {"ready", "listed", None} or entry["has_service"] is False:
+        if identity in ambiguous:
+            reason = "unreviewed_conflicting_replicas"
+        elif entry["status"] not in {"ready", "listed", None} or entry["has_service"] is False:
             reason = "not_ready"
         elif identity in reviewed:
             eligible.append(reviewed[identity])

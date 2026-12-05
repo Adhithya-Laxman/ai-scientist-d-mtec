@@ -59,8 +59,8 @@ class SyntheticStudy:
 
     def configuration(self):
         source = Path(__file__).resolve().parents[1]
-        return {'runtime': {str(p.relative_to(source)): file_hash(p) for package in
-                    ('ai_scientist', 'ai_scientist_harness') for p in sorted((source/package).rglob('*.py'))},
+        from ai_scientist.source_inventory import execution_sources
+        return {'runtime': execution_sources(source),
                 'model': asdict(get_model(self.model).MODEL), 'limits': self.limits,
                 'options': asdict(self.execution.options),
                 'endpoint': str(self.execution.client.base_url),

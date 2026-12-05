@@ -193,6 +193,11 @@ class RefreshTests(unittest.TestCase):
 
 
 class RefreshExecutionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # These synthetic scheduling tests must not wait on the host's real disk guard.
+        disk=patch('ai_scientist_harness.benchmark_refresh.shutil.disk_usage',
+                   return_value=type('Disk',(),{'free':10*1024**3})())
+        disk.start();self.addCleanup(disk.stop)
     async def test_fully_preserved_paper_needs_no_new_preparation(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo=Path(temporary);subprocess.run(['git','init','--quiet',str(repo)],check=True)

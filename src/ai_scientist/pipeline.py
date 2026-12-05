@@ -25,6 +25,7 @@ from .runner import run_prepared
 from .reporting import write_html_report
 from .scoring import _csv, _identifier, _toolkit
 from .storage import file_hash, fingerprint, read_json, require_private, write_json
+from .source_inventory import execution_sources
 from .submission_pdf import render_submission
 
 
@@ -561,6 +562,10 @@ def _answers(value, ids):
                 or type(item["answerable"]) is not bool):
             raise PipelineError("Invalid/duplicate solver question record.")
         # Extra model metadata is tolerated but never forwarded as marking instructions.
+        try:
+            json.dumps({key: item[key] for key in fields}, ensure_ascii=False).encode('utf-8')
+        except UnicodeEncodeError:
+            raise PipelineError('Solver answer contains invalid Unicode.') from None
         answers[item["question_id"]] = {key: item[key] for key in fields}
     return answers
 
@@ -629,7 +634,8 @@ async def execute_pipeline(repo, stage, run_id, models, *, toolkit, execution, d
         pinned_path = (repo / "results/pipelines" / from_run if from_run else directory) / "config.json"
         require_private(repo, [pinned_path])
         pinned = read_json(pinned_path)
-    catalogue = pinned.get("catalogue") if pinned is not None else await execution.catalogue(models)
+    required_models = list(dict.fromkeys([author, judge])) if stage == "preprocess" and models != ["all"] else models
+    catalogue = pinned.get("catalogue") if pinned is not None else await execution.catalogue(required_models)
     if models == ["all"]:
         models = pinned["models"] if pinned is not None else catalogue["selected"]
     models = [model.MODEL.key for model in select_models(models)]
@@ -672,7 +678,7 @@ async def execute_pipeline(repo, stage, run_id, models, *, toolkit, execution, d
               "sources": {str(path.relative_to(repo)): file_hash(path) for paths in inventory.values() for path in paths},
               "explicit": {str(path.relative_to(repo)): {role: str(value.relative_to(repo)) for role, value in entry.items()}
                            for path, entry in (explicit or {}).items()},
-              "code": {str(path.relative_to(Path(__file__).parent)): file_hash(path) for path in Path(__file__).parent.rglob("*.py")},
+              "code": {name.split("/",1)[1]:digest for name,digest in execution_sources(Path(__file__).parent.parent,("ai_scientist",)).items()},
               "toolkit": {name: file_hash(Path(toolkit) / name) for name in ("exam_common.py", "compile_ai_grades.py")}}
     if catalogue is not None:
         config["catalogue"] = catalogue

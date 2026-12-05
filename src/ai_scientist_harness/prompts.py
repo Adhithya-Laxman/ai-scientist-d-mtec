@@ -82,7 +82,8 @@ Give a complete worked answer with all calculations.
 
 CALCULATOR = """
 
-A calculator is available. To use it, write one or more blocks such as
+Shared arithmetic and statistics tools are available through the calculator.
+To use them, write one or more blocks such as
 ```calc
 revenue = 1200 * 15
 margin = (revenue - 9000) / revenue
@@ -97,6 +98,10 @@ annuity_fv(rate, n, payment), annuity_payment(rate, n, present_value).
 Scientific functions: poly_roots(coefficients), poly_diff(coefficients),
 poly_integral(coefficients, lower, upper), linear_solve(matrix, target),
 normal_cdf(x, mean=0, sd=1), normal_ppf(probability, mean=0, sd=1).
+Regression: ols(y, [x1, x2, ...]) automatically adds an intercept and returns
+[n, residual_df, R_squared, SSE, coefficients, ordinary_SE, HC1_robust_SE];
+coefficient order is intercept then x1, x2, etc. ols_residuals(y, [x1, ...])
+returns residuals. At most 2000 rows and 12 regressor columns; use supplied data.
 Use positional arguments only. Polynomial coefficients run from highest power to
 constant: poly_roots([1, 0, -4]) returns [-2, 2]; roots retain multiplicity and
 include real roots only. poly_diff([-1, 80, 0]) returns [-2, 80]. Degree is at most

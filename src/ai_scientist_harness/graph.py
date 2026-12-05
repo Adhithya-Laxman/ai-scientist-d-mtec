@@ -19,10 +19,9 @@ import re
 from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
 
 from . import prompts
-from .calculator import extract_blocks, run_blocks
+from .calculation_tools import extract_blocks, run_blocks
 from .checks import Issue, check_answer, question_scope, repair, salvage
 from .tools import REGISTRY, requests_in, run_requests
 
@@ -32,7 +31,7 @@ MAX_REVISIONS = 2
 # the model's ability (transport, budgets, context limits) and leave the paper ungraded.
 MODEL_FAILURES = {"invalid_harness_answer", "empty_answer", "no_answer", "incomplete_answer", "refused"}
 
-from .calculator import extract_blocks as extract_calc_blocks, run_blocks as run_calc_blocks
+from .calculation_tools import extract_blocks as extract_calc_blocks, run_blocks as run_calc_blocks
 from .web_search import extract_blocks as extract_search_blocks
 MAX_SEARCH_ROUNDS = 2
 
@@ -101,11 +100,6 @@ class _UnitState(TypedDict, total=False):
     tool_problems: list
 
 
-class _PaperState(TypedDict, total=False):
-    jobs: list
-    results: Annotated[list, operator.add]
-
-
 def _unit_graph(calls, variant, prepare_modules=False):
     def prepare(state):
         traces = calls.prepare_modules()
@@ -152,6 +146,7 @@ def _unit_graph(calls, variant, prepare_modules=False):
 
             can_calc = variant.calculator and calc_rounds < MAX_CALC_ROUNDS
             can_search = variant.websearch and search_rounds < MAX_SEARCH_ROUNDS
+            can_rag = getattr(calls, 'rag_enabled', False) and rag_rounds < 2
             if can_calc and can_search:
                 more_msg = prompts.MORE_TOOLS
             elif can_calc:
@@ -160,6 +155,9 @@ def _unit_graph(calls, variant, prepare_modules=False):
                 more_msg = prompts.MORE_SEARCH
             else:
                 more_msg = prompts.NO_MORE_TOOLS
+            if can_rag:
+                more_msg = ('Frozen lecture retrieval remains available through a rag block. '
+                            + (more_msg if can_calc or can_search else 'Otherwise finish the answer.'))
 
             prompt += prompts.fill(prompts.CONTINUE, qid=job["qid"],
                                    results_section="\n\n".join(sections),
@@ -208,9 +206,16 @@ def _unit_graph(calls, variant, prepare_modules=False):
                 "search_results": [*state.get("search_results", []), results_text]}
 
     async def retrieve(state):
+        other = {}
+        if (variant.websearch and state.get('search_rounds', 0) < MAX_SEARCH_ROUNDS
+                and extract_search_blocks(state['draft'])):
+            other = await search(state)
+        elif (variant.calculator and state.get('calc_rounds', 0) < MAX_CALC_ROUNDS
+                and extract_calc_blocks(state['draft'])):
+            other = await asyncio.to_thread(calculate, state)
         blocks = re.findall(r'```rag[ \t]*\r?\n(.*?)```', state['draft'], re.DOTALL)
         text = await calls.retrieve(blocks)
-        return {'rag_rounds': state.get('rag_rounds', 0) + 1,
+        return {**other, 'rag_rounds': state.get('rag_rounds', 0) + 1,
                 'rag_results': [*state.get('rag_results', []), text]}
 
     async def finalize(state):
@@ -374,10 +379,14 @@ def _unit_graph(calls, variant, prepare_modules=False):
 
 async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_concurrency=32, on_result=None):
     """Run every (model, question) job in parallel; returns one result per job, in job order."""
+    if type(max_concurrency) is not int or max_concurrency < 1:
+        raise ValueError('Use a positive job concurrency.')
     async def unit(state):
         job = state["job"]
-        out = await _unit_graph(make_calls(job), variant, prepare_modules).ainvoke(
-            {"job": job, "calc_rounds": 0, "calc_results": [], "search_rounds": 0, "search_results": [], "steps": []}, {"recursion_limit": 100})
+        calls = make_calls(job)
+        out = await _unit_graph(calls, variant, prepare_modules).ainvoke(
+            {"job": job, "calc_variables": dict(getattr(calls, 'empirical_variables', {})),
+             "calc_rounds": 0, "calc_results": [], "search_rounds": 0, "search_results": [], "steps": []}, {"recursion_limit": 100})
         result={"index": job["index"], "model": job["model"], "qid": job["qid"],
                              "answer": out.get("answer"),
                              "error_category": "" if out.get("answer") else (out.get("error_category") or "no_answer"),
@@ -389,12 +398,23 @@ async def run_jobs(jobs, make_calls, variant, *, prepare_modules=False, max_conc
                              "repairs": out.get("repairs", []), "tool_problems": out.get("tool_problems", [])}
         if on_result is not None:
             await on_result(result)
-        return {"results":[result]}
+        return result
 
-    graph = StateGraph(_PaperState)
-    graph.add_node("unit", unit)
-    graph.add_conditional_edges(START, lambda state: [Send("unit", {"job": job}) for job in state["jobs"]], ["unit"])
-    graph.add_edge("unit", END)
-    indexed = [{**job, "index": index} for index, job in enumerate(jobs)]
-    state = await graph.compile().ainvoke({"jobs": indexed, "results": []}, {"max_concurrency": max_concurrency})
-    return sorted(state["results"], key=lambda item: item["index"])
+    semaphore = asyncio.Semaphore(max_concurrency)
+    stopping = False
+    async def admitted(index, job):
+        async with semaphore:
+            if stopping:
+                raise asyncio.CancelledError()
+            return await unit({'job': {**job, 'index': index}})
+    pending = asyncio.gather(*(admitted(i, job) for i, job in enumerate(jobs)), return_exceptions=True)
+    try:
+        results = await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        stopping = True
+        await pending
+        raise
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results

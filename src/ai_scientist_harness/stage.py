@@ -194,31 +194,61 @@ def _locate(value, order, paper_text):
             raise PipelineError("A locator must contain 8 to 15 literal words, at most 200 characters.")
         found = text.find(quote.casefold(), position)
         if found < 0:
-            raise PipelineError("The complete locator quote was not found in question order.")
-        position = found + len(quote.casefold())
+            # Image transcriptions vary in punctuation; require every word in one unique source span.
+            words = list(re.finditer(r"[^\W_]+", text))
+            target = re.findall(r"[^\W_]+", quote.casefold())
+            matches = [i for i in range(len(words)-len(target)+1)
+                if target and [w.group() for w in words[i:i+len(target)]] == target]
+            if len(matches) != 1:
+                raise PipelineError("The complete locator quote was not found in question order.")
+            i = matches[0]
+            literal = text[words[i].start():words[i+len(target)-1].end()]
+            quote = " ".join(literal.split()[:15])
+            found = text.find(quote, position)
+            if found < 0 or not 8 <= len(quote.split()) <= 15 or len(quote) > 200:
+                raise PipelineError("The complete locator quote was not found in question order.")
+            quotes[qid] = quote
+        # Adjacent short targets can share words; starts must still increase.
+        position = found + 1
     return {"questions": [{"id": qid, "quote": quotes[qid]} for qid in order]}
 
 
 async def _question_locators(pipeline, source, paper_dir, question, labels):
-    prompt = harness_prompts.QUESTION_LOCATOR + json.dumps(labels)
-    key = fingerprint([question.fingerprint, question.markdown, labels, pipeline.author, prompt, "literal-locators-v2"])
+    prompt = (harness_prompts.QUESTION_LOCATOR + json.dumps(labels) +
+        '\nUse the EXACT internal IDs below, not Q1..Qn or printed numbering. '
+        'Replace each empty quote with 8 to 15 consecutive literal words from that target. '
+        'Preserve this inventory and order exactly:\n' + json.dumps(
+            {'questions':[{'id':qid,'quote':''} for qid,_ in labels]}))
+    key = fingerprint([question.fingerprint, question.markdown, labels, pipeline.author, prompt, "literal-locators-v5"])
     locks = getattr(pipeline.execution, "_question_locator_locks", None)
     if locks is None:
         locks = pipeline.execution._question_locator_locks = {}
     async with locks.setdefault(key, asyncio.Lock()):
         path = pipeline.repo / "data/cache/question_locators" / (key + ".json")
         require_private(pipeline.repo, [path])
+        recovery = getattr(pipeline.execution, 'question_locator_recovery_id', None)
+        if recovery is not None:
+            if not isinstance(recovery, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', recovery):
+                raise PipelineError('Locator recovery requires an explicit bounded run identity.')
+            if path.exists() and _checkpoint(pipeline.repo, path).get('unavailable') is True:
+                # An authorized new preparation preserves the exhausted original cache and its attempts.
+                path = path.with_name(fingerprint([key, 'authorized-locator-recovery-v1', recovery]) + '.json')
+                require_private(pipeline.repo, [path])
         order = [qid for qid, _ in labels]
         def validate(value):
             return _locate(value, order, question.markdown)
         if path.exists():
             value = _checkpoint(pipeline.repo, path)
+            if value.get('unavailable') is True and getattr(pipeline,'require_question_locators',False):
+                raise PipelineError('Verified question locators required; cached preparation unavailable.')
             return {} if value.get("unavailable") is True else {q["id"]: q["quote"] for q in validate(value)["questions"]}
         try:
             value = validate(await pipeline.call(source, question, pipeline.author, "question-locator", prompt, validate))
         except PipelineError:
             # Persist the fallback too: parallel cases must not repeatedly spend preparation attempts.
             _checkpoint(pipeline.repo, path, {"unavailable": True})
+            if getattr(pipeline,'require_question_locators',False):
+                raise PipelineError('Verified question locators required; preparation failed before solving.') from None
             logger.info("Harness locators unavailable | paper=%s fallback=label_outline_only", paper_dir.name)
             return {}
         _checkpoint(pipeline.repo, path, value)
@@ -470,7 +500,7 @@ class _Calls:
         return text
 
 
-async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None, on_model_ready=None, policy=None):
+async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules=(), module_resources=None, on_model_ready=None, policy=None, on_unit_ready=None):
     """Run the harness for every pipeline model on one paper; returns a grade()-ready checkpoint."""
     if policy and policy.get('schema_version') == 2:
         from .optimizer_course_runtime import validate_effective_condition
@@ -499,6 +529,11 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     locators = await _question_locators(pipeline, source, paper_dir, question, labels) if variant.c3 else {}
     context = {}
     solver_papers = _solver_papers(prepared, question, mapping, [qid for qid, _ in labels], locators, context) if variant.c3 else unit_papers
+    if getattr(pipeline,'require_question_locators',False):
+        if not labels or any(not context[qid]['locator_present'] for qid,_ in labels):
+            raise PipelineError('Verified question locators required in every solver packet.')
+        write_json(pipeline.directory/'targeting-proof.json',dict(question_fingerprint=question.fingerprint,
+            locator_sha256=fingerprint(locators),verified_questions=len(locators),verified_before_solving=True))
     figures = (await _figure_descriptions(pipeline, source, question, len(prepared['page_texts']['questions']))
         if variant.c3 and any(get_model(model).MODEL.vision is not True for model in pipeline.models)
         else {'status': 'not_needed', 'figures': []})
@@ -521,6 +556,12 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     transport = (module_resources or {}).get('web-search-v1', {}).get('transport')
     searcher = WebSearcher(cache_dir=cache_dir, transport=transport) if variant.websearch and not course_web else None
 
+    empirical = getattr(pipeline, 'empirical_data', None)
+    if empirical and not variant.calculator:
+        raise PipelineError('Empirical calculator data require a calculator-enabled policy.')
+    if empirical:
+        from .empirical_data import INSTRUCTIONS, load_data
+        empirical = load_data(pipeline.repo, empirical)
     jobs, calls = [], {}
     retry_units = getattr(pipeline, 'pilot_retry_units', None)
     for unit in guide["questions"]:
@@ -536,10 +577,16 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
                         'cache': figures.get('cache')}})
             paper = (_figure_paper(solver_papers[unit['id']], figures, model, context[unit['id']]['pages'])
                 if variant.c3 else solver_papers[unit['id']])
+            if empirical:
+                text = paper.markdown + '\n' + INSTRUCTIONS + '\n' + empirical['catalog']
+                paper = replace(paper, markdown=text, fingerprint=fingerprint([
+                    paper.fingerprint, pipeline.empirical_data, text]))
             if variant.c3:
                 job['question_context']['solver_question_fingerprint'] = paper.fingerprint
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
                 paper, modules=modules, job=job, searcher=course_web.get(unit["id"], searcher), policy=policy)
+            if empirical:
+                calls[(model, unit['id'])].empirical_variables = {'missing': None, **empirical['variables']}
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
                 variant.name, len(pipeline.models), len(guide["questions"]))
@@ -550,6 +597,8 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
         items=received[item['model']];items.append(item)
         logger.info('Harness question unit completed | model=%s unit=%s status=%s',item['model'],
                     fingerprint(item['qid'])[:12],'answered' if item['answer'] else 'unanswered')
+        if on_unit_ready is not None:
+            on_unit_ready(item)
         if len(items)==len(ids) and on_model_ready is not None:
             items.sort(key=lambda result:result['index'])
             part=_merge(pipeline,paper_dir,variant,guide,items,calls,mapping is None,store=store,publish=False)
@@ -628,11 +677,17 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context, *,
                                      for call in unit_calls for trace in call.module_traces)
 
             def total(field):
+                if not records:
+                    return 0
                 contributing = [r for r in records if r["attempt_count"]] if field in {"prompt_tokens", "completion_tokens"} else records
                 values = [record[field] for record in contributing]
                 return sum(values) if values and all(isinstance(v, (int, float)) for v in values) else None
 
-            merged = {**records[0], "run_id": run_id, "job_id": fingerprint([run_id, model]),
+            first = unit_calls[0]
+            origin = records[0] if records else dict(document_id=first.question_paper.document_id,
+                source_path=str(first.source.relative_to(pipeline.repo)), model_key=model,
+                model_id=get_model(model).MODEL.model_id, started_at='')
+            merged = {**origin, "run_id": run_id, "job_id": fingerprint([run_id, model]),
                       "strategy": variant.name, "input_mode": next(iter(modes)) if len(modes) == 1 else "mixed",
                       # Like batch recovery: a question without an answer leaves the paper ungraded, not zero.
                       "status": "error" if errors else "success", "error_category": errors[0] if errors else "",
@@ -640,7 +695,8 @@ def _merge(pipeline, paper_dir, variant, guide, results, calls, full_context, *,
                       "finish_reason": "harness_error" if errors else "stop",
                       "prompt_tokens": total("prompt_tokens"), "completion_tokens": total("completion_tokens"),
                       "elapsed_seconds": total("elapsed_seconds"), "attempt_count": total("attempt_count")}
-            state = {**states[0], "components": components[model], "effective_input_mode": merged["input_mode"],
+            state = {**(states[0] if states else {'preflight_failed': True,
+                     'requested_input_mode': first.question_paper.mode}), "components": components[model], "effective_input_mode": merged["input_mode"],
                      "visual_information_omitted": omitted,
                      "adaptations": list(dict.fromkeys(["langgraph_harness:" + variant.name]
                                         + (["langgraph_harness:websearch"] if variant.websearch else [])

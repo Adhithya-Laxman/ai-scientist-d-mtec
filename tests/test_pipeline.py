@@ -781,7 +781,9 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_truncated_whole_paper_recovers_in_question_batches_and_reports_the_profile(self):
         original = self.handler
-        def limited(request):
+        batches_started = asyncio.Event()
+        pending_batches = set()
+        async def limited(request):
             if request.method == "GET":
                 return original(request)
             payload = json.loads(request.content)
@@ -798,6 +800,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                 body = response.json()
                 batch = re.search(r"\[BATCH:([^]]+)\]", text)
                 if batch:
+                    pending_batches.add(batch[1])
+                    if len(pending_batches) == 2:
+                        batches_started.set()
+                    await asyncio.wait_for(batches_started.wait(), timeout=1)
                     value = json.loads(body["choices"][0]["message"]["content"])
                     value["answers"] = [a for a in value["answers"] if a["question_id"] == batch[1]]
                     body["choices"][0]["message"]["content"] = json.dumps(value)
@@ -812,6 +818,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         row = next(row for row in rows if row["model_key"] == "qwen3-8b")
         self.assertEqual((row["strategy"], row["solver_status"], row["score_percent"]),
                          ("question-batched-baseline-v1", "success", "65.0"))
+        self.assertEqual(pending_batches, {"Q1", "Q2"})
         self.assertIn("question_batch_recovery", row["fallbacks"])
         self.assertEqual(len(json.loads(row["effective_settings"])["batches"]), 2)
         calls = len(self.calls)
@@ -827,7 +834,9 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             pdf.showPage()
         pdf.save()
         original = self.handler
-        def limited(request):
+        batches_started = asyncio.Event()
+        pending_batches = set()
+        async def limited(request):
             if request.method == "GET":
                 return original(request)
             body = json.loads(request.content)
@@ -841,6 +850,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             response = original(request)
             batch = re.search(r"\[BATCH:([^]]+)\]", text)
             if batch:
+                pending_batches.add((body["model"], batch[1]))
+                if len(pending_batches) == 3:
+                    batches_started.set()
+                await asyncio.wait_for(batches_started.wait(), timeout=1)
                 if isinstance(content, list):
                     self.assertEqual(sum(p["type"] == "image_url" for p in content), 2)
                 else:
@@ -863,6 +876,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["strategy"] for row in rows}, {"question-batched-baseline-v1"})
         self.assertEqual({row["input_mode"] for row in rows}, {"markdown", "images"})
         self.assertEqual({row["solver_status"] for row in rows}, {"success"})
+        self.assertEqual(len(pending_batches), 4)
 
     async def test_batch_mapping_failure_keeps_other_model_results(self):
         original = self.handler

@@ -11,7 +11,7 @@ import json
 import math
 import re
 
-from .calculator import CalculatorError, evaluate
+from .calculation_tools import CalculatorError, evaluate
 from .tools import source_problem
 
 MAX_EQUATIONS = 200
@@ -276,11 +276,11 @@ def check_calculations(answer):
     final = answer["final_answer"]
     if answer["answerable"] is not False and _finite_number(final) and answer["worked_solution"].strip():
         value = float(Decimal(str(final)))
-        numbers = [float(_clean_number(n)) for n in re.findall(r"\d[\d,']*(?:\.\d+)?(?:[eE][-+]?\d+)?", _normalize(answer["worked_solution"]))
+        numbers = [float(_clean_number(n)) for n in re.findall(r"(?<![\w.])[+-]?(?:\d[\d,']*(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", _normalize(answer["worked_solution"]))
                    if _is_float(_clean_number(n))]
-        scaled = [abs(value), abs(value) * 100, abs(value) / 100]
-        if numbers and not any(math.isclose(target, n, rel_tol=0.01, abs_tol=0.5 * 10 ** -_decimals(final))
-                               for target in scaled for n in numbers):
+        tolerance = 0.5 * 10 ** -_decimals(final)
+        if numbers and not any(math.isclose(value * scale, n, rel_tol=0.01, abs_tol=tolerance * scale)
+                               for scale in (1, 100, 0.01) for n in numbers):
             issues.append(Issue("calculations", "final_not_in_work",
                                 f"The final answer {final} does not appear in the worked solution. Make them agree."))
     return issues
@@ -295,8 +295,7 @@ def _is_float(text):
 
 
 def _decimals(value):
-    text = str(value)
-    return len(text.split(".")[1]) if "." in text and "e" not in text.lower() else 0
+    return -Decimal(str(value)).as_tuple().exponent
 
 
 # ---------------------------------------------------------------- citations

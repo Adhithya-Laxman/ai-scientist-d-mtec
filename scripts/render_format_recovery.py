@@ -8,7 +8,7 @@ import re
 import subprocess
 
 from ai_scientist.storage import fingerprint, require_private
-from ai_scientist_harness.monitor import _sleep_intervals
+from ai_scientist_harness.timing import _sleep_intervals
 from ai_scientist_harness.recovery_metrics import collect
 
 

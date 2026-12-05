@@ -44,7 +44,7 @@ class StudyExecution(Execution):
                 'independent_users': self.credential_count}
 
     async def post(self, payload, started, endpoint="chat/completions"):
-        while shutil.disk_usage(self.disk_root).free < 5 * 1024 ** 3:
+        while shutil.disk_usage(self.disk_root).free < 4 * 1024 ** 3:
             await self.sleep(30)
         episode = self._accounting_context.get()
         def admitted():

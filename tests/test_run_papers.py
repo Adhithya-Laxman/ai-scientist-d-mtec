@@ -217,7 +217,7 @@ class RunPapersTests(unittest.TestCase):
         self.assertEqual(json.loads((directory / "selection.json").read_text())["skipped"],
                          [{"index": 3, "reason": "source_unavailable_or_disallowed"}])
         invalid = [("--papers", "0"), ("--papers", "4", "4"), ("--papers", "5"),
-                   ("--concurrency", "33"), ("--request-timeout", "-1"),
+                   ("--concurrency", "129"), ("--request-timeout", "-1"),
                    ("--requests-per-minute", "0"), ("--requests-per-minute", "16")]
         for number, args in enumerate(invalid):
             with self.subTest(args=args):

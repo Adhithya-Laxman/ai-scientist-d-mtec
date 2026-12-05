@@ -42,7 +42,8 @@ def destination(root, name):
 
 
 def allowed(path):
-    return not any(part in {'.git', '__pycache__', '.venv', 'rate_limits', '.locks'} or
+    return not any(part in {'.git', '__pycache__', '.venv', 'rate_limits', '.locks',
+                   'objects.sqlite3-journal', 'objects.sqlite3-wal', 'objects.sqlite3-shm'} or
                    part == '.env' or part.startswith('.env.') or
                    part.endswith(('.lock', '.pid', '.partial', '.tmp', '.pyc', '.incomplete')) or
                    part in {'token', 'stored_tokens', 'handoff-vector-restore.json'} for part in path.parts)
@@ -233,9 +234,13 @@ def export(repo, output, url):
     temporary = archive_path.with_suffix('.zip.partial')
     hashes, total_bytes = {}, 0
     with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
+        text_database=repo/'results/request-text/objects.sqlite3';text_entry=None
         def add(path, name):
-            nonlocal total_bytes
+            nonlocal total_bytes,text_entry
             relative(name)
+            if path==text_database:
+                text_entry=name
+                return
             if name in hashes:
                 return
             if path.is_symlink():
@@ -273,6 +278,12 @@ def export(repo, output, url):
                         add(path, 'repository/' + path.relative_to(repo).as_posix())
             elif child.is_file() and data_result_file(child.relative_to(repo)):
                 add(child, 'repository/' + child.relative_to(repo).as_posix())
+        if text_entry is not None:
+            with tempfile.TemporaryDirectory(dir=output) as folder:
+                frozen=Path(folder)/'request-text.sqlite3'
+                with sqlite3.connect(text_database.resolve().as_uri()+'?mode=ro',uri=True) as source, sqlite3.connect(frozen) as target:
+                    source.backup(target)
+                add(frozen,text_entry)
         add(db, db.name)
         revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(['git','status','--porcelain'],cwd=repo,capture_output=True,text=True,check=True).stdout

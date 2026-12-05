@@ -92,6 +92,21 @@ class TransferTests(unittest.TestCase):
                 transfer.export(self.repo,self.root/'blocked','http://source')
         self.assertFalse((self.root/'blocked/organized-data-content-harness.zip').exists())
 
+    def test_request_store_backup_excludes_live_sqlite_sidecars(self):
+        path=self.repo/'results/request-text/objects.sqlite3';path.parent.mkdir(parents=True)
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE invented (value TEXT)')
+            db.execute("INSERT INTO invented VALUES ('synthetic source')")
+        for suffix in ('-journal','-wal','-shm'):
+            self.assertFalse(transfer.allowed(Path(str(path)+suffix)))
+        with patch.object(transfer,'request',self.api),redirect_stdout(io.StringIO()):
+            archive=transfer.export(self.repo,self.root/'snapshot','http://source')
+        with zipfile.ZipFile(archive) as saved:
+            backup=self.root/'backup.sqlite3'
+            backup.write_bytes(saved.read('repository/results/request-text/objects.sqlite3'))
+        with sqlite3.connect(backup) as db:
+            self.assertEqual(db.execute('SELECT value FROM invented').fetchone()[0],'synthetic source')
+
     def test_full_restore_streams_large_rag_cache_and_excludes_weights(self):
         payload=b'Invented weights block'*(1024*60)
         self.put('data/rag/image_embeddings/large.json',payload)

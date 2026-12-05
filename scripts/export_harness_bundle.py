@@ -49,6 +49,7 @@ def export(repo, runs, output):
                 selected[paper_id] = folder
     output.parent.mkdir(parents=True, exist_ok=True)
     hashes, copied_runs, response_rows, score_rows, papers = {}, set(), [], [], []
+    text_paths=[]
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".partial", delete=False) as work:
@@ -67,6 +68,7 @@ def export(repo, runs, output):
                         raise PipelineError("Conflicting frozen artifact hashes.")
                     return
                 require_private(repo, [path])
+                if path.suffix=='.json' and b'"_local_request_text"' in path.read_bytes():text_paths.append(path)
                 digest = hashlib.sha256()
                 entry = name
                 if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".pdf", ".xlsx", ".docx"}:
@@ -227,6 +229,10 @@ def export(repo, runs, output):
                 writer.writeheader()
                 writer.writerows(rows)
                 put("baseline_results/" + filename, buffer.getvalue().encode())
+            from ai_scientist.request_text_store import snapshot
+            saved=snapshot(repo,output.parent/'request-text-snapshots',paths=text_paths)
+            if saved is not None:
+                add(saved,name='private_snapshot/results/request-text/objects.sqlite3')
             readme = repo / "docs/HARNESS_BENCHMARKING.md"
             put("README_HARNESS_BENCHMARKING.md", readme.read_bytes())
             revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True)

@@ -13,7 +13,7 @@ import httpx
 from ai_scientist.runner import Execution, RunOptions, _answer, run_prepared
 from ai_scientist.documents import PreparedPaper
 from ai_scientist.results import RunStore
-from ai_scientist.storage import file_hash
+from ai_scientist.storage import file_hash,read_json
 from ai_scientist.streaming_transport import SSEChatTransport, completion_from_sse
 
 
@@ -84,7 +84,7 @@ class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
             async with Execution('invented-secret',transport=SSEChatTransport(httpx.MockTransport(handler))) as execution:
                 directory=await run_prepared([(source,paper)],['qwen3-8b'],repo=repo,run_id='synthetic-stream',execution=execution,
                     deployment_limits={'qwen3-8b':{'verified':True,'context_tokens':32768,'max_output_tokens':24000,'source':'synthetic'}},input_counter=lambda *args:10)
-            metadata=next((directory/'attempts').glob('*/*.metadata.json'));d=json.loads(metadata.read_text())
+            metadata=next((directory/'attempts').glob('*/*.metadata.json'));d=read_json(metadata)
             wire=metadata.with_name(metadata.name.replace('.metadata.json','.stream.sse.gz'))
             self.assertEqual(gzip.decompress(wire.read_bytes()),body)
             self.assertEqual(d['wire_response_sha256'],hashlib.sha256(body).hexdigest())

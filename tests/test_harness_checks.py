@@ -112,6 +112,15 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(codes(checks.check_calculations(answer(final="0.12", worked="the rate is 12%"))), [])
         self.assertEqual(codes(checks.check_calculations(answer(final="99", worked="no numbers here"))), [])
 
+    def test_final_consistency_preserves_sign_and_scientific_precision(self):
+        for final, worked in [("-42", "The result is 42."), ("1e-6", "The result is 2e-4.")]:
+            with self.subTest(final=final):
+                self.assertIn("final_not_in_work", codes(checks.check_calculations(answer(final=final, worked=worked))))
+        for final, worked in [("-42", "The result is -42."), ("1e-6", "The result is 0.000001."),
+                              ("-0.12", "The rate is -12%.")]:
+            with self.subTest(final=final):
+                self.assertNotIn("final_not_in_work", codes(checks.check_calculations(answer(final=final, worked=worked))))
+
 
 class ParsingTests(unittest.TestCase):
     def test_slips_are_tolerated(self):
@@ -195,6 +204,18 @@ INVALID = {"answer": None, "error_category": "invalid_harness_answer"}
 
 
 class LoopTests(unittest.TestCase):
+    def test_rag_keeps_other_tool_requests_from_the_same_draft(self):
+        class Calls(FakeCalls):
+            rag_enabled=True
+            async def retrieve(self,blocks):return 'Frozen cobalt evidence'
+            async def search(self,queries):return 'Frozen amber evidence'
+        calls=Calls(['```rag\ncobalt\n```\n```calc\nx = 2*7\n```\n```search\namber\n```',
+                     'Final answer: 14'],[answer(final='14')])
+        result=run(calls,'harness-web-nocheck')
+        self.assertEqual((result['calc_rounds'],result['search_rounds']),(1,1))
+        for evidence in ('x = 14','Frozen cobalt evidence','Frozen amber evidence'):
+            self.assertIn(evidence,calls.prompts[1])
+
     def test_calculator_variables_and_results_survive_solver_rounds(self):
         for variant in ('harness-v1-nocheck', 'harness-v2-format'):
             with self.subTest(variant=variant):

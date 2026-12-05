@@ -15,6 +15,29 @@ TEXT = "First invented question asks how many blue tokens remain today. " \
 
 
 class C3Tests(unittest.TestCase):
+    def test_locator_formatting_repair_requires_all_words_and_unique_ordered_source(self):
+        text = "First invented question asks how many blue tokens remain today."
+        value = {"questions": [{"id": "Q1", "quote": "First invented question asks how many blue tokens remain today!"}]}
+        checked = stage._locate(value, ["Q1"], text)
+        self.assertIn(checked["questions"][0]["quote"], text.casefold())
+        with self.assertRaises(PipelineError):
+            stage._locate(value, ["Q1"], text + " " + text)
+        value["questions"][0]["quote"] = "First invented question asks how many green tokens remain today!"
+        with self.assertRaises(PipelineError):
+            stage._locate(value, ["Q1"], text)
+
+    def test_short_adjacent_targets_can_have_overlapping_literal_locators(self):
+        text = "One two three four five six seven eight nine ten eleven twelve."
+        value = {"questions": [
+            {"id": "Q1", "quote": "One two three four five six seven eight"},
+            {"id": "Q2", "quote": "five six seven eight nine ten eleven twelve."}]}
+        self.assertEqual(len(stage._locate(value, ["Q1", "Q2"], text)["questions"]), 2)
+        with self.assertRaises(PipelineError):
+            stage._locate(value, ["Q2", "Q1"], text)
+        value["questions"][1]["quote"] = value["questions"][0]["quote"]
+        with self.assertRaises(PipelineError):
+            stage._locate(value, ["Q1", "Q2"], text)
+
     def test_locator_missing_from_selected_pages_widens_to_full_paper(self):
         pages = ["Invented page " + str(n) for n in range(1, 8)]
         pages[6] = TEXT

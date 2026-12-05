@@ -149,7 +149,7 @@ async def run(args):
             _, states = await execute_matrix(repo,run_id,parents,execution=execution,
                 toolkit=(repo/args.toolkit).resolve(),combinations=combinations,papers=papers,
                 models=args.models,resume=args.resume,recover_from=args.recover_from,harness_c3=args.harness_c3,
-                visual_encoder=encoder,qdrant_url=args.qdrant_url,monitor=True)
+                visual_encoder=encoder,qdrant_url=args.qdrant_url)
             terminal.extend(states)
     return 0 if all(s['status']=='complete' for s in terminal) else 2
 
