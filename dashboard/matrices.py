@@ -5,7 +5,7 @@ from textwrap import fill
 import pandas as pd
 import streamlit as st
 
-from dashboard.results_tables import COURSE
+from dashboard.results_tables import COURSE, harness_name
 
 SERIES=('H1','H2','H3')
 
@@ -24,20 +24,22 @@ def configuration_name(config):
 
 def matrix_rows(data, papers):
     """Equal paper weight per model; incomplete course comparisons stay unknown."""
-    lookup={(r['paper'],r['model'],r['series']):r for r in data['plot_models']
-            if r['comparison']=='Frozen top three' and r['paper'] in papers}
+    lookup={(r['paper'],r['model'],r['series']):r for r in data['matrix_models'] if r['paper'] in papers}
     rows=[]
     for model in data['models']:
         for series in SERIES:
-            pairs=[(lookup.get((p,model,'Baseline')),lookup.get((p,model,series))) for p in papers]
-            pairs=[(a,b) for a,b in pairs if a and b and a['score_pct'] is not None and b['score_pct'] is not None]
-            complete=len(pairs)==len(papers) and bool(papers)
-            baseline=mean(a['score_pct'] for a,b in pairs) if complete else None
-            score=mean(b['score_pct'] for a,b in pairs) if complete else None
-            rows.append(dict(model=model,series=series,baseline_pct=baseline,score_pct=score,
-                delta_pp=score-baseline if complete else None,
-                matched_cells=sum(b['matched_cells'] for a,b in pairs),
-                papers_matched=len(pairs),papers_required=len(papers)))
+            available=[lookup[p,model,series] for p in papers if (p,model,series) in lookup]
+            paired=[r for r in available if r['delta_pp'] is not None]
+            complete=len(paired)==len(papers) and bool(papers)
+            scored=[r for r in available if r['available_score_pct'] is not None]
+            rows.append(dict(model=model,series=series,
+                baseline_pct=mean(r['baseline_pct'] for r in paired) if complete else None,
+                score_pct=mean(r['score_pct'] for r in paired) if complete else None,
+                delta_pp=mean(r['delta_pp'] for r in paired) if complete else None,
+                available_score_pct=mean(r['available_score_pct'] for r in scored) if len(scored)==len(papers) else None,
+                reason='Matched' if complete else '; '.join(sorted({r['reason'] for r in available if r['delta_pp'] is None})) or 'No completed exact-policy run',
+                matched_cells=sum(r['matched_cells'] for r in paired),
+                papers_matched=len(paired),papers_required=len(papers)))
     return rows
 
 
@@ -78,7 +80,7 @@ def section(data, title, papers, key):
                        'tooltip':['model','configuration','baseline_pct','score_pct','delta_pp','matched_cells','papers_matched','papers_required']},
              'label':{'show':True,'formatter':'{@delta_pp}'}},
             {'type':'heatmap','name':'No compatible matched grades','datasetIndex':1,
-             'encode':{'x':'axis','y':'model','value':'delta_pp','tooltip':['model','configuration','papers_matched','papers_required']},
+             'encode':{'x':'axis','y':'model','value':'delta_pp','tooltip':['model','configuration','reason','available_score_pct','papers_matched','papers_required']},
              'itemStyle':{'color':'#666666'},'label':{'show':True,'formatter':'N/A'}}]},
         height=240+30*len(data['models']),width='stretch',key=key+'-gain',
         alt=title+': signed gains and regressions for every model and named harness; N/A means no complete matched comparison')
@@ -89,7 +91,8 @@ def section(data, title, papers, key):
             if r['model']!=model:continue
             s=r['series']
             row.update({s+' baseline %':r['baseline_pct'],s+' score %':r['score_pct'],
-                        s+' gain (pp)':r['delta_pp'],s+' cells':r['matched_cells'],
+                        s+' gain (pp)':r['delta_pp'],s+' available score %':r['available_score_pct'],
+                        s+' coverage':r['reason'],s+' cells':r['matched_cells'],
                         s+' papers':str(r['papers_matched'])+'/'+str(r['papers_required'])})
         wide.append(row)
     st.dataframe(pd.DataFrame(wide).round(2),hide_index=True,height=35+35*len(wide),
@@ -103,7 +106,7 @@ def render(data):
     st.write('H1, H2 and H3 mean the frozen first, second and third policy ranks for each course—not exam-score rankings. '
              'The full configuration is printed above every matrix and on its axis. Policy IDs distinguish instruction versions.')
     st.info('Positive values are gains over baseline; negative values are regressions. '
-            'Comparisons use identical model/question cells across the available frozen ranks. '
+            'Each harness is paired independently with baseline on identical model/question cells; rank cohorts can differ. '
             'N/A means no compatible comparison, never a zero score. Completed runs can still have incomplete grade coverage. '
             'Course scores require coverage on every retained paper in that course and give each paper equal weight. '
             'These are observed configuration differences, not proof of which individual component caused a gain.')
@@ -113,6 +116,15 @@ def render(data):
                'All models remain visible even where a comparison is unavailable.')
     for paper in data['papers']:
         section(data,f'Paper {paper} · {COURSE[paper]}',[paper],f'matrix-paper-{paper}')
+        saved=[dict(r,harness_name=harness_name(r['harness'])) for r in data.get('exams',[])
+               if r['paper']==paper and r['stage'] in {'Exam harness','Historical harness'} and r.get('validated')]
+        if saved:
+            st.markdown('#### All completed configurations and separate recovery results')
+            st.caption('Each run stays separate. Different policy versions and data/OLS interventions are not substituted into H1–H3.')
+            columns=['model','run','harness_name','policy','frozen_rank','score_pct','baseline_pct','delta_pp','validated','matched_cells','status']
+            history=pd.DataFrame(saved)
+            history=history[[c for c in columns if c in history]]
+            st.dataframe(history,hide_index=True,width='stretch',alt=f'Paper {paper}: all verified completed harness versions, individual models and coverage')
     for course in dict.fromkeys(COURSE[p] for p in data['papers']):
         papers=[p for p in data['papers'] if COURSE[p]==course]
         section(data,course,papers,'matrix-course-'+course.lower().replace(' ','-'))

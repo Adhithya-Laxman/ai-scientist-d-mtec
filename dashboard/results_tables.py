@@ -5,7 +5,7 @@ from statistics import mean
 from ai_scientist import PipelineError
 from ai_scientist.storage import fingerprint, file_hash, read_json
 from .experiments import (COURSES, HELDOUT, all_exam_runs, external_reference,
-    grade_cells, label, number, read, sealed, stamp)
+    grade_cells, label, number, read, sealed, stamp, completed_baseline)
 from ai_scientist_harness.optimizer import _read
 from ai_scientist_harness.optimizer_course import WEIGHTS, WEIGHTED_MAXIMUM, roster, summarize
 from ai_scientist_harness.coaching_exam_followup import parallel_result
@@ -132,23 +132,10 @@ def exam_tables(repo, runs, models, ranks):
         root=repo/'results/pipelines'/f'paper{paper}-papers11-18-current-models-20261202-001'
         if not (root/'completion.json').exists():continue
         try:
-            proof=read(repo,root/'completion.json');path=root/'grades-private.json'
-            digest=proof.get('artifacts',{}).get('grades-private.json') or proof.get('pins',{}).get(str(path.relative_to(repo)))
-            if digest!=file_hash(path):raise ValueError('Changed baseline grades')
-            grades=read_json(path);cells=grade_cells(grades,paper)
-            supplements=[]
-            for recovery in sorted((repo/'results/baseline-retries').glob('*')):
-                complete=recovery/'completion.json'
-                if not complete.exists():continue
-                proof=read_json(complete)
-                if not proof.get('pins') or any(file_hash(repo/name)!=sha for name,sha in proof['pins'].items()):
-                    raise ValueError('Changed baseline recovery artifacts')
-                supplements.extend(r for r in read_json(recovery/'grades-private.json') if r.get('parent_run_id')==root.name)
-            recovered={(r['model'],r['qid']):r for r in supplements}
+            grades,recovered,supplements=completed_baseline(repo,root)
             versions=[('Baseline · current models',root.name,grades)]
-            if recovered:
-                versions.append(('Baseline · recovered saved grades',root.name+'+saved-grading',
-                    [recovered.get((r['model'],r['qid']),r) for r in grades]))
+            if supplements:
+                versions.append(('Baseline · recovered saved grades',root.name+'+saved-grading',recovered))
             for label,run_name,version_grades in versions:
                 version_cells=grade_cells(version_grades,paper)
                 for model,group in model_rows(version_cells,models):
@@ -299,12 +286,42 @@ def critique_tables(repo,models):
     except (OSError,ValueError,KeyError,TypeError):return [],['Paper 1: critique verification failed']
 
 
-def matched_plots(runs, ranks):
-    """Latest exact policy, not best rerun; all candidates share the same baseline cells."""
+
+def latest_runs(runs):
     latest={}
     for r in runs:
         key=r['paper'],r['policy']
         if key not in latest or (r['saved'] or 0,r['run'])>(latest[key]['saved'] or 0,latest[key]['run']):latest[key]=r
+    return latest
+
+
+def paired_models(runs, ranks, models):
+    """Match each frozen harness independently; another rank cannot erase its cells."""
+    latest=latest_runs(runs)
+    by_rank={(p,ranks[p,policy]):r for (p,policy),r in latest.items() if (p,policy) in ranks}
+    rows=[]
+    for paper in PAPERS:
+        for model in models:
+            for rank in (1,2,3):
+                run=by_rank.get((paper,rank))
+                h={k:v for k,v in run['grade_cells'].items() if k[0]==model} if run else {}
+                b={k:v for k,v in run['baseline_cells'].items() if k[0]==model} if run else {}
+                keys=set(h)&set(b)
+                if any(h[k][1]!=b[k][1] for k in keys):raise ValueError('Changed paired grading scale')
+                before=score({k:b[k] for k in keys});after=score({k:h[k] for k in keys})
+                reason=('Matched' if keys else 'No completed exact-policy run' if run is None else
+                        'Baseline and harness grades missing' if not h and not b else
+                        'Harness grade missing' if not h else 'Baseline grade missing' if not b else 'No matched question cells')
+                rows.append(dict(paper=paper,course=COURSE[paper],model=model,series='H'+str(rank),
+                    score_pct=after,baseline_pct=before,delta_pp=after-before if keys else None,
+                    available_score_pct=score(h),validated=len(h),matched_cells=len(keys),reason=reason,
+                    run=run['run'] if run else None,policy=run['policy'] if run else None))
+    return rows
+
+
+def matched_plots(runs, ranks):
+    """Latest exact policy, not best rerun; all candidates share the same baseline cells."""
+    latest=latest_runs(runs)
     rows=[];details=[]
     for paper in PAPERS:
         available=[r for (p,_),r in latest.items() if p==paper and r['validated']]
@@ -357,5 +374,5 @@ def snapshot(repo):
     critique,critique_errors=critique_tables(repo,models);exams.extend(critique)
     plots,details=matched_plots(expanded,ranks)
     return dict(models=models,papers=list(PAPERS),configurations=configuration_tables(repo),exams=exams,practice=practice,plots=plots,
-        plot_models=details,course_plots=course_plots(details),reference=external_reference(repo),
+        plot_models=details,matrix_models=paired_models(expanded,ranks,models),course_plots=course_plots(details),reference=external_reference(repo),
         errors=sorted(set(errors+issues+more+recovery_errors+critique_errors)))

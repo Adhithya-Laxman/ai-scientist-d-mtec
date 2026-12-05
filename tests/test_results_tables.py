@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -18,7 +19,7 @@ def run(name,policy,values,saved=1,paper=1):
 class ResultsTablesTests(unittest.TestCase):
     def test_current_baseline_counts_solver_and_grade_failures_separately(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo=Path(tmp);root=repo/'results/pipelines/paper11-papers11-18-current-models-20261202-001'
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True);(repo/'.gitignore').write_text('results/\ndata/\n');root=repo/'results/pipelines/paper11-papers11-18-current-models-20261202-001'
             rows=[dict(paper=11,model='m',qid=str(i),condition='none',status=status,
                 **(dict(awarded=1,maximum=2) if status=='validated' else {}))
                 for i,status in enumerate(['validated','solver_failed','grade_failed','unanswered','missing_answer'])]
@@ -31,7 +32,7 @@ class ResultsTablesTests(unittest.TestCase):
 
     def test_saved_grading_recovery_is_separate_and_keeps_all_targeted_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo=Path(tmp);root=repo/'results/pipelines/paper11-papers11-18-current-models-20261202-001'
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True);(repo/'.gitignore').write_text('results/\ndata/\n');root=repo/'results/pipelines/paper11-papers11-18-current-models-20261202-001'
             rows=[dict(paper=11,model='m',qid='a',condition='none',status='validated',awarded=2,maximum=2),
                   dict(paper=11,model='m',qid='b',condition='none',status='solver_failed')]
             write_json(root/'grades-private.json',rows)
@@ -40,7 +41,7 @@ class ResultsTablesTests(unittest.TestCase):
             saved=[dict(paper=11,model='m',qid='b',condition='none',status='validated',awarded=0,maximum=2,parent_run_id=root.name)]
             write_json(retry/'grades-private.json',saved)
             path=retry/'grades-private.json'
-            write_json(retry/'completion.json',dict(pins={str(path.relative_to(repo)):file_hash(path)}))
+            write_json(retry/'completion.json',dict(completed_at='2026-01-01T00:00:00+00:00',pins={str(path.relative_to(repo)):file_hash(path)}))
             table,_,errors=exam_tables(repo,[],['m'],{})
             self.assertFalse(errors)
             versions={r['stage']:r for r in table}
@@ -53,7 +54,7 @@ class ResultsTablesTests(unittest.TestCase):
         policy=dict(schema_version=2,condition=dict(id='web+rag',calculator=False,web=True,rag=True),
             review=False,prompt_edits=dict(solve='PRIVATE_INSTRUCTION',direct='',check='',format='PRIVATE_INSTRUCTION'))
         with tempfile.TemporaryDirectory() as tmp:
-            repo=Path(tmp);write_json(repo/HELDOUT/'config.json',dict(tasks=[dict(papers=[3,4,5],policies=[policy])]))
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True);(repo/'.gitignore').write_text('results/\ndata/\n');write_json(repo/HELDOUT/'config.json',dict(tasks=[dict(papers=[3,4,5],policies=[policy])]))
             rows=configuration_tables(repo)
             self.assertEqual(len(rows),1);r=rows[0]
             self.assertEqual((r['series'],r['papers'],r['calculator'],r['web_search'],r['lecture_retrieval']),('H1','4, 5',False,True,True))
@@ -95,7 +96,7 @@ class ResultsTablesTests(unittest.TestCase):
 
     def test_flat_rows_preserve_ungraded_model_and_strip_private_content(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo=Path(tmp);root=repo/'results/optimizer-pilots/invented'
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True);(repo/'.gitignore').write_text('results/\ndata/\n');root=repo/'results/optimizer-pilots/invented'
             private='PRIVATE_SENTINEL'
             source=[dict(paper=1,model='m',qid='q',condition='none',status='validated',awarded=5,maximum=10,answer=private)]
             write_json(root/'inputs/corrected-baseline.json',source)

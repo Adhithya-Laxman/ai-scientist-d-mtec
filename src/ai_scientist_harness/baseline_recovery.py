@@ -12,6 +12,33 @@ from .baseline_queue import answer_status, frozen_baseline_grader, now
 from .run import _code
 
 
+
+def overlay_baseline(repo,parent_id,original,paper,models,qids):
+    """Verify supplements against the declared baseline and question inventory."""
+    merged={(r.get('paper'),r['model'],r['qid'],r.get('condition')):r for r in original}
+    if len(merged)!=len(original):raise ValueError('Duplicate baseline identity')
+    allowed={(m,q) for m in models for q in qids}
+    recoveries=[]
+    for recovery in (repo/'results/baseline-retries').glob('*'):
+        if (recovery/'EXCLUDED.json').exists() or not (recovery/'completion.json').exists():continue
+        require_private(repo,[recovery/'completion.json'])
+        proof=read_json(recovery/'completion.json');pins=proof.get('pins',{})
+        grades=recovery/'grades-private.json'
+        if str(grades.relative_to(repo)) not in pins:raise ValueError('Unpinned baseline recovery')
+        for name,sha in pins.items():
+            require_private(repo,[repo/name])
+            if file_hash(repo/name)!=sha:raise ValueError('Changed baseline recovery artifacts')
+        rows=[r for r in read_json(grades) if r.get('parent_run_id')==parent_id and r.get('paper')==paper]
+        if not rows:continue
+        keys=[(r['model'],r['qid']) for r in rows]
+        if len(set(keys))!=len(keys) or not set(keys)<=allowed:raise ValueError('Changed baseline recovery cells')
+        if any(r.get('paper')!=paper or r.get('condition')!='none' for r in rows):raise ValueError('Changed baseline condition')
+        recoveries.append((proof.get('completed_at') or read_json(recovery/'status.json').get('updated_at',''),recovery.name,rows))
+    for _,name,rows in sorted(recoveries):
+        for r in rows:merged[r.get('paper'),r['model'],r['qid'],r.get('condition')]=r
+    return list(merged.values()),[name for _,name,_ in sorted(recoveries)]
+
+
 def saved_answer(repo, candidate):
     if candidate['solver_retry_allowed'] is not False:
         raise PipelineError('This recovery permits grading only.')

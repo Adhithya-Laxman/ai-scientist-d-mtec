@@ -10,6 +10,7 @@ from ai_scientist.storage import fingerprint, file_hash
 from ai_scientist.processes import process_alive as _alive
 from .readers import _load, _safe
 from ai_scientist_harness.optimizer_course import WEIGHTS
+from ai_scientist_harness.baseline_recovery import overlay_baseline
 
 HELDOUT = 'results/optimizer-heldouts/top3-unused-practice-20261203-001'
 COMPARISON = 'results/diagnostics/top3-exam-comparison-20261203-001/numeric-summary.json'
@@ -239,6 +240,23 @@ def external_reference(repo):
         models=reference_models(saved,list(saved.get('models',{}))))
 
 
+
+def completed_baseline(repo, root):
+    """Verified original plus chronological completed saved-grading replacements."""
+    from ai_scientist.storage import read_json
+    path=root/'grades-private.json';proof=read(repo,root/'completion.json')
+    digest=proof.get('artifacts',{}).get('grades-private.json') or proof.get('pins',{}).get(str(path.relative_to(repo)))
+    if not _safe(repo,path) or digest!=file_hash(path):raise ValueError('Changed baseline grades')
+    original=read_json(path);merged={(r['model'],r['qid']):r for r in original}
+    if len(merged)!=len(original):raise ValueError('Duplicate baseline cell')
+    paper=original[0].get('paper') if original else None
+    effective,sources=overlay_baseline(repo,root.name,original,paper,
+        {r['model'] for r in original},{r['qid'] for r in original})
+    return original,effective,sources
+
+
+
+
 def all_exam_runs(repo):
     """Every completed pilot; pair each with its compatible frozen numeric baseline."""
     from ai_scientist.storage import read_json
@@ -264,16 +282,17 @@ def all_exam_runs(repo):
             cells=grade_cells(read_json(root/'grades-private.json'),n)
             baseline=repo/'results/pipelines'/f'paper{n}-papers11-18-current-models-20261202-001'
             if (baseline/'completion.json').exists():
-                proof=read(repo,baseline/'completion.json')
-                digest=proof.get('artifacts',{}).get('grades-private.json') or proof.get('pins',{}).get(str((baseline/'grades-private.json').relative_to(repo)))
-                if digest!=file_hash(baseline/'grades-private.json'):
-                    raise ValueError('Changed baseline grades')
-                prior=grade_cells(read_json(baseline/'grades-private.json'),n)
+                _,effective,supplements=completed_baseline(repo,baseline)
+                prior=grade_cells(effective,n)
             else:
                 path=root/'inputs/corrected-baseline.json'
                 if config.get('pins',{}).get(str(path.relative_to(repo)))!=file_hash(path):
                     raise ValueError('Changed frozen baseline input')
-                prior=grade_cells(read_json(path),n,'none')
+                raw=read_json(path)
+                guide=read_json(root/'inputs/original-rubric/grading.json')
+                effective,_=overlay_baseline(repo,'frozen-'+file_hash(path),raw,n,config['signature']['models'],
+                    [q['id'] for q in guide['questions']])
+                prior=grade_cells(effective,n,'none')
             scores,count,models=matched_scores([prior,cells])
             rows.append(dict(run=root.name,paper=n,course=mapping[n],harness=harness,
                 policy=policy_id,baseline=scores[0],score=scores[1],

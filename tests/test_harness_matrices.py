@@ -6,8 +6,9 @@ from dashboard.results_tables import COURSE, PAPERS
 
 
 def detail(paper, model, series, score, cells=1):
-    return dict(paper=paper, course=COURSE[paper], comparison='Frozen top three',
-                model=model, series=series, score_pct=score, matched_cells=cells)
+    return dict(paper=paper, course=COURSE[paper], model=model, series=series, score_pct=score,
+                baseline_pct=20 if paper==4 else 40,delta_pp=score-(20 if paper==4 else 40),
+                available_score_pct=score,reason='Matched',matched_cells=cells)
 
 
 class HarnessMatricesTests(unittest.TestCase):
@@ -16,7 +17,7 @@ class HarnessMatricesTests(unittest.TestCase):
         for paper, baseline, score, cells in [(4,20,100,100),(5,40,0,1)]:
             rows.extend([detail(paper,'m','Baseline',baseline,cells),detail(paper,'m','H1',score,cells)])
         rows.append(detail(4,'partial','H1',99))
-        data=dict(plot_models=rows, models=['m','partial','missing'])
+        data=dict(matrix_models=rows, models=['m','partial','missing'])
         paper=matrix_rows(data,[5])
         h1=next(r for r in paper if r['model']=='m' and r['series']=='H1')
         self.assertEqual((h1['score_pct'],h1['baseline_pct'],h1['delta_pp']),(0,40,-40))
@@ -45,10 +46,9 @@ class HarnessMatricesTests(unittest.TestCase):
             from dashboard.results_tables import COURSE, PAPERS
             configs=[dict(course=c,series='H1',harness_name='Calculator + Lecture retrieval (RAG)',check_review=False)
                      for c in dict.fromkeys(COURSE.values())]
-            rows=[dict(paper=p,course=COURSE[p],comparison='Frozen top three',model='m',series=s,
-                       score_pct=score,matched_cells=2)
-                  for p in PAPERS for s,score in [('Baseline',30),('H1',50)]]
-            render(dict(models=['m','missing'],papers=list(PAPERS),configurations=configs,plot_models=rows,errors=[]))
+            rows=[dict(paper=p,course=COURSE[p],model='m',series='H1',score_pct=50,baseline_pct=30,delta_pp=20,
+                       available_score_pct=50,reason='Matched',matched_cells=2) for p in PAPERS]
+            render(dict(models=['m','missing'],papers=list(PAPERS),configurations=configs,matrix_models=rows,errors=[]))
         app=AppTest.from_function(script,default_timeout=20).run()
         self.assertFalse(app.exception)
         self.assertFalse(app.selectbox);self.assertFalse(app.multiselect);self.assertFalse(app.tabs)
