@@ -7,7 +7,7 @@ from pathlib import Path
 from ai_scientist import PipelineError
 from ai_scientist.pipeline import Pipeline, _answers, _checkpoint, _strict_json
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
-from .baseline_queue import alive, answer_status, now, run_paper
+from .baseline_queue import alive, answer_status, now, run_paper, available_baseline
 from .optimizer_pilot import verify_pilot_completion
 from .pilot_recovery import recovered_rows
 from .pilot_retry import retry_pilot
@@ -34,7 +34,9 @@ def policy_id(config):
 
 def parent_for(repo, task):
     candidates=[]
-    for root in (repo/'results/optimizer-pilots').glob('*'):
+    candidates_paths=([repo/p for p in task['candidate_parents']] if 'candidate_parents' in task else
+                      (repo/'results/optimizer-pilots').glob('*'))
+    for root in candidates_paths:
         if (root/'EXCLUDED.json').exists() or not (root/'completion.json').exists():continue
         config=read_json(root/'config.json')
         if config['signature'].get('paper_number')!=task['paper'] or policy_id(config)!=task['policy']:continue
@@ -62,7 +64,7 @@ def check_plan(repo, plan):
 def saved_baseline(repo, path, models, qids):
     """Read verified structured caches locally; never expose answer payloads."""
     if path is None:return set()
-    checkpoint=_checkpoint(repo,repo/path)
+    checkpoint=available_baseline(repo,repo/path)
     pipeline=object.__new__(Pipeline);pipeline.repo=repo
     found=set()
     for record in pipeline.records(checkpoint):
@@ -75,7 +77,7 @@ def saved_baseline(repo, path, models, qids):
 
 async def baseline_task(repo, root, task, plan, execution):
     from .baseline_recovery import overlay_baseline
-    pilot=repo/task['pilot'];verify_pilot_completion(repo,pilot)
+    pilot=repo/task['pilot'];await asyncio.to_thread(verify_pilot_completion,repo,pilot)
     config=read_json(pilot/'config.json');entry=config['signature']['paper_entry']
     excluded={r['qid'] for r in config['plan'].get('quarantined',[]) if r['paper']==task['paper']}
     qids=[q['id'] for q in read_json(pilot/'inputs/original-rubric/grading.json')['questions'] if q['id'] not in excluded]
@@ -93,8 +95,8 @@ async def baseline_task(repo, root, task, plan, execution):
     all_ids=[q['id'] for q in read_json(pilot/'inputs/original-rubric/grading.json')['questions']]
     saved=set(saved_baseline(repo,task.get('saved_baseline'),plan['models'],all_ids)) & targets
     batches=[('saved',saved),('solve',targets-saved)];output=[]
-    for mode,units in batches:
-        if not units:continue
+    async def batch(mode,units):
+        if not units:return
         child=dict(paper=task['paper'],pilot=task['pilot'],run_id=root.name+f'-p{task["paper"]}-'+mode,
                    target_units=[list(k) for k in sorted(units)])
         if mode=='saved':child['saved_baseline']=task['saved_baseline']
@@ -106,6 +108,7 @@ async def baseline_task(repo, root, task, plan, execution):
         rows=read_json(folder/'grades-private.json')
         if {(r['model'],r['qid']) for r in rows}!=units:raise PipelineError('Targeted baseline coverage changed.')
         output.extend(dict(r,parent_run_id=task['parent_id']) for r in rows)
+    await asyncio.gather(*(batch(mode,units) for mode,units in batches))
     result=repo/'results/baseline-retries'/f'{root.name}-p{task["paper"]}'
     write_json(result/'grades-private.json',output)
     summary=dict(status='complete',target=len(targets),done=len(output),success=sum(r['status']=='validated' for r in output),
@@ -118,7 +121,7 @@ async def baseline_task(repo, root, task, plan, execution):
 
 
 async def harness_task(repo, root, task, plan, execution):
-    parent=parent_for(repo,task);raw=read_json(parent/'grades-private.json')
+    parent=await asyncio.to_thread(parent_for,repo,task);raw=read_json(parent/'grades-private.json')
     rows,_,_=recovered_rows(repo,parent,raw)
     ids=[q['id'] for q in read_json(parent/'inputs/original-rubric/grading.json')['questions']]
     targets=missing_units(rows,plan['models'],ids,'optimized')
@@ -143,21 +146,28 @@ async def run_queue(repo, root, execution):
     with (root/'.lock').open('a+b') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         write_json(root/'process.json',dict(pid=os.getpid(),process_start_ticks=int(Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]),started_at=now()))
-        while any(alive(proof) for proof in plan['wait_processes']):
+        while not plan.get('parallel_tasks') and any(alive(proof) for proof in plan['wait_processes']):
             publish('waiting_for_existing_workers');await asyncio.sleep(30)
         check_plan(repo,plan)
-        semaphore=asyncio.Semaphore(6)
         async def task_run(task):
-            async with semaphore:
-                state=states[task['id']];state['status']='running';publish('running')
-                try:
-                    result=await (baseline_task if task['kind']=='baseline' else harness_task)(repo,root,task,plan,execution)
-                    state.update(result)
-                except Exception as error:
-                    state.update(status='failed',error_category=type(error).__name__)
-                    # Private error details stay on disk; no document payload is exported.
-                    write_json(root/'errors'/(task['id']+'.json'),dict(error_category=type(error).__name__,message=str(error),at=now()))
-                publish('running')
+            state=states[task['id']]
+            try:
+                while any(not (repo/p/'completion.json').exists() for p in task.get('wait_pilots',[])):
+                    for p in task['wait_pilots']:
+                        child=repo/p
+                        if (child/'completion.json').exists():continue
+                        status=read_json(child/'worker-status.json')
+                        if status.get('status')=='failed' or not alive(read_json(child/'process.json')):
+                            raise PipelineError('Same-configuration owner stopped without terminal proof.')
+                    state['status']='waiting_for_same_configuration';publish('running');await asyncio.sleep(30)
+                state['status']='running';publish('running')
+                result=await {'baseline':baseline_task,'harness':harness_task}[task['kind']](repo,root,task,plan,execution)
+                state.update(result)
+            except Exception as error:
+                state.update(status='failed',error_category=type(error).__name__)
+                # Private error details stay on disk; no document payload is exported.
+                write_json(root/'errors'/(task['id']+'.json'),dict(error_category=type(error).__name__,message=str(error),at=now()))
+            publish('running')
         await asyncio.gather(*(task_run(t) for t in plan['tasks']))
         failed=any(s['status']=='failed' or s.get('failed') for s in states.values())
         publish('partial' if failed else 'complete')

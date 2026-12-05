@@ -395,7 +395,7 @@ async def run(inputs, model_keys, **kwargs):
 
 async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=None, transport=None,
               options=RunOptions(), resume=False, strategy=baseline, sleep=asyncio.sleep, clock=time.monotonic,
-              deployment_limits=None, input_counter=None, execution=None, preserve_images=False):
+              deployment_limits=None, input_counter=None, execution=None, preserve_images=False, on_record=None):
     """Execute explicit prepared artifacts; role-scoped callers control their inputs."""
     if execution is None and (not api_key or "\n" in api_key or "\r" in api_key):
         raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
@@ -411,7 +411,7 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
         async with Execution(api_key, options=options, transport=transport, sleep=sleep, clock=clock) as shared:
             return await run_prepared(papers, model_keys, repo=repo, run_id=run_id, resume=resume,
                 strategy=strategy, deployment_limits=deployment_limits, input_counter=input_counter, execution=shared,
-                preserve_images=preserve_images)
+                preserve_images=preserve_images, on_record=on_record)
     catalogue = None
     if model_keys == ["all"]:
         if resume:
@@ -636,6 +636,8 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                         logger.info("Model reused | role=%s paper=%s model=%s status=%s", strategy.NAME,
                                     fingerprint(str(path.absolute().relative_to(repo)))[:24], model.MODEL.key,
                                     store.records[job_id]["status"])
+            if on_record is not None:
+                for record in store.records.values():on_record(record)
             tasks = [asyncio.create_task(execute(*job)) for job in jobs.values()]
             try:
                 for future in asyncio.as_completed(tasks):
@@ -644,6 +646,7 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                     require_private(repo, [state_path])
                     write_json(state_path, state)
                     store.save(record)
+                    if on_record is not None:on_record(record)
                     logger.info("Model completed | role=%s paper=%s model=%s status=%s mode=%s attempts=%s elapsed=%.1fs error_category=%s",
                                 strategy.NAME, fingerprint(record["source_path"])[:24], record["model_key"],
                                 record["status"], record["input_mode"], record["attempt_count"], record["elapsed_seconds"],

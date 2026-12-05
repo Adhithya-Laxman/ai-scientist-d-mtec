@@ -1,4 +1,5 @@
 import json
+import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -72,6 +73,12 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PipelineError):explicit_targets(rows,units)
 
     async def test_failed_grade_uses_exact_saved_answer_without_solving(self):
+        await self.grading_fixture()
+
+    async def test_retry_grades_ready_unit_before_remaining_solving_finishes(self):
+        await self.grading_fixture(stream=True)
+
+    async def grading_fixture(self,stream=False):
         import json,subprocess
         from ai_scientist.pipeline import _checkpoint
         from ai_scientist.storage import fingerprint,read_json
@@ -89,7 +96,7 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
                 answer_allowances={},answer_budget_mode=None,models=['invented'],modules_file=None,module_resources={})
             plan=dict(author='invented',judge='judge',schema_attempts=1,corrected_grading={},conditions=[])
             write_json(parent/'config.json',dict(signature=signature,plan=plan));write_json(parent/'completion.json',{})
-            write_json(parent/'grades-private.json',[dict(paper=1,model='invented',qid='Q1',condition='optimized',status='failed')])
+            write_json(parent/'grades-private.json',[dict(paper=1,model='invented',qid='Q1',condition='optimized',status='solver_unanswered' if stream else 'failed')])
             write_json(parent/'inputs/correction/manifest.json',dict(judge_prompt_sha256='frozen'))
             write_json(parent/'inputs/corrected-baseline.json',[]);write_json(parent/'inputs/current-reference.json',{'items':[]})
             original=repo/'results/pipelines/parent/papers'/fingerprint(source)[:24]
@@ -105,6 +112,15 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
                     records=lambda *a:iter([dict(model_key='invented',answer_markdown=json.dumps({'answers':[answer]}))]))
             def inherit(pipeline,original,paper):write_json(paper/'rubric/grading.json',guide)
             judge=AsyncMock(return_value={'grades':[dict(awarded_points=1,max_points=1)]})
+            graded=asyncio.Event()
+            async def grade_now(*args,**kwargs):
+                graded.set();return {'grades':[dict(awarded_points=1,max_points=1)]}
+            judge.side_effect=grade_now
+            async def streaming_solve(*args,**kwargs):
+                kwargs['on_unit_ready'](dict(model='invented',qid='Q1',answer=answer))
+                await asyncio.wait_for(graded.wait(),2)
+                self.assertEqual(read_json(repo/'results/optimizer-pilot-retries/recovery/status.json')['done'],1)
+                return dict(run_id='original-answer')
             def install(*args):
                 retry.grading.grade_packet=lambda prepared,docs,question,criteria,a,qid:seen.append(a) or packet
                 retry.grading.judge_answer=judge
@@ -113,10 +129,14 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(retry,'_inherit_frozen',side_effect=inherit),patch.object(retry,'remember_context_limits'),\
                     patch.object(retry,'_load',return_value=SimpleNamespace(install=install)),\
                     patch.object(retry.grading,'validate_grade'),patch.object(retry,'_comparisons',return_value=[]),\
+                    patch.object(retry,'variant_for',return_value=object()),\
                     patch.object(retry,'solve_paper',new_callable=AsyncMock) as solve:
+                if stream:solve.side_effect=streaming_solve
                 root,summary=await retry.retry_pilot(repo,'parent','recovery',SimpleNamespace(options=SimpleNamespace()),
                     units=[['invented','Q1']],require_locators=True)
-                solve.assert_not_awaited();self.assertEqual(judge.await_count,1)
+                if stream:solve.assert_awaited_once()
+                else:solve.assert_not_awaited()
+                self.assertEqual(judge.await_count,1)
                 self.assertEqual(json.loads(seen[0]['worked_solution']),answer)
                 self.assertEqual(read_json(root/'status.json')['success'],1)
 

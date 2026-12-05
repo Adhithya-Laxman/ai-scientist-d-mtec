@@ -16,6 +16,21 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(queue.answer_status(answer),status)
         self.assertEqual(queue.current_models(dict(models=['a','b','c'],skipped=['b'],deployment_unavailable=['c'])),['a'])
 
+    def test_missing_saved_response_is_unavailable_but_changed_response_is_rejected(self):
+        import subprocess
+        from ai_scientist.pipeline import _checkpoint
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            present='a'*64+'.json';missing='b'*64+'.json'
+            response=repo/'results/native/jobs'/present
+            write_json(response,dict(model_key='invented',status='success',answer_markdown='synthetic'))
+            path=repo/'results/checkpoint/baseline.json'
+            _checkpoint(repo,path,dict(run_id='native',records={present:file_hash(response),missing:'unavailable'},states={}))
+            self.assertEqual(queue.available_baseline(repo,path)['records'],{present:file_hash(response)})
+            write_json(response,dict(model_key='invented',status='success',answer_markdown='changed'))
+            with self.assertRaises(PipelineError):queue.available_baseline(repo,path)
+
     def test_scheduler_continuation_preserves_config_and_rejects_scientific_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo=Path(tmp);root=repo/'new';root.mkdir();path=repo/'old/config.json'
@@ -97,6 +112,17 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
             def install(*args):
                 queue.grading.judge_answer=judge;queue.grading.grade_packet=lambda *args:question
                 return {'judge_prompt_sha256':'invented'}
+            graded_before_paper_finished=asyncio.Event()
+            async def streamed_baseline(*args,**kwargs):
+                kwargs['on_model_ready'](records[0])
+                await asyncio.wait_for(graded_before_paper_finished.wait(),2)
+                self.assertEqual(read_json(directory/'progress.json')['stage'],'solving_and_grading')
+                return {}
+            fake.baseline=AsyncMock(side_effect=streamed_baseline)
+            async def grade_now(*args,**kwargs):
+                graded_before_paper_finished.set()
+                return {'grades':[{'rubric_item':'Q1','awarded_points':0,'max_points':1}]}
+            judge.side_effect=grade_now
             execution=SimpleNamespace(options=SimpleNamespace(max_attempts=1))
             fake.repo=repo;fake.directory=directory;fake.execution=execution;fake.toolkit=repo;fake.models=['a','b']
             plan=dict(protocol='invented',models=['a','b'],toolkit=str(repo),code={},credential_slots=[1,2],credential_rates=[15,15])
@@ -109,10 +135,12 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
                 rows=read_json(directory/'grades-private.json')
                 self.assertEqual(next(r for r in rows if r['status']=='validated')['awarded'],0)
                 self.assertEqual(summary['planned_grades'],1);self.assertEqual(judge.await_count,1)
+                fake.baseline.side_effect=None
+                fake.baseline.return_value={}
                 await queue.run_paper(repo,repo,task,plan,execution)
                 self.assertEqual(judge.await_count,1)
                 # A targeted saved-answer pass cannot solve, normalize or regrade unrelated cells.
-                _checkpoint(repo,paper/'saved-baseline.json',{})
+                _checkpoint(repo,paper/'saved-baseline.json',dict(run_id='invented-saved',records={}))
                 fake.baseline.reset_mock()
                 task['saved_baseline']=str((paper/'saved-baseline.json').relative_to(repo))
                 task['target_units']=[['a','Q1']]

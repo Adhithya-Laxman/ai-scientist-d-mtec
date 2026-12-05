@@ -50,6 +50,21 @@ def answer_status(answer):
     return 'ready'
 
 
+def available_baseline(repo,path):
+    """Missing historical response files are unavailable answers; changed bytes still fail."""
+    value=_checkpoint(repo,path);records={}
+    from ai_scientist.pipeline import Pipeline as StoredPipeline
+    pipeline=object.__new__(StoredPipeline);pipeline.repo=repo
+    for name,digest in value['records'].items():
+        response=repo/'results'/value['run_id']/'jobs'/name
+        require_private(repo,[response])
+        if not response.exists():continue
+        # Keep the original path, name and hash validation for every retained record.
+        list(pipeline.records({**value,'records':{name:digest}}))
+        records[name]=digest
+    return {**value,'records':records}
+
+
 def verify_plan(repo, plan):
     numbers=[t['paper'] for t in plan['tasks']]
     if (numbers!=[11,12,13,15,16,17,18] or plan['blocked_papers']!={'14':'unverified_question_source'}
@@ -159,18 +174,27 @@ async def run_paper(repo, root, task, plan, execution):
     def progress(stage,**values):
         write_json(directory/'progress.json',dict(paper=number,stage=stage,updated_at=now(),**values))
     progress('solving',planned_models=len(plan['models']),planned_grades=None)
-    baseline=(_checkpoint(repo,repo/task['saved_baseline']) if task.get('saved_baseline') else
-        await pipeline.baseline(repo/prepared['documents']['questions']['source'],paper,prepared))
-    records=[r for r in pipeline.records(baseline) if r['model_key'] in plan['models']];guide=read_json(paper/'rubric/grading.json')
+    guide=read_json(paper/'rubric/grading.json')
     documents=pipeline.documents(prepared);question=documents['questions'].as_paper(markdown=prepared['texts']['questions'])
     ids={q['id'] for q in guide['questions']};rows=[]
     mapping_path=repo/'results/pipelines'/pilot.name/'papers'/original.parent.name/'question_map.json'
     mapping=_checkpoint(repo,mapping_path) if mapping_path.exists() else None
     source=repo/prepared['documents']['questions']['source']
     grade_cell=frozen_baseline_grader(pipeline,pilot,paper,prepared,plan['protocol'])
-    normalized=[]
-    progress('normalizing',solving_complete=True,planned_grades=None)
-    for record in records:
+    normalized=[];model_tasks={};solving_complete=False;planned=None
+    targets={tuple(k) for k in task['target_units']} if 'target_units' in task else None
+    semaphore=asyncio.Semaphore(17)
+    async def save_cell(model,qid,answer,error):
+        async with semaphore:
+            row=(dict(paper=number,model=model,qid=qid,condition='none',status='solver_failed',error_category=error)
+                 if error else await grade_cell(model,qid,answer))
+            rows.append(row)
+            write_json(directory/'grades-private.json',rows)
+            progress('grading' if solving_complete else 'solving_and_grading',solving_complete=solving_complete,
+                     planned_grades=planned,processed_cells=len(rows),
+                     planned_cells=len(task['target_units']) if targets is not None else len(plan['models'])*len(ids),
+                     counts=dict(Counter(r['status'] for r in rows)))
+    async def process_record(record):
         model=record['model_key'];answers={};error=None
         if record['status']!='success' or not record['answer_markdown'].strip():
             error=record.get('error_category') or record['status']
@@ -184,28 +208,35 @@ async def run_paper(repo, root, task, plan, execution):
                     answers=await pipeline.call(source,packet,pipeline.judge,'normalize',NORMALIZE,lambda v:_answers(v,ids))
             except PipelineError as failure:error=type(failure).__name__
         normalized.append((model,answers,error))
-    planned=sum(answer_status(a)=='ready' for _,answers,error in normalized if not error for a in answers.values())
-    semaphore=asyncio.Semaphore(17)
-    async def save_cell(model,qid,answer,error):
-        async with semaphore:
-            row=(dict(paper=number,model=model,qid=qid,condition='none',status='solver_failed',error_category=error)
-                 if error else await grade_cell(model,qid,answer))
-            rows.append(row)
-            write_json(directory/'grades-private.json',rows)
-            progress('grading',solving_complete=True,planned_grades=planned,processed_cells=len(rows),
-                     planned_cells=len(plan['models'])*len(ids),counts=dict(Counter(r['status'] for r in rows)))
-    targets={tuple(k) for k in task['target_units']} if 'target_units' in task else None
-    tasks=[asyncio.create_task(save_cell(model,qid,answers.get(qid),error))
-           for model,answers,error in normalized for qid in sorted(ids)
-           if targets is None or (model,qid) in targets]
-    pending=asyncio.gather(*tasks,return_exceptions=True)
+        settled=await asyncio.gather(*(save_cell(model,q,answers.get(q),error) for q in sorted(ids)
+            if targets is None or (model,q) in targets),return_exceptions=True)
+        for result in settled:
+            if isinstance(result,BaseException):raise result
+    def ready(record):
+        model=record['model_key']
+        if model not in plan['models']:return
+        digest=fingerprint([record['status'],record['answer_markdown'],record.get('error_category')])
+        if model in model_tasks:
+            if model_tasks[model][0]!=digest:raise PipelineError('Final streamed baseline answer changed.')
+            return
+        model_tasks[model]=(digest,asyncio.create_task(process_record(record)))
     try:
-        settled=await asyncio.shield(pending)
-    except asyncio.CancelledError:
-        await pending
-        raise
-    for result in settled:
-        if isinstance(result,BaseException):raise result
+        baseline=(available_baseline(repo,repo/task['saved_baseline']) if task.get('saved_baseline') else
+            await pipeline.baseline(source,paper,prepared,on_model_ready=ready))
+        if task.get('saved_baseline'):_checkpoint(repo,paper/'baseline.json',baseline)
+        records=[r for r in pipeline.records(baseline) if r['model_key'] in plan['models']]
+        for record in records:ready(record)
+        solving_complete=True
+    finally:
+        pending=asyncio.gather(*(t for _,t in model_tasks.values()),return_exceptions=True)
+        try:settled=await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await pending
+            raise
+        for result in settled:
+            if isinstance(result,BaseException):raise result
+    planned=sum(answer_status(a)=='ready' for m,answers,error in normalized if not error for q,a in answers.items()
+                if targets is None or (m,q) in targets)
     if {r['model_key'] for r in records}!=set(plan['models']):raise PipelineError('Incomplete model checkpoint.')
     write_json(directory/'grades-private.json',rows)
     counts=dict(Counter(r['status'] for r in rows));summary=dict(paper=number,models=len(plan['models']),questions=len(ids),

@@ -47,6 +47,21 @@ class CoverageCompletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state['tasks']['b']['error_category'],'PipelineError')
             self.assertTrue((root/'completion.json').exists())
 
+    async def test_independent_papers_are_not_limited_to_six(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);root=repo/'results/queue';root.mkdir(parents=True)
+            write_json(root/'plan.json',dict(tasks=[dict(id=str(n),paper=1,kind='baseline') for n in range(8)],wait_processes=[]))
+            entered=[];release=asyncio.Event()
+            async def baseline(*args):
+                entered.append(1)
+                if len(entered)==8:release.set()
+                await release.wait()
+                return dict(status='complete',target=0,success=0,failed=0)
+            execution=SimpleNamespace(credential_count=5,credential_rates=[15]*5)
+            with patch.object(c,'check_plan'),patch.object(c,'baseline_task',side_effect=baseline):
+                await asyncio.wait_for(c.run_queue(repo,root,execution),1)
+            self.assertEqual(len(entered),8)
+
     def test_scope_rejects_omitted_papers_or_unbounded_passes(self):
         plan=dict(code=c._code(),papers=list(c.PAPERS),models=[f'm{n}' for n in range(17)],
                   credential_count=5,credential_rates=[15]*5,max_new_passes=1,pins={},tasks=[])

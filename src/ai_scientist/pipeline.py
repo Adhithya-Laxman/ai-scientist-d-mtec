@@ -325,7 +325,7 @@ class Pipeline:
             docs[role] = document
         return docs
 
-    async def baseline(self, source, paper_dir, prepared):
+    async def baseline(self, source, paper_dir, prepared, *, on_model_ready=None):
         checkpoint = paper_dir / "baseline.json"
         if checkpoint.exists():
             value = _checkpoint(self.repo, checkpoint)
@@ -333,6 +333,7 @@ class Pipeline:
                 self.state(value, record)
                 logger.info("Model reused | role=structured-baseline-v1 paper=%s model=%s status=%s",
                             paper_dir.name, record["model_key"], record["status"])
+                if on_model_ready is not None:on_model_ready(record)
             return value
         docs = self.documents(prepared)
         guide = read_json(paper_dir / "rubric/grading.json")
@@ -343,15 +344,24 @@ class Pipeline:
             [{"id": q["id"], "type": q["type"]} for q in guide["questions"]])
         run_id = "pipe-" + fingerprint([self.directory.name, paper_dir.name, "baseline"])[:64]
         output = self.repo / "results" / run_id
+        notified=set()
+        def ready(record):
+            if record['status']=='incomplete' or record.get('error_category')=='context_limit':return
+            notified.add(record['model_key'])
+            if on_model_ready is not None:on_model_ready(record)
         await run_prepared([(source, question)], self.models, repo=self.repo, run_id=run_id,
             resume=output.exists(), execution=self.execution, deployment_limits=self.limits,
-            input_counter=self.counter, strategy=_strategy("structured-baseline-v1", prompt))
+            input_counter=self.counter, strategy=_strategy("structured-baseline-v1", prompt),on_record=ready)
         records = {path.name: file_hash(path) for path in sorted((output / "jobs").glob("*.json"))}
         states = {path.name: file_hash(path) for path in sorted((output / "states").glob("*.json"))}
         from .batching import recover_batches
         value = await recover_batches(self, source, paper_dir, prepared, question, guide,
                                       {"run_id": run_id, "records": records, "states": states})
-        return _checkpoint(self.repo, checkpoint, value)
+        value=_checkpoint(self.repo, checkpoint, value)
+        if on_model_ready is not None:
+            for record in self.records(value):
+                if record['model_key'] not in notified:on_model_ready(record)
+        return value
 
     def records(self, baseline):
         for name, digest in baseline["records"].items():

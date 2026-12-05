@@ -2,6 +2,8 @@
 from collections import Counter
 from datetime import datetime, timezone
 import fcntl
+import asyncio
+import json
 from pathlib import Path
 
 from ai_scientist import PipelineError
@@ -106,7 +108,7 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
     parent = repo/'results/optimizer-pilots'/parent_id
     directory = repo/'results/optimizer-pilot-retries'/run_id
     require_private(repo, [parent, directory])
-    verify_pilot_completion(repo, parent)
+    await asyncio.to_thread(verify_pilot_completion,repo,parent)
     config = read_json(parent/'config.json'); signature = config['signature']
     empirical = signature.get('empirical_data')
     if empirical is not None:
@@ -187,10 +189,10 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
             grading.grade_packet, grading.judge_answer = old_packet, old_judge
         if metadata['judge_prompt_sha256'] != read_json(parent/'inputs/correction/manifest.json')['judge_prompt_sha256']:
             raise PipelineError('The original judge prompt changed.')
-        outcomes = {}
+        outcomes = {};grade_tasks={};solving_complete=False
         def publish(stage):
             values = list(outcomes.values())
-            write_json(directory/'status.json', dict(status='running', stage=stage,
+            write_json(directory/'status.json', dict(status='running', stage='solving_and_grading' if stage=='grading' and not solving_complete else stage,
                 target=len(retry | prose), done=len(values), success=sum(v['status'] == 'validated' for v in values),
                 failed=sum(v['status'] != 'validated' for v in values),
                 solve_target=len(retry), prose_target=len(prose), updated_at=datetime.now(timezone.utc).isoformat()))
@@ -227,7 +229,14 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
                     row.update(status='failed', error_category=type(error).__name__)
             write_json(path, dict(identity=identity, row=row, at=datetime.now(timezone.utc).isoformat()))
             outcomes[key] = row; publish('grading')
-        publish('saved_prose_grading')
+        def schedule(key,answer,origin,structured=False):
+            digest=fingerprint(answer)
+            if key in grade_tasks:
+                if grade_tasks[key][0]!=digest:raise PipelineError('Streamed retry answer changed.')
+                return
+            candidate=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False)) if answer and structured else answer
+            grade_tasks[key]=(digest,asyncio.create_task(grade_unit(key,candidate,origin)))
+        publish('solving_and_grading')
         for key in sorted(prose):
             prior=next(r for r in rows if (r['model'],r['qid'])==key)
             if prior['status']=='failed':
@@ -236,23 +245,35 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
                 identity=read_json(parent/'units'/fingerprint(list(key))[:24]/'identity.json')
                 if fingerprint(answer)!=identity['answer_sha256']:
                     raise PipelineError('Saved grading-only answer differs from its original identity.')
-                import json
                 answer=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False))
                 origin={'run_id':aggregate['run_id'],'grading_only':True}
             else:
                 answer, origin = saved_final(repo, pipeline, aggregate, *key)
-            await grade_unit(key, answer, origin)
-        if retry:
-            publish('solving')
-            from .modules import load_modules
-            modules = load_modules(repo, signature['modules_file']) if signature['modules_file'] else ()
-            solved = await solve_paper(pipeline, source, paper, prepared, variant_for(export['policy']),
-                modules=modules, module_resources=signature['module_resources'], policy=export['policy'])
-            answers = {}
-            for record in pipeline.records(solved):
-                answers[record['model_key']] = _answers(_strict_json(record['answer_markdown']), {q['id'] for q in guide['questions']})
-            for key in sorted(retry):
-                await grade_unit(key, answers.get(key[0], {}).get(key[1]), {'run_id': solved['run_id']})
+            schedule(key,answer,origin)
+        try:
+            if retry:
+                publish('solving_and_grading')
+                from .modules import load_modules
+                modules = load_modules(repo, signature['modules_file']) if signature['modules_file'] else ()
+                def ready(item):
+                    key=item['model'],item['qid']
+                    if key in retry:schedule(key,item['answer'],{'pipeline':str(paper.relative_to(repo))},structured=True)
+                solved = await solve_paper(pipeline, source, paper, prepared, variant_for(export['policy']),
+                    modules=modules, module_resources=signature['module_resources'], policy=export['policy'],on_unit_ready=ready)
+                answers = {}
+                for record in pipeline.records(solved):
+                    answers[record['model_key']] = _answers(_strict_json(record['answer_markdown']), {q['id'] for q in guide['questions']})
+                for key in sorted(retry):
+                    if key not in grade_tasks:schedule(key,answers.get(key[0],{}).get(key[1]),{'pipeline':str(paper.relative_to(repo))},structured=True)
+            solving_complete=True
+        finally:
+            pending=asyncio.gather(*(t for _,t in grade_tasks.values()),return_exceptions=True)
+            try:results=await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                await pending
+                raise
+            for result in results:
+                if isinstance(result,BaseException):raise result
         combined = [outcomes.get((row['model'], row['qid']), row) for row in rows]
         write_json(directory/'grades-private.json', combined)
         summary = dict(status='complete', parent=parent_id, original_validated=sum(r['status'] == 'validated' for r in rows),
