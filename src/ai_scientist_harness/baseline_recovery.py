@@ -46,7 +46,10 @@ def saved_answer(repo, candidate):
     require_private(repo,[path])
     if file_hash(path)!=source['sha256']:
         raise PipelineError('The saved baseline response changed.')
-    guide=read_json(repo/source['question_ids_source']['path'])
+    guide_path=repo/source['question_ids_source']['path'];require_private(repo,[guide_path])
+    if source['question_ids_source'].get('sha256') and file_hash(guide_path)!=source['question_ids_source']['sha256']:
+        raise PipelineError('The saved baseline question identity changed.')
+    guide=read_json(guide_path)
     ids={q['id'] for q in guide['questions']}
     answer=_answers(_strict_json(read_json(path)[source['field']]),ids)[candidate['qid']]
     if fingerprint(answer)!=candidate['answer_sha256'] or answer_status(answer)!='ready':

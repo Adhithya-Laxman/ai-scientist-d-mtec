@@ -15,6 +15,36 @@ from ai_scientist_harness.graph import VARIANTS
 
 
 class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sealed_retry_reuses_verified_outputs_when_gap_targets_shrink(self):
+        import subprocess
+        from ai_scientist_harness import pilot_retry as retry
+        for changed in (None,'artifact','execution','targets'):
+            with self.subTest(changed=changed),TemporaryDirectory() as tmp:
+                repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True)
+                (repo/'.gitignore').write_text('results/\n')
+                parent=repo/'results/optimizer-pilots/parent';root=repo/'results/optimizer-pilot-retries/recovery'
+                write_json(parent/'completion.json',{});write_json(parent/'grades-private.json',[])
+                write_json(root/'config.json',dict(parent='parent',code={},execution={},require_locators=True,
+                    parent_completion_sha256=file_hash(parent/'completion.json'),
+                    parent_grades_sha256=file_hash(parent/'grades-private.json'),
+                    retry=[['invented','Q1'],['invented','Q2']],saved_prose=[]))
+                write_json(root/'status.json',dict(status='complete',target=2,done=2,success=1,failed=1))
+                write_json(root/'summary.json',dict(additional_validated=1));write_json(root/'grades-private.json',[])
+                write_json(root/'completion.json',dict(config_sha256=file_hash(root/'config.json'),
+                    artifacts={n:file_hash(root/n) for n in ['status.json','summary.json','grades-private.json']}))
+                if changed=='artifact':write_json(root/'grades-private.json',[{}])
+                execution=SimpleNamespace(options=SimpleNamespace(**({'concurrency':2} if changed=='execution' else {})))
+                units=[['invented','Q3' if changed=='targets' else 'Q2']]
+                with patch.object(retry,'verify_pilot_completion'),patch.object(retry,'_code',return_value={}),\
+                        patch.object(retry,'targets',side_effect=AssertionError('Must not recalculate a sealed retry')),\
+                        patch.object(retry,'CoursePipeline',side_effect=AssertionError('Must not admit model work')):
+                    if changed:
+                        with self.assertRaises(PipelineError):
+                            await retry.retry_pilot(repo,'parent','recovery',execution,units=units,require_locators=True)
+                    else:
+                        result,summary=await retry.retry_pilot(repo,'parent','recovery',execution,units=units,require_locators=True)
+                        self.assertEqual(result,root);self.assertEqual(summary['additional_validated'],1)
+
     def test_only_authorized_missing_cells_are_selected(self):
         rows = [dict(model='invented', qid=str(n), status='validated' if n == 0 else 'solver_unanswered') for n in range(6)]
         trace = {'models': {'invented': [dict(question_id=str(n), answered=False, error_category=error)
@@ -78,7 +108,10 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_grades_ready_unit_before_remaining_solving_finishes(self):
         await self.grading_fixture(stream=True)
 
-    async def grading_fixture(self,stream=False):
+    async def test_failed_recovery_grade_reuses_latest_answer_without_solver_replay(self):
+        await self.grading_fixture(later=True)
+
+    async def grading_fixture(self,stream=False,later=False):
         import json,subprocess
         from ai_scientist.pipeline import _checkpoint
         from ai_scientist.storage import fingerprint,read_json
@@ -96,20 +129,32 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
                 answer_allowances={},answer_budget_mode=None,models=['invented'],modules_file=None,module_resources={})
             plan=dict(author='invented',judge='judge',schema_attempts=1,corrected_grading={},conditions=[])
             write_json(parent/'config.json',dict(signature=signature,plan=plan));write_json(parent/'completion.json',{})
-            write_json(parent/'grades-private.json',[dict(paper=1,model='invented',qid='Q1',condition='optimized',status='solver_unanswered' if stream else 'failed')])
+            row=dict(paper=1,model='invented',qid='Q1',condition='optimized',status='solver_unanswered' if stream or later else 'failed')
+            write_json(parent/'grades-private.json',[row])
             write_json(parent/'inputs/correction/manifest.json',dict(judge_prompt_sha256='frozen'))
             write_json(parent/'inputs/corrected-baseline.json',[]);write_json(parent/'inputs/current-reference.json',{'items':[]})
             original=repo/'results/pipelines/parent/papers'/fingerprint(source)[:24]
             write_json(original/'harness_trace.json',dict(models={}))
             _checkpoint(repo,original/'harness.json',dict(run_id='original-answer'))
             answer=dict(question_id='Q1',answerable=True,final_answer=7,worked_solution='Invented work',unit='',limitation='')
+            from ai_scientist.pipeline import _answers
+            answer=_answers({'answers':[answer]},{'Q1'})['Q1']
+            previous=repo/'results/optimizer-pilot-retries/previous'
+            write_json(previous/'completion.json',{})
+            write_json(previous/'config.json',dict(retry=[['invented','Q1']],saved_prose=[]))
+            packed=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False))
+            write_json(previous/'units'/fingerprint(['invented','Q1'])[:24]/'result.json',dict(
+                row={**row,'status':'failed'},identity=dict(answer_sha256=fingerprint(packed),
+                    origin=dict(pipeline='results/optimizer-pilot-retries/previous/papers/invented'))))
+            _checkpoint(repo,previous/'papers/invented/harness.json',dict(run_id='latest-answer'))
             write_json(parent/'units'/fingerprint(['invented','Q1'])[:24]/'identity.json',dict(answer_sha256=fingerprint(answer)))
             guide=dict(questions=[{'id':'Q1'}],criteria=[{'question_id':'Q1','rubric_item':'R1'}])
             packet=PreparedPaper('invented','markdown','invented',(),'invented');seen=[]
             def factory(repo,directory,*args):
                 return SimpleNamespace(repo=repo,directory=directory,check_guide=lambda *a:None,
                     documents=lambda *a:{'questions':SimpleNamespace(as_paper=lambda **kw:packet)},
-                    records=lambda *a:iter([dict(model_key='invented',answer_markdown=json.dumps({'answers':[answer]}))]))
+                    records=lambda a:iter([dict(model_key='invented',answer_markdown=json.dumps({'answers':[
+                        {**answer,'final_answer':99} if later and a['run_id']=='original-answer' else answer]}))]))
             def inherit(pipeline,original,paper):write_json(paper/'rubric/grading.json',guide)
             judge=AsyncMock(return_value={'grades':[dict(awarded_points=1,max_points=1)]})
             graded=asyncio.Event()
@@ -130,10 +175,11 @@ class PilotRetryTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(retry,'_load',return_value=SimpleNamespace(install=install)),\
                     patch.object(retry.grading,'validate_grade'),patch.object(retry,'_comparisons',return_value=[]),\
                     patch.object(retry,'variant_for',return_value=object()),\
+                    patch('ai_scientist_harness.pilot_recovery.recovered_rows',return_value=([{**row,'status':'failed'}],['previous'],None)),\
                     patch.object(retry,'solve_paper',new_callable=AsyncMock) as solve:
                 if stream:solve.side_effect=streaming_solve
                 root,summary=await retry.retry_pilot(repo,'parent','recovery',SimpleNamespace(options=SimpleNamespace()),
-                    units=[['invented','Q1']],require_locators=True)
+                    units=[['invented','Q1']],require_locators=True,reuse_recoveries=later)
                 if stream:solve.assert_awaited_once()
                 else:solve.assert_not_awaited()
                 self.assertEqual(judge.await_count,1)

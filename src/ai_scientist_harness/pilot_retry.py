@@ -102,13 +102,31 @@ def remember_context_limits(repo, pipeline, aggregate, units):
 
 
 async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input_counter=None, categories=None,
-                      units=None, require_locators=False, preparation_parent=None):
+                      units=None, require_locators=False, preparation_parent=None, reuse_recoveries=False):
     repo = Path(repo).resolve()
     _identifier(parent_id); _identifier(run_id)
     parent = repo/'results/optimizer-pilots'/parent_id
     directory = repo/'results/optimizer-pilot-retries'/run_id
     require_private(repo, [parent, directory])
     await asyncio.to_thread(verify_pilot_completion,repo,parent)
+    if (directory/'completion.json').exists():
+        frozen=read_json(directory/'config.json');proof=read_json(directory/'completion.json')
+        if (frozen['parent']!=parent_id or frozen['code']!=_code()
+                or frozen['execution']!=vars(execution.options)
+                or frozen['require_locators']!=require_locators
+                or frozen['parent_completion_sha256']!=file_hash(parent/'completion.json')
+                or frozen['parent_grades_sha256']!=file_hash(parent/'grades-private.json')
+                or proof['config_sha256']!=file_hash(directory/'config.json')
+                or not {'status.json','summary.json','grades-private.json'}<=set(proof['artifacts'])):
+            raise PipelineError('Completed pilot retry identity changed.')
+        if units is not None and not {tuple(k) for k in units}<={tuple(k) for k in frozen['retry']+frozen['saved_prose']}:
+            raise PipelineError('Completed pilot retry cannot admit different targets.')
+        for name,digest in proof['artifacts'].items():
+            path=directory/name;require_private(repo,[path])
+            if file_hash(path)!=digest:raise PipelineError('Completed pilot retry artifact changed.')
+        if read_json(directory/'status.json')['status']!='complete':
+            raise PipelineError('Completed pilot retry has no terminal status.')
+        return directory,read_json(directory/'summary.json')
     config = read_json(parent/'config.json'); signature = config['signature']
     empirical = signature.get('empirical_data')
     if empirical is not None:
@@ -123,6 +141,10 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
     original = repo/'results/pipelines'/parent_id/'papers'/fingerprint(str(source.relative_to(repo)))[:24]
     trace = read_json(original/'harness_trace.json')
     rows = read_json(parent/'grades-private.json')
+    recoveries=[]
+    if reuse_recoveries:
+        from .pilot_recovery import recovered_rows
+        rows,recoveries,_=recovered_rows(repo,parent,rows)
     retry, prose = targets(rows, trace, categories)
     if units is not None:
         selected=explicit_targets(rows,units)
@@ -149,6 +171,8 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
         parent_grades_sha256=file_hash(parent/'grades-private.json'), code=_code(),
         execution=vars(execution.options), retry=[list(key) for key in sorted(retry)],
         saved_prose=[list(key) for key in sorted(prose)], require_locators=require_locators)
+    if reuse_recoveries:
+        frozen['recovery_parents']={name:file_hash(repo/'results/optimizer-pilot-retries'/name/'completion.json') for name in recoveries}
     if empirical is not None:
         frozen['empirical_data'] = empirical
     directory.mkdir(parents=True, exist_ok=True)
@@ -237,20 +261,29 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
             candidate=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False)) if answer and structured else answer
             grade_tasks[key]=(digest,asyncio.create_task(grade_unit(key,candidate,origin)))
         publish('solving_and_grading')
-        for key in sorted(prose):
-            prior=next(r for r in rows if (r['model'],r['qid'])==key)
-            if prior['status']=='failed':
-                record=next(r for r in pipeline.records(aggregate) if r['model_key']==key[0])
-                answer=_answers(_strict_json(record['answer_markdown']), {q['id'] for q in guide['questions']})[key[1]]
-                identity=read_json(parent/'units'/fingerprint(list(key))[:24]/'identity.json')
-                if fingerprint(answer)!=identity['answer_sha256']:
-                    raise PipelineError('Saved grading-only answer differs from its original identity.')
-                answer=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False))
-                origin={'run_id':aggregate['run_id'],'grading_only':True}
-            else:
-                answer, origin = saved_final(repo, pipeline, aggregate, *key)
-            schedule(key,answer,origin)
         try:
+            for key in sorted(prose):
+                prior=next(r for r in rows if (r['model'],r['qid'])==key)
+                previous_answer=None
+                for name in reversed(recoveries):
+                    previous_root=repo/'results/optimizer-pilot-retries'/name
+                    previous_config=read_json(previous_root/'config.json')
+                    if list(key) in previous_config['retry']+previous_config['saved_prose']:
+                        previous_answer=previous_root
+                        break
+                if previous_answer is not None:
+                    answer,origin=recovery_answer(repo,previous_answer,key,pipeline,aggregate,guide)
+                elif prior['status']=='failed':
+                    record=next(r for r in pipeline.records(aggregate) if r['model_key']==key[0])
+                    answer=_answers(_strict_json(record['answer_markdown']), {q['id'] for q in guide['questions']})[key[1]]
+                    identity=read_json(parent/'units'/fingerprint(list(key))[:24]/'identity.json')
+                    if fingerprint(answer)!=identity['answer_sha256']:
+                        raise PipelineError('Saved grading-only answer differs from its original identity.')
+                    answer=dict(answer,worked_solution=json.dumps(answer,ensure_ascii=False))
+                    origin={'run_id':aggregate['run_id'],'grading_only':True}
+                else:
+                    answer, origin = saved_final(repo, pipeline, aggregate, *key)
+                schedule(key,answer,origin)
             if retry:
                 publish('solving_and_grading')
                 from .modules import load_modules
@@ -292,6 +325,30 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
                 [directory/name for name in ['summary.json','grades-private.json','status.json']]+
                 list(directory.glob('units/*/result.json'))+list(directory.glob('units/*/validated-grade.json'))}))
         return directory, summary
+
+
+def recovery_answer(repo, previous, key, pipeline, original, guide):
+    """Reuse the exact accepted answer of a sealed grading failure, never solve it."""
+    saved=read_json(previous/'units'/fingerprint(list(key))[:24]/'result.json')
+    if saved['row']['status']!='failed':raise PipelineError('Only a failed grade has a reusable answer.')
+    origin=saved['identity']['origin']
+    if 'recovery' in origin:
+        answer,_=recovery_answer(repo,repo/'results/optimizer-pilot-retries'/origin['recovery'],key,pipeline,original,guide)
+        aggregate=None
+    elif 'pipeline' in origin:
+        aggregate=_checkpoint(repo,repo/origin['pipeline']/'harness.json')
+    elif origin.get('grading_only'):
+        aggregate=original
+    else:
+        answer,_=saved_final(repo,pipeline,original,*key)
+        aggregate=None
+    if aggregate is not None:
+        record=next(r for r in pipeline.records(aggregate) if r['model_key']==key[0])
+        raw=_answers(_strict_json(record['answer_markdown']),{q['id'] for q in guide['questions']})[key[1]]
+        answer=dict(raw,worked_solution=json.dumps(raw,ensure_ascii=False))
+    if fingerprint(answer)!=saved['identity']['answer_sha256']:
+        raise PipelineError('Saved recovery answer changed; solver replay is forbidden.')
+    return answer,dict(recovery=previous.name,answer_sha256=fingerprint(answer),grading_only=True)
 
 
 def main():

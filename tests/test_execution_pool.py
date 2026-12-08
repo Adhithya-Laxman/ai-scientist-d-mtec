@@ -12,6 +12,31 @@ from ai_scientist.runner import Execution, RunOptions
 
 
 class ExecutionPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed_wakeups_do_not_burst_reserved_slots_across_workers(self):
+        now,starts,sleepers=[0.0],[],[]
+        async def sleep(seconds):
+            future=asyncio.get_running_loop().create_future()
+            sleepers.append((now[0]+seconds,future));await future
+        def handler(request):
+            starts.append(now[0]);return httpx.Response(200)
+        with tempfile.TemporaryDirectory() as folder:
+            options=dict(rate_limit_dir=Path(folder),options=RunOptions(requests_per_minute=15),
+                transport=httpx.MockTransport(handler),sleep=sleep,clock=lambda:now[0],wall_clock=lambda:now[0])
+            async with Execution('invented',**options) as first,Execution('invented',**options) as second:
+                await first.post({},lambda:None)
+                tasks=[asyncio.create_task(worker.post({},lambda:None)) for worker in [first,second]]
+                delayed=False
+                for _ in range(20):
+                    for _ in range(5):await asyncio.sleep(0)
+                    if all(t.done() for t in tasks):break
+                    pending=[(at,f) for at,f in sleepers if not f.done()]
+                    self.assertTrue(pending)
+                    now[0]=20 if not delayed else min(at for at,_ in pending);delayed=True
+                    for at,f in pending:
+                        if at<=now[0]:f.set_result(None)
+                await asyncio.gather(*tasks)
+        self.assertTrue(all(b-a>=4 for a,b in zip(starts,starts[1:])),starts)
+
     async def test_new_shared_cooldown_invalidates_an_already_reserved_start(self):
         now, starts = [0.0], []
         first_entered, finish_first, reserved, wake = (asyncio.Event() for _ in range(4))

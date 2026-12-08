@@ -65,6 +65,50 @@ def available_baseline(repo,path):
     return {**value,'records':records}
 
 
+def saved_grade_candidates(repo,directory,pilot):
+    """Recover even normalized answers by matching the sealed grading identity."""
+    proof=read_json(directory/'completion.json')
+    for name,digest in proof['pins'].items():
+        require_private(repo,[repo/name])
+        if file_hash(repo/name)!=digest:raise PipelineError('Saved baseline grading evidence changed.')
+    rows=[r for r in read_json(directory/'grades-private.json') if r['status']=='grade_failed']
+    if not rows:return []
+    config=read_json(pilot/'config.json');plan=config['plan']
+    old_packet,old_judge=grading.grade_packet,grading.judge_answer
+    try:metadata=_load(pilot/'inputs/grading.py').install(repo,plan)
+    finally:grading.grade_packet,grading.judge_answer=old_packet,old_judge
+    guide=next(directory.glob('papers/*/rubric/grading.json'));ids={q['id'] for q in read_json(guide)['questions']}
+    records=[]
+    records.extend(repo/c['answer_source']['path'] for c in read_json(directory/'config.json').get('saved_answers',[]))
+    pipeline=object.__new__(Pipeline);pipeline.repo=repo
+    for marker in directory.glob('papers/*/baseline.json'):
+        aggregate=available_baseline(repo,marker)
+        for record in pipeline.records(aggregate):
+            records.append(repo/'results'/aggregate['run_id']/'jobs'/(record['job_id']+'.json'))
+    for call in directory.glob('calls/*.json'):
+        value=read_json(call)
+        if value['role']=='normalize' and value['status']=='success':
+            records.append(repo/'results'/value['run_id']/'jobs'/(value['job_id']+'.json'))
+    candidates=[];protocol=read_json(directory/'config.json')['protocol']
+    for row in rows:
+        key=row['model'],row['qid'];unit=directory/'units'/fingerprint(list(key))[:24]/'result.json'
+        if str(unit.relative_to(repo)) not in proof['pins']:raise PipelineError('Unsealed baseline grading identity.')
+        identity=read_json(unit)['identity'];found=None
+        for path in records:
+            require_private(repo,[path]);record=read_json(path)
+            if record['status']!='success':continue
+            try:answer=_answers(_strict_json(record['answer_markdown']),ids).get(key[1])
+            except (ValueError,KeyError,TypeError,PipelineError):continue
+            if answer_status(answer)!='ready' or fingerprint([*key,answer,metadata,protocol])!=identity:continue
+            found=dict(model=key[0],qid=key[1],solver_retry_allowed=False,answer_sha256=fingerprint(answer),
+                answer_source=dict(path=str(path.relative_to(repo)),sha256=file_hash(path),field='answer_markdown',
+                    question_ids_source=dict(path=str(guide.relative_to(repo)),sha256=file_hash(guide))))
+            break
+        if found is None:raise PipelineError('Saved grading answer unavailable; solver replay is forbidden.')
+        candidates.append(found)
+    return candidates
+
+
 def verify_plan(repo, plan):
     numbers=[t['paper'] for t in plan['tasks']]
     if (numbers!=[11,12,13,15,16,17,18] or plan['blocked_papers']!={'14':'unverified_question_source'}
@@ -165,6 +209,7 @@ async def run_paper(repo, root, task, plan, execution):
                   execution=vars(execution.options),code=plan['code'],credential_slots=plan['credential_slots'],credential_rates=plan['credential_rates'])
     if 'target_units' in task:
         identity.update(target_units=task['target_units'],saved_baseline=task.get('saved_baseline'))
+    if 'saved_answers' in task:identity['saved_answers']=task['saved_answers']
     path=directory/'config.json'
     save_identity(repo,root,path,identity,plan)
     pipeline=Pipeline(repo,directory,plan['models'],plan['toolkit'],execution,parent['limits'],None,
@@ -221,11 +266,22 @@ async def run_paper(repo, root, task, plan, execution):
             return
         model_tasks[model]=(digest,asyncio.create_task(process_record(record)))
     try:
-        baseline=(available_baseline(repo,repo/task['saved_baseline']) if task.get('saved_baseline') else
-            await pipeline.baseline(source,paper,prepared,on_model_ready=ready))
-        if task.get('saved_baseline'):_checkpoint(repo,paper/'baseline.json',baseline)
-        records=[r for r in pipeline.records(baseline) if r['model_key'] in plan['models']]
-        for record in records:ready(record)
+        if 'saved_answers' in task:
+            from .baseline_recovery import saved_answer
+            candidates=task['saved_answers']
+            if {(c['model'],c['qid']) for c in candidates}!=targets or len(candidates)!=len(targets):
+                raise PipelineError('Saved grading-only targets changed.')
+            for candidate in candidates:
+                answer=saved_answer(repo,candidate)
+                normalized.append((candidate['model'],{candidate['qid']:answer},None))
+                await save_cell(candidate['model'],candidate['qid'],answer,None)
+            records=[{'model_key':m} for m in plan['models']]
+        else:
+            baseline=(available_baseline(repo,repo/task['saved_baseline']) if task.get('saved_baseline') else
+                await pipeline.baseline(source,paper,prepared,on_model_ready=ready))
+            if task.get('saved_baseline'):_checkpoint(repo,paper/'baseline.json',baseline)
+            records=[r for r in pipeline.records(baseline) if r['model_key'] in plan['models']]
+            for record in records:ready(record)
         solving_complete=True
     finally:
         pending=asyncio.gather(*(t for _,t in model_tasks.values()),return_exceptions=True)
@@ -242,7 +298,12 @@ async def run_paper(repo, root, task, plan, execution):
     counts=dict(Counter(r['status'] for r in rows));summary=dict(paper=number,models=len(plan['models']),questions=len(ids),
         planned_grades=planned,counts=counts,status='complete' if counts.get('validated',0)==len(rows) else 'partial',completed_at=now())
     write_json(directory/'summary.json',summary)
-    pins={str(p.relative_to(repo)):file_hash(p) for p in [directory/'config.json',directory/'grades-private.json',directory/'summary.json',paper/'baseline.json']}
+    files=[directory/'config.json',directory/'grades-private.json',directory/'summary.json']
+    if 'saved_answers' in task:
+        files.extend(repo/c['answer_source']['path'] for c in task['saved_answers'])
+        files.extend(repo/c['answer_source']['question_ids_source']['path'] for c in task['saved_answers'])
+    else:files.append(paper/'baseline.json')
+    pins={str(p.relative_to(repo)):file_hash(p) for p in files}
     pins.update({str(p.relative_to(repo)):file_hash(p) for p in (directory/'units').glob('*/result.json')})
     pins.update({str(p.relative_to(repo)):file_hash(p) for p in (directory/'units').glob('*/validated-grade.json')})
     write_json(directory/'completion.json',dict(pins=pins,completed_at=now()))

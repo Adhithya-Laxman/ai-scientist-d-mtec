@@ -81,32 +81,8 @@ class _StartLimiter:
         return max(next_start, self.clock(), self.cooldown_until()) + queued * self.interval
 
     async def wait(self):
-        self.waiting += 1
-        try:
-            async with self.lock:
-                while True:
-                    now = self.clock()
-                    if self.state_file is not None:
-                        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-                        with self.state_file.open("a+") as stream:
-                            fcntl.flock(stream, fcntl.LOCK_EX)
-                            stream.seek(0)
-                            saved = stream.read().strip()
-                            slot = max(float(saved) if saved else 0, now, self.cooldown_until())
-                            stream.seek(0)
-                            stream.truncate()
-                            stream.write(str(slot + self.interval))
-                            stream.flush()
-                    else:
-                        slot = max(self.next_start, now, self.cooldown_until())
-                        self.next_start = slot + self.interval
-                    if slot > now:
-                        await self.sleep(slot - now)
-                    # A different request/process can impose a cooldown after this slot was reserved.
-                    if slot >= self.cooldown_until():
-                        return
-        finally:
-            self.waiting -= 1
+        from .admission import wait_for_start
+        await wait_for_start(self)
 
 
 class Execution:
@@ -154,11 +130,8 @@ class Execution:
 
     async def post(self, payload, started, endpoint="chat/completions"):
         async with self.semaphore:
-            start = self._credential_index % len(self._credentials)
-            candidates = self._credentials[start:] + self._credentials[:start]
-            key, limiter = min(candidates, key=lambda entry: entry[1].ready_at())
-            self._credential_index += 1
-            await limiter.wait()
+            from .admission import wait_for_credential
+            key, limiter = await wait_for_credential(self)
             started()
             self._request_counts[endpoint] = self._request_counts.get(endpoint, 0) + 1
             response = await self.client.post(endpoint, json=payload, headers={"Authorization": f"Bearer {key}"})

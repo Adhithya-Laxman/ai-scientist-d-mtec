@@ -103,6 +103,8 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
             guide=dict(questions=[{'id':'Q1'},{'id':'Q2'}],criteria=[{'question_id':q,'rubric_item':q,'max_points':1} for q in ['Q1','Q2']])
             write_json(paper/'rubric/grading.json',guide)
             answer=dict(question_id='Q1',answerable=True,final_answer=0,worked_solution='0')
+            from ai_scientist.pipeline import _answers
+            answer=_answers({'answers':[answer]},{'Q1'})['Q1']
             records=[dict(model_key='a',status='success',answer_markdown=json.dumps({'answers':[answer]})),
                      dict(model_key='b',status='error',error_category='http_401',answer_markdown='')]
             question=PreparedPaper('invented','markdown','invented',(),'invented')
@@ -149,3 +151,41 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
                 fake.baseline.assert_not_awaited()
                 self.assertEqual(summary['counts'],dict(validated=1))
                 self.assertEqual(len(read_json(directory/'grades-private.json')),1)
+                # A recovered normalized answer also goes directly to the judge.
+                from ai_scientist.storage import fingerprint
+                source=repo/'results/normalized/jobs/saved.json'
+                write_json(source,dict(answer_markdown=json.dumps({'answers':[answer]})))
+                guide_path=paper/'rubric/grading.json'
+                candidate=dict(model='a',qid='Q1',solver_retry_allowed=False,answer_sha256=fingerprint(answer),
+                    answer_source=dict(path=str(source.relative_to(repo)),sha256=file_hash(source),field='answer_markdown',
+                        question_ids_source=dict(path=str(guide_path.relative_to(repo)),sha256=file_hash(guide_path))))
+                task.pop('saved_baseline');task['saved_answers']=[candidate]
+                (directory/'config.json').unlink();fake.call=AsyncMock()
+                await queue.run_paper(repo,repo,task,plan,execution)
+                fake.baseline.assert_not_awaited();fake.call.assert_not_awaited()
+                self.assertEqual(read_json(directory/'grades-private.json')[0]['awarded'],0)
+
+    def test_normalized_saved_answer_must_match_sealed_grade_identity(self):
+        import json,subprocess
+        from types import SimpleNamespace
+        from ai_scientist.storage import fingerprint
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',tmp],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            root=repo/'results/pipelines/previous';pilot=repo/'results/optimizer-pilots/parent'
+            write_json(pilot/'config.json',dict(plan={}))
+            write_json(root/'config.json',dict(protocol='same'))
+            guide=root/'papers/p/rubric/grading.json';write_json(guide,dict(questions=[dict(id='Q')]))
+            answer=dict(question_id='Q',answerable=True,final_answer=7,worked_solution='work',unit='',limitation='')
+            native=repo/'results/normalized/jobs/job.json'
+            write_json(native,dict(status='success',answer_markdown=json.dumps({'answers':[answer]})))
+            write_json(root/'calls/normalize.json',dict(role='normalize',status='success',run_id='normalized',job_id='job'))
+            unit=root/'units'/fingerprint(['invented','Q'])[:24]/'result.json'
+            write_json(unit,dict(identity=fingerprint(['invented','Q',answer,{'judge':'same'},'same'])))
+            grades=root/'grades-private.json';write_json(grades,[dict(model='invented',qid='Q',status='grade_failed')])
+            write_json(root/'completion.json',dict(pins={str(p.relative_to(repo)):file_hash(p) for p in [unit,grades]}))
+            with patch.object(queue,'_load',return_value=SimpleNamespace(install=lambda *a:{'judge':'same'})):
+                saved=queue.saved_grade_candidates(repo,root,pilot)
+                self.assertEqual(len(saved),1);self.assertEqual(saved[0]['answer_sha256'],fingerprint(answer))
+                write_json(native,dict(status='success',answer_markdown=json.dumps({'answers':[{**answer,'final_answer':8}]})))
+                with self.assertRaises(PipelineError):queue.saved_grade_candidates(repo,root,pilot)
