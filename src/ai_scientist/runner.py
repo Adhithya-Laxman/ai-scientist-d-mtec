@@ -521,6 +521,10 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                         if response.is_success:
                             try:
                                 record.update(_answer(response.json()))
+                                # A terminal stream can still omit its final answer; preserve it and use remaining attempts.
+                                retry = (record['error_category'] == 'incomplete_answer'
+                                         and record['finish_reason'] == 'stop'
+                                         and not record['answer_markdown'].strip())
                             except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                                 record.update(status="error", error_category="invalid_response")
                         else:

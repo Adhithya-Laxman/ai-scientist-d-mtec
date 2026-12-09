@@ -9,7 +9,7 @@ from . import pipeline_prompts as prompts
 from .documents import PreparedPaper
 from .results import RunStore
 from .runner import run_prepared
-from .storage import file_hash, fingerprint, require_private, write_json
+from .storage import file_hash, fingerprint, require_private, read_json, write_json
 
 
 def _map(value, ids, count):
@@ -38,11 +38,41 @@ def _map(value, ids, count):
     return value
 
 
-async def recover_batches(pipeline, source, paper_dir, prepared, question, guide, baseline):
+def needs_batches(repo, record):
+    if record['status'] == 'incomplete' or record['error_category'] == 'context_limit':
+        return True
+    if record['error_category'] != 'transport_error' or not record.get('attempt_count'):
+        return False
+    path = repo / 'results' / record['run_id'] / 'attempts' / record['job_id'] / (str(record['attempt_count']) + '.metadata.json')
+    require_private(repo, [path])
+    if not path.exists():
+        return False
+    attempt = read_json(path)
+    trace = attempt.get('transport_trace', {})
+    # A partial streamed reply can hit a duration cutoff without a context-limit response.
+    return (attempt.get('transport_error') == 'RemoteProtocolError'
+            and trace.get('stream_received') is True and trace.get('bytes', 0) > 0)
+
+
+def batch_answer(record, qid):
+    """Validate one durable batch independently of unfinished or failed siblings."""
+    from .pipeline import _answers, _strict_json
+    if record['status'] != 'success':
+        return None, record.get('error_category') or record['status']
+    try:
+        answers = _answers(_strict_json(record['answer_markdown']), {qid})
+        if set(answers) != {qid}:
+            raise PipelineError('Batch omitted its question.')
+        return answers[qid], None
+    except (ValueError, PipelineError, TypeError, KeyError):
+        return None, 'invalid_batch_answer'
+
+
+async def recover_batches(pipeline, source, paper_dir, prepared, question, guide, baseline, *, on_answer_ready=None):
     from .pipeline import _answers, _checkpoint, _strategy, _strict_json
 
     original = list(pipeline.records(baseline))
-    needed = {r["model_key"] for r in original if r["status"] == "incomplete" or r["error_category"] == "context_limit"}
+    needed = {r["model_key"] for r in original if needs_batches(pipeline.repo, r)}
     if not needed:
         return baseline
     path = paper_dir / "question_map.json"
@@ -103,6 +133,9 @@ async def recover_batches(pipeline, source, paper_dir, prepared, question, guide
             child_state = pipeline.state(part, child)
             if mode == "text-fallback":
                 child_state["adaptations"].append("single_question_context_limit_text_fallback")
+            if on_answer_ready is not None:
+                answer, error = batch_answer(child, unit["id"])
+                on_answer_ready(model, unit["id"], answer, error)
             return model, unit, child, child_state, parts
 
     # Interleave models by question; preserve guide order when assembling provenance.

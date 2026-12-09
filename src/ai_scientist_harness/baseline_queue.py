@@ -226,7 +226,7 @@ async def run_paper(repo, root, task, plan, execution):
     mapping=_checkpoint(repo,mapping_path) if mapping_path.exists() else None
     source=repo/prepared['documents']['questions']['source']
     grade_cell=frozen_baseline_grader(pipeline,pilot,paper,prepared,plan['protocol'])
-    normalized=[];model_tasks={};solving_complete=False;planned=None
+    normalized=[];model_tasks={};cell_tasks={};solving_complete=False;planned=None
     targets={tuple(k) for k in task['target_units']} if 'target_units' in task else None
     semaphore=asyncio.Semaphore(17)
     async def save_cell(model,qid,answer,error):
@@ -239,6 +239,12 @@ async def run_paper(repo, root, task, plan, execution):
                      planned_grades=planned,processed_cells=len(rows),
                      planned_cells=len(task['target_units']) if targets is not None else len(plan['models'])*len(ids),
                      counts=dict(Counter(r['status'] for r in rows)))
+    def answer_ready(model,qid,answer,error):
+        key=model,qid
+        if targets is not None and key not in targets:return
+        if key not in cell_tasks:
+            normalized.append((model,{qid:answer} if answer is not None else {},error))
+            cell_tasks[key]=asyncio.create_task(save_cell(model,qid,answer,error))
     async def process_record(record):
         model=record['model_key'];answers={};error=None
         if record['status']!='success' or not record['answer_markdown'].strip():
@@ -252,9 +258,9 @@ async def run_paper(repo, root, task, plan, execution):
                     packet=PreparedPaper(fingerprint(text),'markdown',text,(),fingerprint(text))
                     answers=await pipeline.call(source,packet,pipeline.judge,'normalize',NORMALIZE,lambda v:_answers(v,ids))
             except PipelineError as failure:error=type(failure).__name__
-        normalized.append((model,answers,error))
+        normalized.append((model,{q:a for q,a in answers.items() if (model,q) not in cell_tasks},error))
         settled=await asyncio.gather(*(save_cell(model,q,answers.get(q),error) for q in sorted(ids)
-            if targets is None or (model,q) in targets),return_exceptions=True)
+            if (targets is None or (model,q) in targets) and (model,q) not in cell_tasks),return_exceptions=True)
         for result in settled:
             if isinstance(result,BaseException):raise result
     def ready(record):
@@ -278,13 +284,13 @@ async def run_paper(repo, root, task, plan, execution):
             records=[{'model_key':m} for m in plan['models']]
         else:
             baseline=(available_baseline(repo,repo/task['saved_baseline']) if task.get('saved_baseline') else
-                await pipeline.baseline(source,paper,prepared,on_model_ready=ready))
+                await pipeline.baseline(source,paper,prepared,on_model_ready=ready,on_answer_ready=answer_ready))
             if task.get('saved_baseline'):_checkpoint(repo,paper/'baseline.json',baseline)
             records=[r for r in pipeline.records(baseline) if r['model_key'] in plan['models']]
             for record in records:ready(record)
         solving_complete=True
     finally:
-        pending=asyncio.gather(*(t for _,t in model_tasks.values()),return_exceptions=True)
+        pending=asyncio.gather(*(t for _,t in model_tasks.values()),*cell_tasks.values(),return_exceptions=True)
         try:settled=await asyncio.shield(pending)
         except asyncio.CancelledError:
             await pending
@@ -345,3 +351,40 @@ async def run_queue(repo, root, execution):
             publish('blocked',reason='Paper14 requires a verified question-only source; ready-paper pass finished.')
         except BaseException as error:
             publish('failed',error_category=type(error).__name__);raise
+
+
+async def grade_live_batches(pipeline, grade_cell, sources, owner, publish, *, poll_seconds=2):
+    """Consume immutable native batch saves without waiting for sibling solvers."""
+    from ai_scientist.batching import batch_answer
+    tasks={};rows={};repo=pipeline.repo
+    if len({(s['model'],s['qid']) for s in sources})!=len(sources):
+        raise PipelineError('Duplicate batch grading target.')
+    async def grade(source,record,path):
+        key=source['model'],source['qid'];answer,error=batch_answer(record,key[1])
+        row=(dict(paper=source['paper'],model=key[0],qid=key[1],condition='none',
+                  status='solver_failed',error_category=error) if error else await grade_cell(*key,answer))
+        rows[key]=row
+        write_json(pipeline.directory/'grades-private.json',list(rows.values()))
+        publish(len(sources),list(rows.values()))
+    while True:
+        for source in sources:
+            key=source['model'],source['qid']
+            if key in tasks:continue
+            directory=repo/'results'/source['run_id']
+            paths=list((directory/'jobs').glob('*.json'))
+            if not paths:continue
+            if len(paths)!=1:raise PipelineError('Unexpected batch native job count.')
+            path=paths[0]
+            checkpoint=dict(run_id=source['run_id'],records={path.name:file_hash(path)},states={})
+            record=next(pipeline.records(checkpoint))
+            if record['model_key']!=key[0] or record['strategy']!='question-batched-baseline-v1':
+                raise PipelineError('Batch native identity changed.')
+            tasks[key]=asyncio.create_task(grade(source,record,path))
+        for task in tasks.values():
+            if task.done() and task.exception() is not None:raise task.exception()
+        if len(tasks)==len(sources):break
+        if not alive(owner):
+            raise PipelineError('Batch owner exited before all targeted saves; saved grades retained.')
+        await asyncio.sleep(poll_seconds)
+    await asyncio.gather(*tasks.values())
+    return list(rows.values())

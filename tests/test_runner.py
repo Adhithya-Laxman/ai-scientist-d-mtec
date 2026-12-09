@@ -244,6 +244,25 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests, [])
         self.assertFalse((self.repo / "results" / "blocked").exists())
 
+    async def test_reasoning_only_stop_retries_without_promoting_reasoning(self):
+        calls = []
+        async def sleep(seconds):
+            pass
+        def handler(request):
+            calls.append(json.loads(request.content))
+            message = ({'content': '', 'reasoning_content': 'Invented private reasoning'}
+                       if len(calls) == 1 else {'content': '4'})
+            return httpx.Response(200, json={'choices': [{'message': message, 'finish_reason': 'stop'}]})
+        directory = await self.run([self.source], ['qwen3-8b'], repo=self.repo,
+            run_id='reasoning-only', api_key='fake', transport=httpx.MockTransport(handler),
+            options=RunOptions(max_attempts=2), sleep=sleep)
+        with (directory / 'responses.csv').open(newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(rows[0]['answer_markdown'], '4')
+        self.assertEqual(rows[0]['status'], 'success')
+        self.assertEqual(calls[0], calls[1])
+
     async def test_explicit_provider_refusal_is_incomplete_even_with_text(self):
         transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "Synthetic refusal text.", "refusal": "synthetic policy refusal"}, "finish_reason": "stop"}]}))
         directory = await self.run([self.source], ["qwen3-8b"], repo=self.repo, run_id="refusal", api_key="fake", transport=transport)
@@ -251,6 +270,27 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             row = next(csv.DictReader(stream))
         self.assertEqual(row["status"], "incomplete")
         self.assertEqual(row["error_category"], "refused")
+
+    async def test_empty_final_retries_are_bounded_and_refusals_do_not_retry(self):
+        for refusal, expected_calls in [(False, 2), (True, 1)]:
+            calls = []
+            async def sleep(seconds):
+                pass
+            def handler(request):
+                calls.append(1)
+                message = {'content': '', 'reasoning_content': 'Invented reasoning'}
+                if refusal:
+                    message['refusal'] = 'Invented explicit refusal'
+                return httpx.Response(200, json={'choices': [{'message': message, 'finish_reason': 'stop'}]})
+            directory = await self.run([self.source], ['qwen3-8b'], repo=self.repo,
+                run_id='empty-final-' + str(refusal), api_key='fake',
+                transport=httpx.MockTransport(handler), options=RunOptions(max_attempts=2), sleep=sleep)
+            with (directory / 'responses.csv').open(newline='') as stream:
+                row = next(csv.DictReader(stream))
+            self.assertEqual(len(calls), expected_calls)
+            self.assertEqual(row['status'], 'incomplete')
+            self.assertEqual(row['answer_markdown'], '')
+            self.assertEqual(row['error_category'], 'refused' if refusal else 'incomplete_answer')
 
 
 if __name__ == "__main__":

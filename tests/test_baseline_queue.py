@@ -189,3 +189,29 @@ class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(saved),1);self.assertEqual(saved[0]['answer_sha256'],fingerprint(answer))
                 write_json(native,dict(status='success',answer_markdown=json.dumps({'answers':[{**answer,'final_answer':8}]})))
                 with self.assertRaises(PipelineError):queue.saved_grade_candidates(repo,root,pilot)
+
+    async def test_live_batches_grade_before_sibling_save_without_solver_calls(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            repo=Path(tmp);directory=repo/'results/grading';sources=[
+                dict(model='invented',qid='Q1',paper=11,run_id='native-one'),
+                dict(model='invented',qid='Q2',paper=11,run_id='native-two')]
+            for name in ['native-one','native-two']:(repo/'results'/name/'jobs').mkdir(parents=True)
+            first=repo/'results/native-one/jobs/first.json';second=repo/'results/native-two/jobs/second.json'
+            write_json(first,dict(model_key='invented',strategy='question-batched-baseline-v1',status='success',
+                answer_markdown='{"answers":[{"question_id":"Q1","answerable":true,"final_answer":"A","worked_solution":"Synthetic"}]}'))
+            def records(checkpoint):
+                yield read_json(repo/'results'/checkpoint['run_id']/'jobs'/next(iter(checkpoint['records'])))
+            pipeline=SimpleNamespace(repo=repo,directory=directory,records=records)
+            seen=[]
+            async def grade(model,qid,answer):
+                seen.append(qid)
+                self.assertFalse(second.exists())
+                write_json(second,dict(model_key=model,strategy='question-batched-baseline-v1',
+                    status='error',error_category='transport_error'))
+                return dict(model=model,qid=qid,status='validated')
+            with patch.object(queue,'alive',return_value=True):
+                rows=await asyncio.wait_for(queue.grade_live_batches(pipeline,grade,sources,{},lambda total,rows:None,poll_seconds=0),2)
+            self.assertEqual(seen,['Q1'])
+            self.assertEqual({r['status'] for r in rows},{'validated','solver_failed'})
+            self.assertEqual(len(rows),2)

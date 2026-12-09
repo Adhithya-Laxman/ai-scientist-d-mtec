@@ -179,9 +179,17 @@ class Pipeline:
                 "paper": paper.fingerprint, "model": model, "prompt": request_prompt})[:64]
             output = self.repo / "results" / run_id
             async with self._call_locks.setdefault(run_id, asyncio.Lock()):
-                await run_prepared([(source, paper)], [model], repo=self.repo, run_id=run_id,
-                    resume=output.exists(), execution=self.execution, deployment_limits=self.limits,
-                    input_counter=self.counter, strategy=strategy)
+                while True:
+                    try:
+                        await run_prepared([(source, paper)], [model], repo=self.repo, run_id=run_id,
+                            resume=output.exists(), execution=self.execution, deployment_limits=self.limits,
+                            input_counter=self.counter, strategy=strategy)
+                        break
+                    except PipelineError as error:
+                        if str(error) != "This run is already running in another process.":
+                            raise
+                        # Wait for the exact native cache owner; never replay its in-flight start.
+                        await asyncio.sleep(1)
                 record = read_json(next((output / "jobs").glob("*.json")))
             call_path = self.directory / "calls" / (run_id + ".json")
             require_private(self.repo, [call_path])
@@ -325,7 +333,7 @@ class Pipeline:
             docs[role] = document
         return docs
 
-    async def baseline(self, source, paper_dir, prepared, *, on_model_ready=None):
+    async def baseline(self, source, paper_dir, prepared, *, on_model_ready=None, on_answer_ready=None):
         checkpoint = paper_dir / "baseline.json"
         if checkpoint.exists():
             value = _checkpoint(self.repo, checkpoint)
@@ -344,9 +352,10 @@ class Pipeline:
             [{"id": q["id"], "type": q["type"]} for q in guide["questions"]])
         run_id = "pipe-" + fingerprint([self.directory.name, paper_dir.name, "baseline"])[:64]
         output = self.repo / "results" / run_id
+        from .batching import needs_batches
         notified=set()
         def ready(record):
-            if record['status']=='incomplete' or record.get('error_category')=='context_limit':return
+            if needs_batches(self.repo, record):return
             notified.add(record['model_key'])
             if on_model_ready is not None:on_model_ready(record)
         await run_prepared([(source, question)], self.models, repo=self.repo, run_id=run_id,
@@ -356,7 +365,7 @@ class Pipeline:
         states = {path.name: file_hash(path) for path in sorted((output / "states").glob("*.json"))}
         from .batching import recover_batches
         value = await recover_batches(self, source, paper_dir, prepared, question, guide,
-                                      {"run_id": run_id, "records": records, "states": states})
+                                      {"run_id": run_id, "records": records, "states": states}, on_answer_ready=on_answer_ready)
         value=_checkpoint(self.repo, checkpoint, value)
         if on_model_ready is not None:
             for record in self.records(value):

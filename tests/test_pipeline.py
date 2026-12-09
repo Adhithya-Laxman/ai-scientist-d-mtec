@@ -825,6 +825,106 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.run_pipeline(resume=True)
         self.assertEqual(len(self.calls), calls)
 
+    async def test_batch_answer_ready_before_other_batch_finishes(self):
+        from ai_scientist import batching
+        original_recovery = batching.recover_batches
+        original_runner = batching.run_prepared
+        ready = asyncio.Event()
+        observed = []
+        async def streaming(*args, **kwargs):
+            def answer_ready(model, qid, answer, error):
+                observed.append((model, qid, error))
+                if qid == 'Q1':
+                    self.assertIsNotNone(answer)
+                    ready.set()
+            kwargs['on_answer_ready'] = answer_ready
+            return await original_recovery(*args, **kwargs)
+        async def runner(*args, **kwargs):
+            result = await original_runner(*args, **kwargs)
+            if '[BATCH:Q2]' in str(kwargs.get('strategy')):
+                await asyncio.wait_for(ready.wait(), 2)
+            return result
+        from itertools import count
+        clock = count(step=60)
+        execution = Execution
+        with patch.object(batching, 'recover_batches', side_effect=streaming), patch.object(
+                batching, 'run_prepared', side_effect=runner), patch(
+                'test_pipeline.Execution', side_effect=lambda *a, **kw: execution(*a, **kw, clock=lambda: next(clock))):
+            await self.test_truncated_whole_paper_recovers_in_question_batches_and_reports_the_profile()
+        self.assertEqual({q for _, q, error in observed if error is None}, {'Q1', 'Q2'})
+
+    async def test_grader_waits_for_exact_native_owner_then_reuses_cache(self):
+        from ai_scientist import PipelineError
+        from types import SimpleNamespace
+        from ai_scientist.pipeline import Pipeline
+        from ai_scientist.storage import write_json
+        pipeline=object.__new__(Pipeline)
+        pipeline.repo=self.repo;pipeline.directory=self.repo/'results/invented-grader'
+        pipeline.schema_attempts=1;pipeline._call_locks={};pipeline.execution=None
+        pipeline.limits={};pipeline.counter=None
+        attempts=[]
+        async def native(*args,**kwargs):
+            attempts.append(kwargs['run_id'])
+            if len(attempts)==1:
+                raise PipelineError('This run is already running in another process.')
+            write_json(self.repo/'results'/kwargs['run_id']/'jobs/saved.json',
+                       dict(status='success',answer_markdown='{"ok":true}',model_key='invented',job_id='saved',
+                            prompt_tokens=1,completion_tokens=1,elapsed_seconds=1))
+        with patch('ai_scientist.pipeline.run_prepared',side_effect=native), patch(
+                'ai_scientist.pipeline.asyncio.sleep',new=__import__('unittest.mock',fromlist=['AsyncMock']).AsyncMock()):
+            value=await pipeline.call(Path('invented'),SimpleNamespace(fingerprint='invented'),
+                                      'invented','judge','Synthetic only')
+        self.assertEqual(value,{'ok':True})
+        self.assertEqual(len(set(attempts)),1)
+
+    def test_valid_batch_answer_survives_failed_sibling(self):
+        from ai_scientist.batching import batch_answer
+        record = dict(status='success', answer_markdown=json.dumps({'answers': [
+            {'question_id':'Q1','answerable':True,'final_answer':'A','worked_solution':'Synthetic'}]}))
+        answer, error = batch_answer(record, 'Q1')
+        self.assertIsNone(error)
+        self.assertEqual(answer['final_answer'], 'A')
+        self.assertEqual(batch_answer(dict(status='error', error_category='transport_error'), 'Q2'),
+                         (None, 'transport_error'))
+
+    def test_connection_failures_and_empty_streams_do_not_trigger_batching(self):
+        from ai_scientist.batching import needs_batches
+        from ai_scientist.storage import write_json
+        record = dict(run_id='invented-run', job_id='invented-job', attempt_count=1,
+                      status='error', error_category='transport_error')
+        path = self.repo/'results/invented-run/attempts/invented-job/1.metadata.json'
+        for error, trace in [('ConnectTimeout', dict(stream_received=False, bytes=0)),
+                             ('ReadTimeout', dict(stream_received=True, bytes=12)),
+                             ('RemoteProtocolError', dict(stream_received=True, bytes=0)),
+                             ('RemoteProtocolError', dict(stream_received=False, bytes=12))]:
+            write_json(path, dict(transport_error=error, transport_trace=trace))
+            self.assertFalse(needs_batches(self.repo, record))
+        write_json(path, dict(transport_error='RemoteProtocolError',
+                             transport_trace=dict(stream_received=True, bytes=12)))
+        self.assertTrue(needs_batches(self.repo, record))
+        self.assertFalse(needs_batches(self.repo, dict(record, status='success', error_category='')))
+
+    async def test_broken_whole_paper_stream_recovers_in_question_batches(self):
+        original = self.handler
+        def broken(request):
+            if request.method == 'POST':
+                payload = json.loads(request.content)
+                content = payload['messages'][0]['content']
+                text = content if isinstance(content, str) else next(p['text'] for p in content if p['type'] == 'text')
+                if ('[TASK:baseline]' in text and '[BATCH:' not in text
+                        and payload['model'].endswith('/Qwen3-8B')):
+                    error = httpx.RemoteProtocolError('Incomplete streamed completion', request=request)
+                    error.wire_response_body = b'data: {"choices":[]}\n\n'
+                    error.transport_trace = dict(stream_received=True, chunks=1, bytes=len(error.wire_response_body))
+                    raise error
+            return original(request)
+        self.handler = broken
+        from itertools import count
+        clock = count(step=60)
+        execution = Execution
+        with patch("test_pipeline.Execution", side_effect=lambda *a, **kw: execution(*a, **kw, clock=lambda: next(clock))):
+            await self.test_truncated_whole_paper_recovers_in_question_batches_and_reports_the_profile()
+
     async def test_context_limit_batches_preserve_shared_instructions_and_relevant_images(self):
         source = self.repo / "data/organized/questions/Invented Course/paper.pdf"
         pdf = canvas.Canvas(str(source))
