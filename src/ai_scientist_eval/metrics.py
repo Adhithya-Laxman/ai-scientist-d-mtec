@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 import random
 import statistics as st
 
-from .schema import FAILURE_REASONS, SPLITS, STAGES
+from .schema import FAILURE_REASONS, SPLITS, STAGES, USAGE_FIELDS
 
 
 class EvaluationError(ValueError):
@@ -22,6 +22,14 @@ def _one_policy(attempts):
     if len(ids) != 1:
         raise EvaluationError(f"expected one policy, got {sorted(ids)}")
     return ids.pop()
+
+
+def _unique(attempts, side):
+    """Two attempts with the same (model, question, seed) would be counted twice."""
+    counts = Counter(a.key() for a in attempts)
+    dupes = sorted((k for k, n in counts.items() if n > 1), key=str)
+    if dupes:
+        raise EvaluationError(f"{side} has {len(dupes)} duplicate (model, question, seed) keys, e.g. {dupes[0]}")
 
 
 def balanced_mean(rows):
@@ -60,22 +68,47 @@ def quality(attempts):
 
 
 def cost(attempts):
-    stages = {s: {"requests": 0, "input_tokens": 0, "output_tokens": 0, "seconds": 0.0} for s in STAGES}
+    """Sums of the usage that was recorded. Unknown (None) values are counted, never
+    added as 0. A total is None when nothing of that kind was recorded; a per-answer
+    figure is given only when the value is known for every usage record."""
+    def empty():
+        return {"records": 0, **{k: 0 for k in USAGE_FIELDS}, "unknown": {k: 0 for k in USAGE_FIELDS}}
+    stages = {s: empty() for s in STAGES}
     for a in attempts:
         for u in a.usage:
             s = stages[u.stage]
-            s["requests"] += u.requests
-            s["input_tokens"] += u.input_tokens
-            s["output_tokens"] += u.output_tokens
-            s["seconds"] += u.seconds
-    total = {k: sum(s[k] for s in stages.values()) for k in ("requests", "input_tokens", "output_tokens", "seconds")}
+            s["records"] += 1
+            for k in USAGE_FIELDS:
+                value = getattr(u, k)
+                if value is None:
+                    s["unknown"][k] += 1
+                else:
+                    s[k] += value
+
+    def finish(s):
+        out = dict(s)
+        for k in USAGE_FIELDS:
+            if s["records"] == 0 or s["unknown"][k] == s["records"]:
+                out[k] = None  # nothing recorded: unknown, not 0
+        return out
+
+    total = empty()
+    for s in stages.values():
+        total["records"] += s["records"]
+        for k in USAGE_FIELDS:
+            total[k] += s[k]
+            total["unknown"][k] += s["unknown"][k]
+    total = finish(total)
     graded = sum(a.graded for a in attempts)
-    per_graded = {k: _round(v / graded, 1) for k, v in total.items()} if graded else None
+    per_graded = None
+    if graded and total["records"]:
+        per_graded = {k: (_round(total[k] / graded, 1) if total[k] is not None and not total["unknown"][k] else None)
+                      for k in USAGE_FIELDS}
     return {
-        "by_stage": {k: v for k, v in stages.items() if v["requests"]},
+        "by_stage": {k: finish(v) for k, v in stages.items() if v["records"]},
         "total": total,
         "per_graded_answer": per_graded,
-        "one_time_prep": stages["prep"],
+        "one_time_prep": finish(stages["prep"]),
     }
 
 
@@ -121,6 +154,8 @@ def compare(candidate, reference, *, n_boot=5000, seed=0, resample="model", tie=
     if splits:
         candidate = [a for a in candidate if a.split in splits]
         reference = [a for a in reference if a.split in splits]
+    _unique(candidate, "candidate")
+    _unique(reference, "reference")
     pairs = matched_pairs(candidate, reference)
     out = {
         "candidate": _one_policy(candidate), "reference": _one_policy(reference),
@@ -182,6 +217,7 @@ def leak_check(search_case_ids, attempts):
 
 
 def evaluate(attempts, reference=None, *, threshold=0.5, n_boot=5000, seed=0, resample="model"):
+    _unique(attempts, "attempts")
     out = {
         "policy_id": _one_policy(attempts),
         "coverage": coverage(attempts),

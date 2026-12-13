@@ -41,13 +41,17 @@ class Policy:
         return {"policy_id": self.policy_id, **asdict(self), "prompt_ids": list(self.prompt_ids), "tools": list(self.tools)}
 
 
+USAGE_FIELDS = ("requests", "input_tokens", "output_tokens", "seconds")
+
+
 @dataclass
 class StageUsage:
+    """Usage of one stage. None means the run did not record that number (unknown), not 0."""
     stage: str
-    requests: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
-    seconds: float = 0.0
+    requests: int = None
+    input_tokens: int = None
+    output_tokens: int = None
+    seconds: float = None
 
 
 @dataclass
@@ -113,6 +117,10 @@ class Attempt:
         for u in self.usage:
             if u.stage not in STAGES:
                 problems.append(f"usage stage {u.stage!r} not in {STAGES}")
+            for name in USAGE_FIELDS:
+                value = getattr(u, name)
+                if value is not None and value < 0:
+                    problems.append(f"usage {u.stage}.{name} is negative")
         if self.review.ran and self.review.changed_answer and self.graded and self.review.score_before_review is None:
             problems.append("a review that changed a graded answer needs score_before_review")
         if problems:

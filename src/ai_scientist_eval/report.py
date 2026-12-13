@@ -35,6 +35,18 @@ def _score(x):
     return "–" if x is None else f"{100 * x:.1f}"
 
 
+def _hours(seconds):
+    return f"{seconds / 3600:,.1f}"
+
+
+def _usage(total, key, fmt):
+    """A cost cell: 'unknown' when nothing was recorded, and a note when only part was."""
+    if total[key] is None:
+        return "unknown"
+    missing = total["unknown"][key]
+    return fmt(total[key]) + (f" <span class=muted>({missing} of {total['records']} unknown)</span>" if missing else "")
+
+
 def _split_by(attempts, key):
     out = defaultdict(list)
     for a in attempts:
@@ -123,9 +135,10 @@ def build(reference, runs, provenance=None, title="Harness evaluation"):
         per_model = [(k, v["mean_delta"], None, f'{v["pairs"]} pairs') for k, v in c["by_model"].items()]
         sections.append(f"<details><summary>Per model ({len(per_model)})</summary>{forest(sorted(per_model, key=lambda r: r[1]))}</details>")
     cost_table = "".join(
-        f"<tr><td>{_e(p)}</td><td>{_int(k['total']['requests']) if k['total']['requests'] else '–'}</td><td>{k['total']['input_tokens']:,}</td><td>{k['total']['output_tokens']:,}</td>"
-        f"<td>{k['total']['seconds'] / 3600:,.1f}</td><td>{_int((k['per_graded_answer'] or {}).get('input_tokens'))}</td></tr>"
-        if k['total']['input_tokens'] else f"<tr><td>{_e(p)}</td><td colspan=5 class=muted>usage not recorded</td></tr>"
+        f"<tr><td>{_e(p)}</td><td>{_usage(k['total'], 'requests', _int)}</td><td>{_usage(k['total'], 'input_tokens', _int)}</td>"
+        f"<td>{_usage(k['total'], 'output_tokens', _int)}</td><td>{_usage(k['total'], 'seconds', _hours)}</td>"
+        f"<td>{_int((k['per_graded_answer'] or {}).get('input_tokens')) if (k['per_graded_answer'] or {}).get('input_tokens') is not None else 'unknown'}</td></tr>"
+        if k['total']['records'] else f"<tr><td>{_e(p)}</td><td colspan=5 class=muted>usage not recorded</td></tr>"
         for p, k in cost_rows)
     review_table = "".join(
         f"<tr><td>{_e(p)}</td><td>{r['ran']}</td><td>{r['changed']}</td><td>{r['wrong_to_right']}</td><td>{r['right_to_wrong']}</td></tr>"
@@ -151,7 +164,7 @@ Green: interval above 0. Grey: interval includes 0.</p>
 <p class=muted>{" · ".join(f"{_e(r[0])}: better on {w} pairs, worse on {l}" for r, (w, l) in zip(headline, wl))}</p>
 <h2>Coverage: graded answers and why the rest failed</h2>{coverage_bars(cov_rows)}
 {''.join(sections)}
-<h2>Cost</h2><p class=muted>Model-hours add up each model's own time; models run at the same time, so this is not wall-clock time.</p><table><tr><th>Version</th><th>Requests</th><th>Input tokens</th><th>Output tokens</th><th>Model-hours</th><th>Input tokens per graded answer</th></tr>{cost_table}</table>
+<h2>Cost</h2><p class=muted>Model-hours add up each model's own time; models run at the same time, so this is not wall-clock time. 'unknown' means the run did not record that number; it is not counted as 0.</p><table><tr><th>Version</th><th>Requests</th><th>Input tokens</th><th>Output tokens</th><th>Model-hours</th><th>Input tokens per graded answer</th></tr>{cost_table}</table>
 {f'<h2>Review pass</h2><table><tr><th>Version</th><th>Ran</th><th>Changed</th><th>Wrong→right</th><th>Right→wrong</th></tr>{review_table}</table>' if review_table else ''}
 {f'<h2>Score by split (overfitting check)</h2><table><tr><th>Version</th><th>Search</th><th>Validation</th><th>Test</th><th>Search − test</th></tr>{split_table}</table>' if any(s['search']['n_graded'] for _, s in split_rows) else ''}
 {prov}
