@@ -4,7 +4,7 @@ Evaluator for the hybrid harness. It takes the results (attempts) of one harness
 - **Quality:** score per question (0–1), balanced so each task family and each model counts equally.
 - **Comparison:** candidate minus reference on matched pairs only (same model, question and seed, graded in both). Includes a 95% bootstrap interval (resampling models) and wins/losses/ties, per family and per model.
 - **Coverage:** graded / total, and how many failed for each reason.
-- **Cost:** requests, tokens and seconds per stage (prep, draft, check, review, retry).
+- **Cost:** requests, tokens and seconds per stage (prep, draft, check, review, retry). A number the run did not record is kept as unknown and counted as such, never added as 0.
 - **Review effect:** answers the review turned wrong→right and right→wrong.
 - **Overfitting:** score on the search split vs validation vs test.
 - **Leak check:** validation/test questions that the optimizer saw (must be none).
@@ -32,6 +32,7 @@ Only the Python standard library is needed. Outputs go under `results/`, which i
 - Compare only matched pairs. Graded zeros count.
 - Ungraded answers are left out of scores but counted in coverage.
 - A file holds one policy. Mixing policies is refused.
+- Two attempts with the same model, question and seed in one file are refused, so nothing is counted twice.
 - Answer text is never stored, only a path to the private answer file.
 
 ## Real results (read-only)
@@ -40,7 +41,10 @@ python3 -m ai_scientist_eval.from_results results results/eval/real-data
 python3 -m ai_scientist_eval evaluate results/eval/real-data/c3-branch.jsonl --reference results/eval/real-data/baseline.jsonl
 python3 -m ai_scientist_eval.report results/eval/report.html results/eval/real-data/baseline.jsonl results/eval/real-data/c3-branch.jsonl --provenance results/eval/real-data/provenance.json
 ```
-- It reads the finished `final-c3-calc-web-rag-r1-paper*` matrix runs and their frozen baselines, and writes per-question attempts plus `provenance.json`. Provenance holds the code hash, the baseline run and whether the rubric fingerprints match.
+- It reads the finished `final-c3-calc-web-rag-r1-paper*` matrix runs and their frozen baselines, and writes per-question attempts plus `provenance.json`. Provenance holds the code hash, the baseline run, each case run and whether the rubric fingerprints match.
+- Each combination in a matrix is read from its own case run. With one combination the output is `c3-branch.jsonl`; with several, each gets its own policy id and file (`c3-branch:calc` → `c3-branch__calc.jsonl`). The baseline is written once per model and question.
+- A matrix must hold one paper and one baseline run; anything else is refused.
+- `matrix.csv` records no request count, so requests are unknown. Blank token counts stay unknown too.
 - Only numbers are read. Answer and grader text are not.
 - A model that was not graded on a paper becomes failed attempts for every question of that paper. That is how the final run was graded.
 
