@@ -74,7 +74,10 @@ VARIANTS = {variant.name: variant for variant in (
 
 
 def strip_reasoning(text):
-    return re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+    text = text or ""
+    for start, end in [("<think>", "</think>"), ("<|inner_prefix|>", "<|inner_suffix|>")]:
+        text = re.sub(re.escape(start) + r".*?(?:" + re.escape(end) + r"|$)", "", text, flags=re.DOTALL)
+    return text.strip()
 
 
 class _UnitState(TypedDict, total=False):

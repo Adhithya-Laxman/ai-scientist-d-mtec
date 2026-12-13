@@ -219,7 +219,7 @@ class Execution:
             try:
                 response = await self.post(token_request, lambda: None, "tokenize")
                 entry.update(status_code=response.status_code, body=response.text)
-                entry["retry"] = response.status_code in {408, 425, 429, 500, 502, 503, 504}
+                entry["retry"] = response.status_code in {408, 425, 429, 499, 500, 502, 503, 504}
             except httpx.RequestError:
                 entry.update(retry=True, transport_error=True)
             saved["attempts"].append(entry)
@@ -230,10 +230,12 @@ class Execution:
             last = saved["attempts"][-1]
         if last["status_code"] != 200:
             unavailable = _tokenizer_unavailable(model, last)
-            if self.options.provider_budget_fallback and unavailable and fallback_context:
-                self._tokenizer_capabilities[model.MODEL.model_id] = proof or {
-                    'path': str(target.relative_to(repo)), 'sha256': file_hash(target),
-                    'base_url': BASE_URL, 'model_id': model.MODEL.model_id}
+            transient = last.get('transport_error') or last['status_code'] in {408, 425, 429, 499, 500, 502, 503, 504}
+            if self.options.provider_budget_fallback and (unavailable or transient) and fallback_context:
+                if unavailable:
+                    self._tokenizer_capabilities[model.MODEL.model_id] = proof or {
+                        'path': str(target.relative_to(repo)), 'sha256': file_hash(target),
+                        'base_url': BASE_URL, 'model_id': model.MODEL.model_id}
                 from .provider_budget import plan, validate_plan
                 plan_path = target.parent / 'provider_plans' / target.name
                 require_private(repo, [plan_path])
@@ -244,6 +246,8 @@ class Execution:
                     validate_plan(repo, cached, payload)
                     return cached
                 result = await plan(self, model, payload, repo)
+                if transient:
+                    result['adaptations'].append('exhausted_tokenizer_retry_provider_admission')
                 write_json(plan_path, {**result, 'fingerprint': fingerprint(result)})
                 return result
             error = budgets.BudgetError(f"tokenize_http_{last['status_code']}" if last["status_code"] else "tokenize_transport_error")
@@ -288,12 +292,15 @@ def _answer(data):
     usage = data.get("usage") or {}
     refused = bool(message.get("refusal"))
     complete = finish == "stop" and bool(content.strip()) and not refused
-    return {
+    result = {
         "answer_markdown": content, "finish_reason": finish,
         "status": "success" if complete else "incomplete",
         "error_category": "" if complete else "refused" if refused else "incomplete_answer",
         "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
     }
+    if message.get('tool_calls'):
+        result['tool_calls'] = message['tool_calls']
+    return result
 
 
 def _retry_delay(response, attempt):
@@ -513,7 +520,8 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                                     model.MODEL.key, attempt, options.max_attempts)
                     try:
                         response = await execution.post(payload, request_started)
-                        entry.update(status_code=response.status_code, body=response.content, request_id=response.headers.get("x-request-id"))
+                        entry.update(status_code=response.status_code, body=response.content, request_id=response.headers.get("x-request-id"),
+                                     retry_after=response.headers.get('Retry-After'))
                         if 'transport_trace' in response.extensions:
                             entry['transport_trace'] = response.extensions['transport_trace']
                         if 'wire_response_body' in response.extensions:
@@ -533,7 +541,7 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
                                 _, unsupported = _parameter_adaptation(payload, response.text)
                                 if unsupported == 'unsupported_parameter_response_format':
                                     record['error_category'] = 'unsupported_response_format'
-                            retry = response.status_code in {408, 425, 429, 500, 502, 503, 504}
+                            retry = response.status_code in {408, 425, 429, 499, 500, 502, 503, 504}
                             counts = _context_counts(response.text) if response.status_code in {400, 413, 422} else None
                             if counts and counts[1] >= counts[0]:
                                 record["error_category"] = "context_limit"

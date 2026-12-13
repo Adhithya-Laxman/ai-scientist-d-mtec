@@ -22,6 +22,22 @@ def events(*chunks, done=True):
 
 
 class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_stream_cannot_extend_total_request_deadline(self):
+        class Endless(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    await asyncio.sleep(.001)
+                    yield b'data: {"choices":[]}\n\n'
+        class Respond(httpx.AsyncBaseTransport):
+            async def handle_async_request(self,request):
+                return httpx.Response(200,headers={'content-type':'text/event-stream'},stream=Endless())
+        transport=SSEChatTransport(Respond(),total_timeout=.02)
+        async with httpx.AsyncClient(transport=transport,timeout=.02) as client:
+            with self.assertRaises(httpx.ReadTimeout) as caught:
+                await asyncio.wait_for(client.post('https://synthetic.invalid/chat/completions',json={}),.2)
+        self.assertTrue(caught.exception.wire_response_body)
+        self.assertTrue(caught.exception.transport_trace['total_deadline_exceeded'])
+
     def test_partial_stream_keeps_exact_evidence_and_spent_attempt_on_resume(self):
         with tempfile.TemporaryDirectory() as folder:
             repo=Path(folder);subprocess.run(['git','init','--quiet',folder],check=True)

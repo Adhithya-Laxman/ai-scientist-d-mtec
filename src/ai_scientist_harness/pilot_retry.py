@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from ai_scientist import PipelineError
+from ai_scientist.budgets import BudgetError
 from ai_scientist.pipeline import _answers, _checkpoint, _strict_json
 from ai_scientist.progress import progress_log
 from ai_scientist.scoring import _identifier
@@ -249,7 +250,7 @@ async def retry_pilot(repo, parent_id, run_id, execution, *, toolkit=None, input
                     write_json(unit/'validated-grade.json', value)
                     row.update(status='validated', awarded=sum(float(g['awarded_points']) for g in value['grades']),
                         maximum=sum(float(g['max_points']) for g in value['grades']))
-                except PipelineError as error:
+                except (PipelineError, BudgetError) as error:
                     row.update(status='failed', error_category=type(error).__name__)
             write_json(path, dict(identity=identity, row=row, at=datetime.now(timezone.utc).isoformat()))
             outcomes[key] = row; publish('grading')

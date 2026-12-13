@@ -3,6 +3,7 @@
 Only wire delivery changes. Tokenizers and all model generation parameters pass
 through unchanged. A partial stream never becomes a successful completion.
 """
+import asyncio
 import json
 import time
 import httpx
@@ -70,10 +71,12 @@ def completion_from_sse(body):
 
 
 class SSEChatTransport(httpx.AsyncBaseTransport):
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, *, total_timeout=None):
         # Execution owns the global in-flight cap; a second pool cap rejects admitted work.
+        self.total_timeout = total_timeout
         self.inner = transport or httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=None))
         self.descriptor = {'mode':'sse-chat-v1', 'stream':True, 'include_usage':True, 'preserve_raw_stream':True}
+        if total_timeout is not None:self.descriptor['total_timeout_seconds'] = total_timeout
 
     async def handle_async_request(self, request):
         if request.method != 'POST' or not request.url.path.endswith('/chat/completions'):
@@ -94,20 +97,29 @@ class SSEChatTransport(httpx.AsyncBaseTransport):
         trace['stream_received'] = True
         parts = []
         try:
-            async for part in response.aiter_bytes():
-                if part and not parts:
-                    trace['first_chunk_seconds'] = time.monotonic()-began
-                parts.append(part)
+            timeout = self.total_timeout
+            remaining = max(0, timeout - (time.monotonic()-began)) if timeout is not None else None
+            # Read timeouts measure silence; a token stream also needs a total deadline.
+            async with asyncio.timeout(remaining):
+                async for part in response.aiter_bytes():
+                    if part and not parts:
+                        trace['first_chunk_seconds'] = time.monotonic()-began
+                    parts.append(part)
             body = b''.join(parts)
             trace.update(chunks=len(parts), bytes=len(body), received_seconds=time.monotonic()-began)
             try:
                 completion = completion_from_sse(body)
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise httpx.RemoteProtocolError('Invalid or incomplete streamed completion', request=request) from None
-        except httpx.RequestError as error:
-            error.wire_response_body = b''.join(parts)
+        except (httpx.RequestError, TimeoutError) as error:
+            if isinstance(error, TimeoutError):
+                trace['total_deadline_exceeded'] = True
+                error = httpx.ReadTimeout('Stream total request deadline exceeded', request=request)
+            body = b''.join(parts)
+            trace.update(chunks=len(parts), bytes=len(body), received_seconds=time.monotonic()-began)
+            error.wire_response_body = body
             error.transport_trace = trace
-            raise
+            raise error
         finally:
             await response.aclose()
         headers = response.headers.copy()

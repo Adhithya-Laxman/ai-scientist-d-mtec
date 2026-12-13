@@ -2,6 +2,30 @@ import unittest
 from dashboard.pilot_results import paired, course_balanced
 
 class ResultsTests(unittest.TestCase):
+    def test_parallel_pass_completion_order_does_not_override_later_unit_outcomes(self):
+        import tempfile
+        from pathlib import Path
+        from ai_scientist.storage import write_json,file_hash,fingerprint
+        from ai_scientist_harness.pilot_recovery import recovered_rows
+        for later_score in [0, 9]:
+            with self.subTest(later_score=later_score), tempfile.TemporaryDirectory() as temp:
+                repo=Path(temp);parent=repo/'results/optimizer-pilots/original'
+                original=[self.row('a','q1','optimized',5)]
+                write_json(parent/'grades-private.json',original);write_json(parent/'completion.json',{})
+                for name,score,unit_second,pass_second in [('original',8,1,4),('repair',later_score,2,3)]:
+                    root=repo/'results/optimizer-pilot-retries'/name
+                    row=dict(original[0],awarded=score)
+                    write_json(root/'config.json',dict(parent=parent.name,parent_completion_sha256=file_hash(parent/'completion.json'),
+                        parent_grades_sha256=file_hash(parent/'grades-private.json'),retry=[['a','q1']],saved_prose=[]))
+                    write_json(root/'grades-private.json',[row]);write_json(root/'summary.json',{})
+                    write_json(root/'status.json',dict(status='complete',updated_at=f'2026-01-01T00:00:0{pass_second}+00:00'))
+                    result='units/'+fingerprint(['a','q1'])[:24]+'/result.json'
+                    write_json(root/result,dict(identity=dict(model='a',qid='q1'),row=row,at=f'2026-01-01T00:00:0{unit_second}+00:00'))
+                    write_json(root/'completion.json',dict(config_sha256=file_hash(root/'config.json'),artifacts={
+                        n:file_hash(root/n) for n in ['grades-private.json','status.json','summary.json',result]}))
+                merged,_,_=recovered_rows(repo,parent,original)
+                self.assertEqual(merged[0]['awarded'],later_score)
+
     def test_recoveries_merge_only_targets_and_preserve_regressions_and_failures(self):
         import tempfile
         from pathlib import Path

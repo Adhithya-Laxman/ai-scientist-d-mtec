@@ -220,7 +220,7 @@ async def bounded_json_call(pipeline, source, paper, model, name, prompt, valida
         faulty = record['answer_markdown'] or ''
         if record['status'] != 'success':
             feedback = record['error_category'] or record['status']
-            if feedback not in {'http_429', 'http_500', 'http_502', 'http_503', 'http_504',
+            if feedback not in {'http_429', 'http_499', 'http_500', 'http_502', 'http_503', 'http_504',
                                 'transport_error', 'http_408', 'http_425'}:
                 raise PipelineError(name + ' request failed: ' + feedback)
             continue
@@ -396,19 +396,43 @@ async def course_request(calls, role, prompt):
 
 
 _RETRYABLE_TOKENIZER_ERRORS = frozenset({'tokenize_transport_error', *(
-    'tokenize_http_' + str(status) for status in (408, 425, 429, 500, 502, 503, 504))})
+    'tokenize_http_' + str(status) for status in (408, 425, 429, 499, 500, 502, 503, 504))})
 _RETRYABLE_ROLE_ERRORS = _RETRYABLE_TOKENIZER_ERRORS | frozenset({
-    'http_429', 'http_500', 'http_502', 'http_503', 'http_504', 'transport_error', 'http_408', 'http_425',
+    'http_429', 'http_499', 'http_500', 'http_502', 'http_503', 'http_504', 'transport_error', 'http_408', 'http_425',
     'incomplete_answer', 'empty_answer', 'unsupported_response_format'})
+
+
+async def _pause_role_retry(calls, record):
+    category = record.get('error_category', '')
+    if category not in _RETRYABLE_ROLE_ERRORS or category in {'incomplete_answer', 'empty_answer', 'unsupported_response_format'}:
+        return
+    delay = 60.0 if category in {'http_429', 'tokenize_http_429'} else 2.0
+    if record.get('run_id') and record.get('job_id') and record.get('attempt_count'):
+        path = calls.pipeline.repo/'results'/record['run_id']/'attempts'/record['job_id']/(str(record['attempt_count'])+'.metadata.json')
+        value = read_json(path).get('retry_after')
+        if value:
+            from types import SimpleNamespace
+            from ai_scientist.runner import _retry_delay
+            delay = _retry_delay(SimpleNamespace(headers={'Retry-After':value}), 1)
+    await calls.pipeline.execution.sleep(delay)
 
 
 async def course_text(calls, prompt, step):
     calls.course_steps = getattr(calls, 'course_steps', 0) + 1
     if calls.course_steps > 10:
         return {'status': 'error', 'text': '', 'error_category': 'course_step_limit'}
+    if getattr(getattr(calls, 'pipeline', None), 'require_visible_final', False):
+        prompt += ('\nResponse delivery requirement: Put the complete worked solution and Final answer line '
+            'in visible assistant content, not only the reasoning channel. If an enabled tool request '
+            'is needed, put that request in visible assistant content instead. Do not end the response '
+            'until the requested answer or enabled tool request has been emitted. Keep all original '
+            'question instructions and tool restrictions.')
+    request = prompt
     for attempt in range(2):
+        if attempt:
+            await _pause_role_retry(calls, record)
         try:
-            record = await calls._request(calls.variant.name + ':' + step + '-attempt-' + str(attempt), prompt)
+            record = await calls._request(calls.variant.name + ':' + step + '-attempt-' + str(attempt), request)
         except BudgetError as error:
             if error.category not in _RETRYABLE_TOKENIZER_ERRORS:
                 return {'status': 'error', 'text': '', 'error_category': error.category}
@@ -417,8 +441,17 @@ async def course_text(calls, prompt, step):
             if getattr(calls, 'course_resource_violation', False):
                 return {'status': 'error', 'text': '', 'error_category': 'course_resource_limit'}
             raise
+        from .calculation_tools import native_draft
+        draft = native_draft(record, enabled=calls.variant.calculator)
+        if draft is not None:
+            calls.adaptations.append('native_calc_request_projected_to_bounded_block')
+            return {'status': 'success', 'text': draft, 'error_category': ''}
         if record['status'] == 'success' or record['error_category'] not in _RETRYABLE_ROLE_ERRORS:
             break
+        if record['error_category'] in {'incomplete_answer', 'empty_answer'} and not record['answer_markdown'].strip():
+            request = prompt + ('\nYour previous response ended without final content. '
+                'Provide the requested answer or enabled tool request in the final assistant message; '
+                'do not stop after reasoning alone.')
     return {'status': record['status'], 'text': record['answer_markdown'],
             'error_category': record['error_category']}
 
@@ -429,6 +462,8 @@ async def course_final(calls, prompt, step):
         return {'answer': None, 'error_category': 'course_step_limit'}
     feedback, text = '', ''
     for attempt in range(2):
+        if attempt:
+            await _pause_role_retry(calls, record)
         request = prompt + ('\nStructured correction: ' + json.dumps({'attempt': 2,
             'failure': feedback, 'instruction': 'Format the existing draft in the original prompt; repair its answer contract only.'}) if attempt else '')
         try:

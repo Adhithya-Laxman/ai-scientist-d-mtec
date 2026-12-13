@@ -79,7 +79,7 @@ def load(path):
 def main(repo=REPO):
     st.set_page_config(page_title='D-MTEC · Retained results',layout='wide')
     st.title('D-MTEC · All retained results')
-    st.caption('Baseline → harness → coaching → held-out · all tables visible · local, read-only')
+    st.caption('Baseline → harness → coaching → held-out · Qwen models excluded · local, read-only')
     st.write('Papers 1, 4, 5, 6, 7, 11, 12, 13, 15, 16, 17, 18 and 19. Excluded: 2, 3, 8, 9, 10, 14 and 20.')
 
     data=load(str(repo))

@@ -730,3 +730,9 @@ Tests generate their own temporary repositories and synthetic papers. HTTP
 responses and time are mocked at system boundaries; no real dataset files,
 credentials, or live inference endpoints are used. The DOCX visual integration
 test uses local LibreOffice and skips when that executable is unavailable.
+
+## License
+
+The repository code and documentation are licensed under the [MIT License](LICENSE).
+Private datasets, exam papers, reference solutions, model results and credentials
+are not covered by this license. Third-party dependencies retain their own licenses.

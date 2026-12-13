@@ -261,7 +261,7 @@ def _problem(unit_id):
     return match[1] if match else None
 
 
-def _solver_papers(prepared, question, mapping, order, locators=None, context=None):
+def _solver_papers(prepared, question, mapping, order, locators=None, context=None, *, prefer_mapped=False):
     locators, context = locators or {}, context if context is not None else {}
     page_count = len(prepared["page_texts"]["questions"])
     previous, dependencies = {}, {}
@@ -276,7 +276,7 @@ def _solver_papers(prepared, question, mapping, order, locators=None, context=No
     packets = {}
     for qid in order:
         policy = ("full_paper_map_unavailable" if mapping is None else
-                  "full_short_paper" if page_count <= FULL_PAPER_PAGES else
+                  "full_short_paper" if page_count <= FULL_PAPER_PAGES and not prefer_mapped else
                   "full_ambiguous_label" if any(other != qid and other.startswith(qid) for other in order) else
                   "expanded_problem_pages")
         packet = _unit_paper(prepared, question, expanded, qid) if policy == "expanded_problem_pages" else question
@@ -432,6 +432,11 @@ class _Calls:
             from .optimizer_course_runtime import course_text
             return await course_text(self, prompt, step)
         record = await self._request(f"{self.variant.name}:{step}", prompt)
+        from .calculation_tools import native_draft
+        draft = native_draft(record, enabled=self.variant.calculator)
+        if draft is not None:
+            self.adaptations.append('native_calc_request_projected_to_bounded_block')
+            return {'status': 'success', 'text': draft, 'error_category': ''}
         return {"status": record["status"], "text": record["answer_markdown"], "error_category": record["error_category"]}
 
     async def final(self, prompt, step):
@@ -528,7 +533,8 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     labels = [[unit["id"], unit["type"]] for unit in guide["questions"]] if variant.c3 else []
     locators = await _question_locators(pipeline, source, paper_dir, question, labels) if variant.c3 else {}
     context = {}
-    solver_papers = _solver_papers(prepared, question, mapping, [qid for qid, _ in labels], locators, context) if variant.c3 else unit_papers
+    solver_papers = _solver_papers(prepared, question, mapping, [qid for qid, _ in labels], locators, context,
+        prefer_mapped=getattr(pipeline, 'mapped_empirical_context', False)) if variant.c3 else unit_papers
     if getattr(pipeline,'require_question_locators',False):
         if not labels or any(not context[qid]['locator_present'] for qid,_ in labels):
             raise PipelineError('Verified question locators required in every solver packet.')
@@ -557,10 +563,8 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
     searcher = WebSearcher(cache_dir=cache_dir, transport=transport) if variant.websearch and not course_web else None
 
     empirical = getattr(pipeline, 'empirical_data', None)
-    if empirical and not variant.calculator:
-        raise PipelineError('Empirical calculator data require a calculator-enabled policy.')
     if empirical:
-        from .empirical_data import INSTRUCTIONS, load_data
+        from .empirical_data import solver_text, load_data
         empirical = load_data(pipeline.repo, empirical)
     jobs, calls = [], {}
     retry_units = getattr(pipeline, 'pilot_retry_units', None)
@@ -578,14 +582,15 @@ async def solve_paper(pipeline, source, paper_dir, prepared, variant, *, modules
             paper = (_figure_paper(solver_papers[unit['id']], figures, model, context[unit['id']]['pages'])
                 if variant.c3 else solver_papers[unit['id']])
             if empirical:
-                text = paper.markdown + '\n' + INSTRUCTIONS + '\n' + empirical['catalog']
+                columns = getattr(pipeline, 'empirical_columns_by_qid', {}).get(unit['id']) if not variant.calculator else None
+                text = paper.markdown + '\n' + solver_text(empirical, calculator=variant.calculator, columns=columns)
                 paper = replace(paper, markdown=text, fingerprint=fingerprint([
                     paper.fingerprint, pipeline.empirical_data, text]))
             if variant.c3:
                 job['question_context']['solver_question_fingerprint'] = paper.fingerprint
             calls[(model, unit["id"])] = _Calls(pipeline, source, paper_dir, variant, model, unit["id"],
                 paper, modules=modules, job=job, searcher=course_web.get(unit["id"], searcher), policy=policy)
-            if empirical:
+            if empirical and variant.calculator:
                 calls[(model, unit['id'])].empirical_variables = {'missing': None, **empirical['variables']}
             jobs.append(job)
     logger.info("Harness started | paper=%s variant=%s models=%s questions=%s", paper_dir.name,
@@ -633,7 +638,7 @@ def _final_record(item):
 
 
 def _aggregation(pipeline,paper_dir,variant,guide,calls):
-    run_id="pipe-"+fingerprint([pipeline.directory.name,paper_dir.name,variant.name,"harness-aggregation"])[:64]
+    run_id="pipe-"+fingerprint([str(pipeline.directory.relative_to(pipeline.repo)),paper_dir.name,variant.name,"harness-aggregation"])[:64]
     config={"derived":"langgraph_harness","variant":variant.name,"paper":paper_dir.name,
             "models":pipeline.models,"questions":[q['id'] for q in guide['questions']],
             "guide":guide['fingerprint']}

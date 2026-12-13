@@ -49,7 +49,7 @@ class RunStore:
                 for path in sorted((self.directory / "jobs").glob("*.json")):
                     require_private(repo, [path])
                     record = read_json(path)
-                    if not re.fullmatch(r"[0-9a-f]{64}", path.stem) or record.get("job_id") != path.stem or record.get("run_id") != run_id or set(record) != set(FIELDS):
+                    if not re.fullmatch(r"[0-9a-f]{64}", path.stem) or record.get("job_id") != path.stem or record.get("run_id") != run_id or set(record) not in (set(FIELDS), set(FIELDS) | {'tool_calls'}) or ('tool_calls' in record and (not isinstance(record['tool_calls'], list) or not record['tool_calls'])):
                         raise PipelineError("Invalid result checkpoint; inspect the run locally.")
                     self.records[path.stem] = record
             else:
@@ -138,7 +138,7 @@ class RunStore:
                 writer = csv.DictWriter(stream, fieldnames=FIELDS)
                 writer.writeheader()
                 for key in sorted(self.records):
-                    writer.writerow(self.records[key])
+                    writer.writerow({name: self.records[key][name] for name in FIELDS})
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.directory / "responses.csv")

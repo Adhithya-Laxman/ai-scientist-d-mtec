@@ -135,4 +135,16 @@ class ResultsTablesTests(unittest.TestCase):
         self.assertEqual(len(at.get('vega_lite_chart')),2)
 
 
+    def test_snapshot_excludes_qwen_before_aggregating_comparisons(self):
+        from dashboard import results_tables as tables
+        sample=run('invented','p',{('model-a','a'):(5,10),('qwen3.8-27b','a'):(10,10)})
+        sample['baseline_cells']={('model-a','a'):(0,10),('qwen3.8-27b','a'):(10,10)}
+        with patch.object(tables,'all_exam_runs',return_value=([sample],[])),patch.object(tables,'practice_tables',return_value=([],{(1,'p'):1},[])),patch.object(tables,'recovery_tables',return_value=([],[])),patch.object(tables,'exam_tables',side_effect=lambda repo,runs,models,ranks:([],runs,[])),patch.object(tables,'critique_tables',return_value=([],[])),patch.object(tables,'configuration_tables',return_value=[]),patch.object(tables,'external_reference',return_value={'models':[{'model':'qwen3.8-27b'},{'model':'model-a'}]}):
+            data=tables.snapshot(Path('/synthetic'))
+        self.assertEqual(data['models'],['model-a'])
+        self.assertEqual({r['model'] for r in data['matrix_models']},{'model-a'})
+        self.assertEqual({r['score_pct'] for r in data['plots'] if r['series']=='H1'},{50})
+        self.assertEqual(data['reference']['models'],[{'model':'model-a'}])
+
+
 if __name__=='__main__':unittest.main()

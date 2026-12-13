@@ -11,6 +11,27 @@ from ai_scientist_harness.empirical_data import load_data, ols, ols_residuals
 
 
 class EmpiricalDataTests(unittest.TestCase):
+    def test_scoped_raw_payload_preserves_every_observation_of_selected_columns(self):
+        import json
+        from ai_scientist_harness.empirical_data import solver_text
+        data=dict(catalog='Invented data catalog',variables=dict(a=[1.,None,3.],b=[4.,5.,6.],unrelated=[7.,8.,9.]))
+        text=solver_text(data,calculator=False,columns=['a','b'])
+        self.assertEqual(json.loads(text.rsplit('\n',1)[1]),dict(a=data['variables']['a'],b=data['variables']['b']))
+        for columns in [[],['unknown'],['a','a']]:
+            with self.assertRaises(PipelineError):solver_text(data,calculator=False,columns=columns)
+
+    def test_raw_payload_shortens_integral_floats_without_losing_observations(self):
+        import json, math
+        from ai_scientist_harness.empirical_data import solver_text
+        variables={'x':[1.0, None, -3.0, 1.25, -0.0], 'y':[900.0]*100}
+        data=dict(catalog='Invented vectors.',variables=variables)
+        text=solver_text(data,calculator=False)
+        restored=json.loads(text.rsplit('\n',1)[1])
+        self.assertEqual(restored,variables)
+        self.assertLess(len(text.rsplit('\n',1)[1]),len(json.dumps(variables,separators=(',',':'))))
+        self.assertEqual(math.copysign(1,restored['x'][-1]),-1)
+        self.assertIn('Data access does not enable any additional tools.',text)
+
     def test_renamed_tool_is_shared_and_legacy_import_is_the_same_implementation(self):
         from ai_scientist_harness import calculator, calculation_tools
         from ai_scientist_harness.tools import Calculator, CalculationTools, REGISTRY

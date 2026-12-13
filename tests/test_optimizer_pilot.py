@@ -147,7 +147,11 @@ def install(root, plan):
         await self.test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(
             requested=True,retry_missing=True,empirical=True)
 
-    async def test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(self, requested=False, retry_missing=False, empirical=False):
+    async def test_scoped_raw_data_pilot_keeps_noncalculator_policy_and_cached_resume(self):
+        await self.test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(
+            empirical=True,raw_only=True)
+
+    async def test_completed_course_and_paper_one_resume_preserve_all_bytes_without_http(self, requested=False, retry_missing=False, empirical=False, raw_only=False):
         from copy import deepcopy
         from ai_scientist_harness.optimizer_course import search_course, export_shortlist
         from ai_scientist_harness.optimizer_course_resources import prepare_resources
@@ -185,6 +189,9 @@ def install(root, plan):
                     'human_review_recommended':False,'human_review_reason':''}
             elif '[TASK:harness-' in text:
                 if empirical:self.assertIn('SYNTHETIC_RAW_OBSERVATIONS',text)
+                if raw_only:
+                    self.assertIn('"x":[0,1,2]',text)
+                    self.assertNotIn('already bound as calculator variables',text)
                 solver_models.append(payload['model'])
                 if inject_failures and payload['model'].endswith('/Qwen3-8B'):
                     return httpx.Response(200, json={'choices':[{'message':{'content':''},'finish_reason':'stop'}]})
@@ -201,7 +208,7 @@ def install(root, plan):
         async def propose(stage, policy, history, identity):
             return {'policy':policy,'feedback':'Retain invented policy.'}
         async def evaluate(policy, slots, split, identity):
-            return outcomes(slots, 1 if policy['condition']['id'] == ('calc' if empirical else 'none') and not policy['review'] else .5)
+            return outcomes(slots, 1 if policy['condition']['id'] == ('calc' if empirical and not raw_only else 'none') and not policy['review'] else .5)
         async def no_work(*args, **kwargs):
             self.fail('Completed search must not regenerate coaching or selection')
         def hashes():
@@ -214,7 +221,7 @@ def install(root, plan):
             spec = specification()
             search_dir = await search_course(self.repo, 'completed-course', spec, propose, evaluate)
             selected = export_shortlist(self.repo, 'completed-course')
-            policy = next(row['policy'] for row in selected['shortlist'] if row['policy']['condition']['id'] == ('calc' if empirical else 'none'))
+            policy = next(row['policy'] for row in selected['shortlist'] if row['policy']['condition']['id'] == ('calc' if empirical and not raw_only else 'none'))
             export = dict(schema_version=2,optimizer_run_id='completed-course',c3=True,has_context=False,
                 policy=policy,selection_sha256=selected['selection_sha256'])
             if requested:
@@ -244,7 +251,14 @@ def install(root, plan):
                 data=self.repo/'results/observations.json'
                 write_json(data,dict(schema_version=1,catalog='SYNTHETIC_RAW_OBSERVATIONS',variables=dict(x=[0,1,2],y=[1,3,5])))
                 kwargs['empirical_data']=dict(path=str(data.relative_to(self.repo)),sha256=file_hash(data))
+            if raw_only:
+                kwargs['solver_models']=['qwen3-8b']
             directory, summary = await run_pilot(self.repo,'completed-paper1',export,execution,**kwargs)
+            if raw_only:
+                self.assertEqual(summary['models'],1)
+                self.assertEqual(summary['eligible_models'],1)
+                self.assertTrue(all(m.endswith('/Qwen3-8B') for m in solver_models))
+                self.assertFalse(read_json(directory/'config.json')['signature']['export']['policy']['condition']['calculator'])
             from ai_scientist_harness.course_export import validate_export
             validate_export(self.repo,export,frozen_pilot='completed-paper1')
             changed_export=deepcopy(export);changed_export['policy']['prompt_edits']['solve']='Unapproved edit'
@@ -310,7 +324,7 @@ def install(root, plan):
             self.assertEqual(await run_pilot(self.repo,'completed-paper1',export,execution,resume=True,**kwargs),
                 (directory,summary))
             self.assertEqual(hashes(),before)
-            self.assertEqual(summary['counts']['validated'],2)
+            self.assertEqual(summary['counts']['validated'],1 if raw_only else 2)
 
             changed = deepcopy(kwargs)
             changed['resource_descriptor']['source_pins']['invented'] = '0'*64

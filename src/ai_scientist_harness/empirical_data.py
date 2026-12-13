@@ -1,4 +1,5 @@
-"""Explicit, hash-pinned numeric datasets for calculator-enabled experiments."""
+"""Explicit, hash-pinned raw numeric datasets for solver experiments."""
+import json
 import math
 import re
 
@@ -26,6 +27,28 @@ def load_data(repo, descriptor):
                 or any(x is not None and (type(x) not in (int, float) or not math.isfinite(x) or abs(x) > 1e100) for x in column)):
             raise PipelineError('Empirical columns must be bounded numeric vectors with explicit missing values.')
     return value
+
+
+def solver_text(data, *, calculator, columns=None):
+    if calculator:
+        return INSTRUCTIONS + '\n' + data['catalog']
+    source = data['variables']
+    if columns is not None:
+        if (not isinstance(columns, list) or not columns or any(not isinstance(n, str) for n in columns)
+                or len(set(columns)) != len(columns) or not set(columns) <= set(source)):
+            raise PipelineError('A scoped empirical payload needs unique known columns.')
+        source = {name: source[name] for name in columns}
+    # Integral observations need no decimal suffix; preserve negative zero and every value.
+    variables = {name: [int(x) if type(x) is float and x.is_integer()
+        and not (x == 0 and math.copysign(1, x) < 0) and len(str(int(x))) < len(repr(x))
+        else x for x in values] for name, values in source.items()}
+    return ('VERIFIED RAW OBSERVATIONS (separate data-enabled experiment):\n'
+            'These are raw observations, not fitted results or solutions. '
+            'Each named vector retains its original row order; null means missing, not zero. '
+            'Only align rows within the relevant dataset. '
+            'Data access does not enable any additional tools.\n' + data['catalog'] + '\n' +
+            ('Full observations attached for this target: '+', '.join(columns)+'. Other catalog entries are inventory only.\n' if columns is not None else '') +
+            json.dumps(variables, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
 
 
 def _fit(y, columns):

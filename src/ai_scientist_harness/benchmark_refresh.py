@@ -218,8 +218,9 @@ async def judge_answer(pipeline, source, packet, criteria, rubric):
         write_json(pipeline.directory/'judge-calls'/(run_id+'.json'),
                    dict(run_id=run_id, status=record['status'], error_category=record.get('error_category', '')))
         if record['status'] != 'success':
-            if (record.get('error_category') in {'transport_error','http_408','http_425','http_429',
-                    'http_500','http_502','http_503','http_504'} and attempt+1<pipeline.schema_attempts):
+            transient = {'transport_error', *(prefix+str(code) for prefix in ('http_', 'tokenize_http_')
+                for code in (408,425,429,499,500,502,503,504)), 'tokenize_transport_error'}
+            if record.get('error_category') in transient and attempt+1<pipeline.schema_attempts:
                 continue
             raise PipelineError('judge_request_'+(record.get('error_category') or record['status']))
         try:

@@ -40,6 +40,26 @@ class CalculatorError(ValueError):
     """The block is not plain arithmetic or exceeds the calculator's limits."""
 
 
+def native_draft(record, *, enabled):
+    """Project native calc requests into the same bounded block protocol, never answers."""
+    calls = record.get('tool_calls')
+    if (not enabled or record.get('finish_reason') != 'tool_calls'
+            or record.get('error_category') != 'incomplete_answer'
+            or not isinstance(calls, list) or not 1 <= len(calls) <= MAX_BLOCKS):
+        return None
+    blocks = []
+    for call in calls:
+        function = call.get('function') if isinstance(call, dict) else None
+        if (not isinstance(function, dict) or call.get('type') != 'function'
+                or function.get('name') != 'calc'):
+            return None
+        code = function.get('arguments')
+        if not isinstance(code, str) or not code.strip() or len(code) > MAX_SOURCE or '```' in code:
+            return None
+        blocks.append('```calc\n' + code + '\n```')
+    return '\n'.join([record.get('answer_markdown', ''), *blocks]).strip()
+
+
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CalculatorError("only numbers are supported")

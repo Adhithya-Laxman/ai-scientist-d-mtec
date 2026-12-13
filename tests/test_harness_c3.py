@@ -15,6 +15,41 @@ TEXT = "First invented question asks how many blue tokens remain today. " \
 
 
 class C3Tests(unittest.TestCase):
+    def test_parallel_same_named_groups_have_independent_aggregation_locks(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        import subprocess
+        with TemporaryDirectory() as tmp:
+            repo=Path(tmp);subprocess.run(['git','init','--quiet',str(repo)],check=True)
+            (repo/'.gitignore').write_text('results/\n')
+            guide={'questions':[{'id':'invented'}],'fingerprint':'invented-guide'}
+            variant=SimpleNamespace(name='invented-variant')
+            calls={('model','invented'):SimpleNamespace(modules=[])}
+            stores=[]
+            try:
+                for parent in ['first','second']:
+                    pipeline=SimpleNamespace(repo=repo,directory=repo/'results'/parent/'H1',models=['model'])
+                    stores.append(stage._aggregation(pipeline,pipeline.directory/'papers'/'same-paper',variant,guide,calls))
+                self.assertNotEqual(stores[0].run_id,stores[1].run_id)
+            finally:
+                for store in stores:store.close()
+
+    def test_explicit_mapped_recovery_preserves_shared_pages_dependencies_and_images(self):
+        pages=['Shared invented instructions','Earlier part','Target invented question','Unrelated problem']
+        paper=PreparedPaper('invented','dual','\n'.join(pages),tuple(range(4)),'whole',tuple(range(4)))
+        mapping={'shared_pages':[1],'questions':[
+            {'id':'Q1a','pages':[2],'depends_on':[]},
+            {'id':'Q1b','pages':[3],'depends_on':[]},
+            {'id':'Q2a','pages':[4],'depends_on':[]}]}
+        context={}
+        packets=stage._solver_papers({'page_texts':{'questions':pages}},paper,mapping,
+            ['Q1a','Q1b','Q2a'],context=context,prefer_mapped=True)
+        self.assertEqual(packets['Q1b'].images,(0,1,2))
+        self.assertNotIn('Unrelated problem',packets['Q1b'].markdown)
+        self.assertEqual(context['Q1b']['pages'],[1,2,3])
+        self.assertEqual(mapping['questions'][1]['depends_on'],[])
+
     def test_locator_formatting_repair_requires_all_words_and_unique_ordered_source(self):
         text = "First invented question asks how many blue tokens remain today."
         value = {"questions": [{"id": "Q1", "quote": "First invented question asks how many blue tokens remain today!"}]}

@@ -204,6 +204,26 @@ class HarnessPipelineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(PipelineError,'changed'):
             await self.harness(run_id='tampered',empirical_data=descriptor)
 
+    async def test_raw_data_without_calculator_preserves_observations_and_tools(self):
+        from ai_scientist.storage import write_json, file_hash, read_json
+        await self.baseline()
+        path=self.repo/'results/empirical.json'
+        variables=dict(x=[0,1,2],y=[1,None,5])
+        write_json(path,dict(schema_version=1,catalog='SYNTHETIC_RAW_DATA_ONLY',variables=variables))
+        descriptor=dict(path=str(path.relative_to(self.repo)),sha256=file_hash(path))
+        await self.harness(variant='harness-v1-nocalc',empirical_data=descriptor,
+                           excluded_questions=['Q2'],solve_only=True)
+        config=read_json(self.repo/'results/pipelines/harness/config.json')
+        self.assertEqual(config['empirical_data'],descriptor)
+        self.assertNotIn('calculation_tools',config)
+        prompts=[t for t in self.harness_texts if 'SYNTHETIC_RAW_DATA_ONLY' in t]
+        self.assertTrue(prompts)
+        raw=json.dumps(variables,ensure_ascii=False,allow_nan=False,separators=(',',':'))
+        self.assertTrue(all(raw in t for t in prompts))
+        self.assertTrue(all('already bound as calculator variables' not in t for t in prompts))
+        self.assertTrue(all('question Q2' not in t for t in self.harness_texts))
+        self.assertTrue(all('REFERENCE_SECRET' not in t for t in self.harness_texts))
+
     async def test_c3_is_recorded_separately_and_reuses_literal_preparation(self):
         self.pdf("questions", "paper.pdf", "Q1. Select the correct blue token after the invented sequence. "
                  "Q2. Explain the red token sequence using your own invented words.")

@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import mean
 
 from ai_scientist import PipelineError
+from ai_scientist.budgets import BudgetError
 from ai_scientist.pipeline import Pipeline, _answers, _checkpoint, _strict_json
 from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json, require_private, write_json
@@ -173,7 +174,7 @@ def verify_pilot_completion(repo, directory):
 async def run_pilot(repo, run_id, export, execution, *, resume=False, input_counter=None, toolkit=None,
                     paper_number=1, modules_file=None, module_resources=None, paper_entry=None, resource_descriptor=None,
                     answer_allowances=None, answer_budget_mode=None, deployment_unavailable=(), trial=None, empirical_data=None,
-                    export_source=None):
+                    export_source=None, solver_models=None):
     """Reuse a frozen policy and shared execution; never solve a baseline."""
     extended = trial is not None
     if type(paper_number) is not int or paper_number not in (tuple(range(11,19)) if extended else (1,3,4,5,6,7,8,19,20)):
@@ -185,8 +186,6 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
     if empirical_data is not None:
         from .empirical_data import load_data
         load_data(repo, empirical_data)
-        if not export.get('policy', {}).get('condition', {}).get('calculator'):
-            raise PipelineError('Empirical data require a calculator-enabled course policy.')
     _identifier(run_id)
     trial = Path(trial) if extended else TRIAL
     require_private(repo, [repo/trial/'manifest.json', repo/trial/'READY.json'])
@@ -239,6 +238,16 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
     if (not eligible or not set(eligible) <= set(parent_config['models'])
             or parent_config['judge'] != plan['judge']):
         raise PipelineError('The pilot must preserve the original cohort, judge and budgets.')
+    if solver_models is not None:
+        if (not isinstance(solver_models, list) or not solver_models or
+                any(not isinstance(m, str) for m in solver_models) or
+                len(set(solver_models)) != len(solver_models) or not set(solver_models) <= set(eligible)):
+            raise PipelineError('Solver scope must be distinct original eligible models.')
+        models = list(solver_models)
+        skipped = []
+        eligible = models
+        unavailable = [m for m in unavailable if m in models]
+        available = [m for m in models if m not in unavailable]
     if course_policy:
         from .optimizer_course_resources import verify_resources
         verify_resources(repo,entry,parent_config,modules_file,module_resources,resource_descriptor,
@@ -428,7 +437,7 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
                         write_json(stamp, {'at': datetime.now(timezone.utc).isoformat(), 'grade_sha256': file_hash(grade_path)})
                 row.update(status='validated', awarded=sum(float(g['awarded_points']) for g in value['grades']),
                            maximum=sum(float(g['max_points']) for g in value['grades']))
-            except PipelineError as error:
+            except (PipelineError, BudgetError) as error:
                 row.update(status='failed', error_category=type(error).__name__)
             graded_rows[model,qid]=row
             write_json(directory/'grades-private.json',list(graded_rows.values()))
@@ -454,7 +463,8 @@ async def run_pilot(repo, run_id, export, execution, *, resume=False, input_coun
                     modules_file=modules_file, module_resources=module_resources,
                     course_answer_allowances=answer_allowances, course_answer_budget_mode=answer_budget_mode,
                     course_resource_descriptor=resource_descriptor, course_paper_entry=paper_entry,on_unit_ready=answer_ready,
-                    require_question_locators=course_policy,empirical_data=empirical_data,course_export_source=export_source)
+                    require_question_locators=course_policy,empirical_data=empirical_data,course_export_source=export_source,
+                    excluded_questions=sorted(quarantine_ids))
                 if any(value['status'] == 'failed' for value in solver_statuses.values()):
                     raise PipelineError('Pilot solving failed; inspect the preserved harness status before retrying.')
         except BaseException:

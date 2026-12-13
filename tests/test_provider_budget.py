@@ -209,3 +209,49 @@ class ProviderBudgetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls,[None,None])
 
 if __name__=='__main__':unittest.main()
+
+class TransientTokenizerAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exhausted_transient_tokenizer_uses_enabled_verified_provider_admission(self):
+        for failure in ('transport', 499, 504):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                repo=Path(folder);subprocess.run(['git','init','--quiet',folder],check=True)
+                (repo/'.gitignore').write_text('results/\ndata/\n')
+                seen=[]
+                def serve(request):
+                    seen.append((request.url.path,json.loads(request.content)))
+                    if request.url.path.endswith('/tokenize'):
+                        if failure=='transport':raise httpx.ReadTimeout('synthetic',request=request)
+                        return httpx.Response(failure,json={'error':'synthetic upstream failure'})
+                    return httpx.Response(200,json={'choices':[{'message':{'content':'Invented answer'},'finish_reason':'stop'}]})
+                async def sleep(_):await asyncio.sleep(0)
+                paper=PreparedPaper('invented','markdown','KEEP ALL SYNTHETIC QUESTION TEXT',(),'synthetic-fp')
+                async with Execution('invented',options=RunOptions(remote_tokenizer=True,
+                    provider_budget_fallback=True,max_attempts=3),transport=httpx.MockTransport(serve),sleep=sleep) as execution:
+                    directory=await run_prepared([(repo/'data/question.md',paper)],['qwen3-8b'],repo=repo,
+                        run_id='synthetic-transient',execution=execution)
+                    self.assertEqual(execution._tokenizer_capabilities,{})
+                record=read_json(next((directory/'jobs').glob('*.json')))
+                self.assertEqual(record['status'],'success')
+                self.assertEqual(sum(path.endswith('/tokenize') for path,_ in seen),3)
+                self.assertEqual(sum(path.endswith('/chat/completions') for path,_ in seen),1)
+                self.assertIn(paper.markdown,json.dumps(seen[-1][1]))
+                state=read_json(next((directory/'states').glob('*.json')))
+                self.assertIsNone(state['budget']['input_tokens'])
+                self.assertIn('exhausted_tokenizer_retry_provider_admission',state['budget']['adaptations'])
+
+    async def test_disabled_fallback_or_permanent_error_remains_blocked(self):
+        for enabled,status in [(False,504),(True,401),(True,400)]:
+            with self.subTest(enabled=enabled,status=status),tempfile.TemporaryDirectory() as folder:
+                repo=Path(folder);subprocess.run(['git','init','--quiet',folder],check=True)
+                (repo/'.gitignore').write_text('results/\ndata/\n');seen=[]
+                def serve(request):
+                    seen.append(request.url.path)
+                    return httpx.Response(status,json={'error':'synthetic'})
+                async def sleep(_):await asyncio.sleep(0)
+                async with Execution('invented',options=RunOptions(remote_tokenizer=True,
+                    provider_budget_fallback=enabled,max_attempts=1),transport=httpx.MockTransport(serve),sleep=sleep) as execution:
+                    directory=await run_prepared([(repo/'data/question.md',PreparedPaper('invented','markdown','Invented',(),'fp'))],
+                        ['qwen3-8b'],repo=repo,run_id='blocked',execution=execution)
+                record=read_json(next((directory/'jobs').glob('*.json')))
+                self.assertEqual(record['status'],'unsupported_input')
+                self.assertNotIn('/v1/chat/completions',seen)

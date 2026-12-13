@@ -365,14 +365,24 @@ def course_plots(details):
     return rows
 
 
+def comparison_runs(runs):
+    """Exclude the Qwen solver family before any cohort or aggregate is computed."""
+    filtered=[dict(r,**{field:{key:value for key,value in r[field].items() if 'qwen' not in key[0].lower()}
+                    for field in ['grade_cells','baseline_cells']}) for r in runs]
+    return [dict(r,validated=len(r['grade_cells'])) for r in filtered]
+
+
 def snapshot(repo):
-    runs,errors=all_exam_runs(repo);runs=[r for r in runs if r['paper'] in PAPERS]
+    runs,errors=all_exam_runs(repo);runs=comparison_runs([r for r in runs if r['paper'] in PAPERS])
     models=sorted({m for r in runs for m,q in r['grade_cells']})
     practice,ranks,issues=practice_tables(repo,models)
     recoveries,recovery_errors=recovery_tables(repo,models);practice.extend(recoveries)
     exams,expanded,more=exam_tables(repo,runs,models,ranks)
     critique,critique_errors=critique_tables(repo,models);exams.extend(critique)
+    expanded=comparison_runs(expanded)
     plots,details=matched_plots(expanded,ranks)
+    reference=external_reference(repo)
+    reference['models']=[r for r in reference.get('models',[]) if 'qwen' not in r['model'].lower()]
     return dict(models=models,papers=list(PAPERS),configurations=configuration_tables(repo),exams=exams,practice=practice,plots=plots,
-        plot_models=details,matrix_models=paired_models(expanded,ranks,models),course_plots=course_plots(details),reference=external_reference(repo),
+        plot_models=details,matrix_models=paired_models(expanded,ranks,models),course_plots=course_plots(details),reference=reference,
         errors=sorted(set(errors+issues+more+recovery_errors+critique_errors)))

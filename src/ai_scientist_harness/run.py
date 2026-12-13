@@ -139,7 +139,7 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                       models=None, resume=False, input_counter=None, modules_file=None, module_resources=None, solve_only=False, recover_from=None,
                       on_api_complete=None, harness_c3=False, policy=None, course_answer_allowances=None, course_answer_budget_mode=None,
                       course_resource_descriptor=None, course_paper_entry=None, on_unit_ready=None, require_question_locators=False,
-                      empirical_data=None, course_export_source=None):
+                      empirical_data=None, course_export_source=None, excluded_questions=()):
     repo = Path(repo).resolve()
     enabled = [name for name in TRACING if os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}]
     if enabled:
@@ -219,6 +219,12 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
               "execution": vars(execution.options), "toolkit": parent_config["toolkit"], "code": _code()}
     if require_question_locators:
         config["require_question_locators"] = True
+    if excluded_questions:
+        if (not isinstance(excluded_questions, (list, tuple)) or
+                any(not isinstance(qid, str) for qid in excluded_questions) or
+                len(set(excluded_questions)) != len(excluded_questions)):
+            raise PipelineError('Excluded questions must be distinct question IDs.')
+        config['excluded_questions'] = list(excluded_questions)
     if variant.calculator:
         from .calculation_tools import descriptor
         config['calculation_tools'] = descriptor()
@@ -239,8 +245,6 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
     if empirical_data is not None:
         from .empirical_data import load_data
         load_data(repo, empirical_data)
-        if not variant.calculator:
-            raise PipelineError('Empirical data require a calculator-enabled policy.')
         config['empirical_data'] = empirical_data
     rates = getattr(execution, 'credential_rates', None)
     if rates is not None and rates != [execution.options.requests_per_minute] * execution.credential_count:
@@ -308,6 +312,12 @@ async def run_harness(repo, run_id, from_run, variant_name, *, execution, toolki
                 _inherit_frozen(pipeline, parent_paper, paper_dir)
                 prepared = _checkpoint(repo, paper_dir / "preprocessed.json")
                 pipeline.check_guide(paper_dir, prepared)
+                if excluded_questions:
+                    ids = {q['id'] for q in read_json(paper_dir/'rubric/grading.json')['questions']}
+                    if not set(excluded_questions) < ids:
+                        raise PipelineError('Excluded questions must leave a nonempty known question set.')
+                    pipeline.pilot_retry_units = {(model, qid) for model in selected_models
+                                                  for qid in ids-set(excluded_questions)}
                 phase = perf_counter()
                 grading_tasks=[]
                 grading_started=None

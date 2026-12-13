@@ -163,6 +163,34 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "config"):
             await self.run([self.source], ["gemma4-31b"], resume=True, **kwargs)
 
+    async def test_tool_calls_survive_csv_save_and_resume_without_resubmission(self):
+        calls = []
+        tools = [{'type': 'function', 'function': {'name': 'calc', 'arguments': '2+3'}}]
+        def handler(request):
+            calls.append(1)
+            return httpx.Response(200, json={'choices': [{'message': {'content': None,
+                'tool_calls': tools}, 'finish_reason': 'tool_calls'}]})
+        kwargs = dict(repo=self.repo, run_id='native-tools', api_key='fake',
+                      transport=httpx.MockTransport(handler), options=RunOptions(max_attempts=1))
+        directory = await self.run([self.source], ['qwen3-8b'], **kwargs)
+        saved = next((directory/'jobs').glob('*.json'))
+        original = saved.read_bytes()
+        record = json.loads(original)
+        self.assertEqual(record['tool_calls'], tools)
+        self.assertEqual(record['status'], 'incomplete')
+        self.assertEqual(record['answer_markdown'], '')
+        with (directory/'responses.csv').open(newline='') as stream:
+            row = next(csv.DictReader(stream))
+        self.assertNotIn('tool_calls', row)
+        self.assertEqual(row['status'], 'incomplete')
+        await self.run([self.source], ['qwen3-8b'], resume=True, **kwargs)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(saved.read_bytes(), original)
+        record['unexpected'] = 'reject unknown checkpoint fields'
+        saved.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'checkpoint'):
+            await self.run([self.source], ['qwen3-8b'], resume=True, **kwargs)
+
     async def test_two_process_owners_cannot_write_the_same_run(self):
         entered, release = asyncio.Event(), asyncio.Event()
         body = {"choices": [{"message": {"content": "Four."}, "finish_reason": "stop"}]}
