@@ -97,8 +97,40 @@ class ReviewAndCost(unittest.TestCase):
         self.assertEqual(cost["by_stage"]["review"]["requests"], n)
         self.assertEqual(cost["total"]["requests"], 3 * n)
 
+    def test_unknown_usage_is_not_counted_as_zero(self):
+        from ai_scientist_eval.schema import StageUsage
+        a = [att("m", "q1", 4, usage=[StageUsage("draft", 1, 100, 10, 2.0)]),
+             att("m", "q2", 4, usage=[StageUsage("draft", None, None, 10, 2.0)])]
+        cost = evaluate(a, n_boot=0)["cost"]
+        self.assertEqual(cost["total"]["input_tokens"], 100)
+        self.assertEqual(cost["total"]["unknown"]["input_tokens"], 1)
+        self.assertEqual(cost["total"]["unknown"]["requests"], 1)
+        self.assertIsNone(cost["per_graded_answer"]["input_tokens"])  # partly unknown: no average
+        self.assertEqual(cost["per_graded_answer"]["output_tokens"], 10.0)
+
+    def test_no_usage_at_all_is_unknown(self):
+        cost = evaluate([att("m", "q1", 4)], n_boot=0)["cost"]
+        self.assertEqual(cost["by_stage"], {})
+        self.assertIsNone(cost["total"]["requests"])
+        self.assertIsNone(cost["per_graded_answer"])
+
 
 class FormatAndSafety(unittest.TestCase):
+    def test_duplicate_comparison_identities_are_refused(self):
+        dup = [att("m", "q1", 4, policy="c"), att("m", "q1", 0, policy="c")]
+        ref = [att("m", "q1", 2)]
+        with self.assertRaises(ValueError):
+            compare(dup, ref, n_boot=0)
+        with self.assertRaises(ValueError):
+            compare(ref, dup, n_boot=0)
+        with self.assertRaises(ValueError):
+            evaluate(dup, n_boot=0)
+
+    def test_negative_usage_is_refused(self):
+        from ai_scientist_eval.schema import StageUsage
+        with self.assertRaises(FormatError):
+            att("m", "q", 1, usage=[StageUsage("draft", 1, -5, 0, 0.0)]).validate()
+
     def test_bad_records_are_refused(self):
         for bad in [dict(split="train"), dict(status="failed"), dict(graded=True, score=5, max_score=4),
                     dict(score=1.0), dict(status="failed", failure_reason="timeout", graded=True, score=1, max_score=4)]:
