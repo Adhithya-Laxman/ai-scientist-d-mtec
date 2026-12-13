@@ -156,9 +156,14 @@ uv sync --locked --extra test --extra toolkit --extra harness
   of `.env`. Run `unset` on it first.
 - **Rate limits:** at most 15 HTTP request starts per minute per key; with five
   distinct keys, 75 in total.
-  - The allowance is shared by every participating process through persistent,
-    locked quota files. It is not per process.
-  - It covers tokenization, solving, judging, embeddings and reranking.
+  - The Practice Coach, held-out, pilot and recovery commands share each key's
+    allowance through locked quota files in `data/rag/rate_limits/`, so they
+    coordinate with each other on the same checkout. Their limit covers
+    tokenization, solving, judging, embeddings and reranking.
+  - The baseline pipeline (`ai-scientist`, `scripts/run_papers.py`) does not
+    use these files: it limits only its own process (`--requests-per-minute`).
+    If it runs next to another job on the same key, keep their combined rate
+    within 15 starts per minute.
   - Concurrency is a separate in-flight limit, and neither is guaranteed
     throughput.
   - Local quota files cannot coordinate two machines, so do not run the same
