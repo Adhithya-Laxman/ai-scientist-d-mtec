@@ -44,7 +44,7 @@ existing prompt text and packet selection remain unchanged.
 
 | Teammate component | Integration decision |
 | --- | --- |
-| Generated figure descriptions for text-only models | Excluded: `AGENTS.md` requires literal text without generated interpretations. This would be a separate input condition requiring authorization. |
+| Generated figure descriptions for text-only models | Initially excluded on 19 November (`AGENTS.md` asks for literal text). **Integrated later (commit `e3de3e0`, 27 November):** with `--harness-c3`, text-only models now receive figure descriptions from the designated author, cached under `data/cache/figure_descriptions/`; vision models still receive the page images. See `stage.py` (`_figure_descriptions`). |
 | Extra short-answer retry after incomplete replies | Excluded: the branch adds an independent request and can prefer a longer failed reply. Keep existing bounded continuation; no new solver/recovery allowance or successful-answer replay. |
 | Request-image store | Keep the existing hash-verified, private, atomic content-addressed store; replacing it would conflict with the storage format already in use. |
 | Mac-specific Chrome path | Unrelated to this Linux harness integration; omitted. |
