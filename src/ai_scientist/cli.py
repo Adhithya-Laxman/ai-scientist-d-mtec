@@ -121,11 +121,13 @@ def main(argv=None):
                 raise PipelineError("Deployment limits file must contain schema_version 1 and models.")
             toolkit = args.toolkit if args.toolkit.is_absolute() else repo / args.toolkit
             papers_file = (args.papers_file if args.papers_file.is_absolute() else repo / args.papers_file) if args.papers_file else None
+            require_private(repo, [repo/'data/rag/rate_limits'])
             async def unattended():
                 async with Execution(_api_key(repo),
                     options=RunOptions(args.concurrency, args.requests_per_minute, args.max_attempts,
                                        None if args.request_timeout == 0 else args.request_timeout, args.remote_tokenizer,
-                                       args.remote_tokenizer and not args.strict_preflight)) as execution:
+                                       args.remote_tokenizer and not args.strict_preflight),
+                    rate_limit_dir=repo/'data/rag/rate_limits') as execution:
                     return await execute_pipeline(repo, args.stage, args.run_id, args.models, toolkit=toolkit,
                         execution=execution, deployment_limits=limits["models"], resume=args.resume,
                         author=args.author, judge=args.judge, schema_attempts=args.schema_attempts, papers_file=papers_file,
@@ -188,6 +190,7 @@ def main(argv=None):
                 api_key=os.environ.get("SWISSAI_RESEARCH_API_KEY"),
                 options=RunOptions(args.concurrency, args.requests_per_minute, args.max_attempts),
                 deployment_limits=limits["models"],
+                rate_limit_dir=repo/'data/rag/rate_limits',
                 strategy=question_types if args.strategy == "question-types" else baseline,
             ))
             with (directory / "responses.csv").open(encoding="utf-8", newline="") as stream:

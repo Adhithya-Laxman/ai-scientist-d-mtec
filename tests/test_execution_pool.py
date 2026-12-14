@@ -1,7 +1,10 @@
 """Public transport seam: independent user quotas, invented credentials only."""
 
 import asyncio
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,6 +15,24 @@ from ai_scientist.runner import Execution, RunOptions
 
 
 class ExecutionPoolTests(unittest.IsolatedAsyncioTestCase):
+    def test_independent_processes_share_credential_admission_files(self):
+        script = '''
+import asyncio, sys
+from pathlib import Path
+from ai_scientist.admission import claim_start
+from ai_scientist.runner import Execution, RunOptions
+async def main():
+    async with Execution('synthetic', options=RunOptions(requests_per_minute=15),
+            rate_limit_dir=Path(sys.argv[1]), wall_clock=lambda:100) as execution:
+        print(claim_start(execution._credentials[0][1]))
+asyncio.run(main())
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1]/'src')}
+            delays = [float(subprocess.check_output([sys.executable, '-c', script, tmp], env=env, text=True))
+                      for _ in range(2)]
+        self.assertEqual(delays, [0, 4])
+
     async def test_delayed_wakeups_do_not_burst_reserved_slots_across_workers(self):
         now,starts,sleepers=[0.0],[],[]
         async def sleep(seconds):

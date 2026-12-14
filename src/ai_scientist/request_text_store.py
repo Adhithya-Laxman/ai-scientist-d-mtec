@@ -7,6 +7,7 @@ import sqlite3
 import os
 import tempfile
 import json
+from contextlib import closing
 
 from . import PipelineError
 from .image_store import _repo
@@ -49,7 +50,8 @@ def snapshot(repo, destination, *, paths=None):
     with tempfile.NamedTemporaryFile(dir=destination,delete=False) as stream:
         temporary=Path(stream.name)
     try:
-        with sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True) as source, sqlite3.connect(temporary) as target:
+        with closing(sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True)) as source, \
+                closing(sqlite3.connect(temporary)) as target, target:
             if keys is None:source.backup(target)
             else:
                 target.execute('CREATE TABLE objects (sha256 TEXT PRIMARY KEY, payload BLOB NOT NULL)')
@@ -111,7 +113,7 @@ def compact(path, value):
     database=_database(repo);database.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     database.parent.chmod(0o700)
     try:
-        with sqlite3.connect(database,timeout=30) as db:
+        with closing(sqlite3.connect(database,timeout=30)) as db, db:
             db.execute('PRAGMA synchronous=FULL')
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS objects (sha256 TEXT PRIMARY KEY, payload BLOB NOT NULL)')
@@ -143,7 +145,7 @@ def hydrate(path, value):
         raise PipelineError('Invalid request text checkpoint.')
     database=_database(repo)
     try:
-        with sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True,timeout=30) as db:
+        with closing(sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True,timeout=30)) as db:
             restored={}
             def visit(item):
                 if isinstance(item,dict) and REFERENCE in item:

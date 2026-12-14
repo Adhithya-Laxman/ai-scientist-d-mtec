@@ -5,12 +5,35 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ai_scientist import PipelineError
 from ai_scientist.storage import read_json,write_json
 
 
 class RequestTextTests(unittest.TestCase):
+    def test_connections_close_after_writes_reads_snapshots_and_errors(self):
+        from ai_scientist import request_text_store as store
+        connections = []
+        original = sqlite3.connect
+        def connect(*args, **kwargs):
+            db = original(*args, **kwargs)
+            connections.append(db)
+            return db
+        path = self.repo/'results/native/one.metadata.json'
+        value = {'messages': [{'content': 'Synthetic source only'}]}
+        with patch.object(store.sqlite3, 'connect', side_effect=connect):
+            write_json(path, value)
+            self.assertEqual(read_json(path), value)
+            store.snapshot(self.repo, self.repo/'results/backup', paths=[path])
+            with self.assertRaises(PipelineError):
+                store.hydrate(path, {store.MARKER: 1, 'value': {
+                    store.REFERENCE: {'sha256': '0'*64, 'bytes': 1}}})
+        self.assertGreaterEqual(len(connections), 6)
+        for db in connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute('SELECT 1')
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.repo=Path(self.tmp.name)

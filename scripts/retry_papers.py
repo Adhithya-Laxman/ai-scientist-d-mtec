@@ -320,8 +320,10 @@ def main(argv=None):
             if getattr(args, key) is not None:
                 options[key] = None if key == "request_timeout" and getattr(args, key) == 0 else getattr(args, key)
         options = RunOptions(**options)
+        require_private(repo, [repo/'data/rag/rate_limits'])
         async def execute():
-            async with Execution(_api_key(repo), options=options) as execution:
+            async with Execution(_api_key(repo), options=options,
+                                 rate_limit_dir=repo/'data/rag/rate_limits') as execution:
                 return await retry_pipeline(repo, args.from_run, args.run_id, toolkit=repo / args.toolkit,
                                             execution=execution, resume=args.resume)
         directory = asyncio.run(execute())

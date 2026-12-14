@@ -8,6 +8,62 @@ from ai_scientist.storage import write_json,read_json,file_hash
 from ai_scientist_harness import baseline_queue as queue
 
 class BaselineQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_batch_cancellation_waits_for_an_admitted_grade(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            sources = [dict(model='invented', qid=qid, paper=11, run_id='native-'+qid) for qid in ['Q1','Q2']]
+            record = dict(model_key='invented', strategy='question-batched-baseline-v1', status='success',
+                answer_markdown='{"answers":[{"question_id":"Q1","answerable":true,"final_answer":"A","worked_solution":"Synthetic"}]}')
+            write_json(repo/'results/native-Q1/jobs/saved.json', record)
+            pipeline = SimpleNamespace(repo=repo, directory=repo/'results/grading', records=lambda _: iter([record]))
+            started, release = asyncio.Event(), asyncio.Event()
+            async def grade(model, qid, answer):
+                started.set()
+                await release.wait()
+                return dict(model=model, qid=qid, status='validated')
+            with patch.object(queue, 'alive', return_value=True):
+                worker = asyncio.create_task(queue.grade_live_batches(pipeline, grade, sources, {}, lambda *a: None))
+                try:
+                    await asyncio.wait_for(started.wait(), 1)
+                    worker.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(worker.done())
+                finally:
+                    release.set()
+                    if not worker.done():
+                        worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+            self.assertTrue(worker.cancelled())
+            self.assertEqual(read_json(pipeline.directory/'grades-private.json')[0]['status'], 'validated')
+
+    async def test_live_batches_drain_started_grades_before_reporting_missing_owner_saves(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            sources = [dict(model='invented', qid=qid, paper=11, run_id='native-'+qid)
+                       for qid in ['Q1', 'Q2', 'Q3']]
+            for source in sources[:2]:
+                write_json(repo/'results'/source['run_id']/'jobs/saved.json', dict(
+                    model_key='invented', strategy='question-batched-baseline-v1', status='success',
+                    answer_markdown='{"answers":[{"question_id":"'+source['qid']+
+                        '","answerable":true,"final_answer":"A","worked_solution":"Synthetic"}]}'))
+            def records(checkpoint):
+                yield read_json(repo/'results'/checkpoint['run_id']/'jobs/saved.json')
+            finished = []
+            async def grade(model, qid, answer):
+                await asyncio.sleep(0)
+                finished.append(qid)
+                if qid == 'Q1':
+                    raise PipelineError('Synthetic grade failure')
+                return dict(model=model, qid=qid, status='validated')
+            pipeline = SimpleNamespace(repo=repo, directory=repo/'results/grading', records=records)
+            with patch.object(queue, 'alive', return_value=False):
+                with self.assertRaises(PipelineError):
+                    await queue.grade_live_batches(pipeline, grade, sources, {}, lambda *args: None)
+                self.assertEqual(set(finished), {'Q1', 'Q2'})
+                self.assertEqual(read_json(pipeline.directory/'grades-private.json')[0]['qid'], 'Q2')
+
     def test_missing_empty_and_failed_answers_are_not_validated_zeros(self):
         for answer,status in [(None,'missing_answer'),({'answerable':False,'final_answer':7},'unanswered'),
                 ({'answerable':True,'final_answer':''},'empty_answer'),

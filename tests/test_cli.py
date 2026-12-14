@@ -18,6 +18,33 @@ from ai_scientist.documents import load_approved
 
 
 class CliTests(unittest.TestCase):
+    def test_pipeline_commands_share_persistent_quota_between_invocations(self):
+        from ai_scientist.runner import Execution
+        from ai_scientist.storage import write_json
+        now, starts = [100.0], []
+        async def sleep(seconds):
+            now[0] += seconds
+        def execution(*args, **kwargs):
+            return Execution(*args, **kwargs, wall_clock=lambda: now[0], sleep=sleep,
+                transport=httpx.MockTransport(lambda request: starts.append(now[0]) or httpx.Response(200)))
+        async def pipeline(repo, stage, run_id, models, **kwargs):
+            await kwargs['execution'].post({}, lambda: None,
+                'tokenize' if run_id == 'first' else 'chat/completions')
+            directory = repo/'results/pipelines'/run_id
+            write_json(directory/'status.json', {'papers': []})
+            return directory
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(['git', 'init', '--quiet', tmp], check=True)
+            (repo/'.gitignore').write_text('data/\nresults/\n')
+            with mock.patch('ai_scientist.cli.Execution', side_effect=execution), mock.patch(
+                    'ai_scientist.cli._api_key', return_value='synthetic'), mock.patch(
+                    'ai_scientist.pipeline.execute_pipeline', side_effect=pipeline), redirect_stdout(io.StringIO()):
+                for run_id in ['first', 'second']:
+                    self.assertEqual(main(['--repo', tmp, 'pipeline', 'baseline', '--run-id', run_id,
+                        '--models', 'qwen3-8b', '--remote-tokenizer', '--requests-per-minute', '15']), 0)
+        self.assertEqual(starts, [100.0, 104.0])
+
     def test_live_model_listing_uses_catalogue_and_numbers_only_reviewed_chat_models(self):
         def handler(request):
             self.assertEqual((request.method, request.url.path), ("GET", "/v1/models"))
@@ -89,6 +116,8 @@ class CliTests(unittest.TestCase):
                     code = main(["--repo", str(repo), "run", "--input", str(source), "--models", "qwen3-8b", "--run-id", "cli-test", "--limits-file", str(limits)])
             self.assertEqual(code, 0)
             self.assertIn("success=1", output.getvalue())
+            from ai_scientist.storage import fingerprint
+            self.assertTrue((repo/'data/rag/rate_limits'/(fingerprint('fake')+'.quota')).exists())
             self.assertNotIn("SYNTHETIC_RESPONSE_DO_NOT_LOG", output.getvalue())
             budget = json.loads((repo / "results/cli-test/config.json").read_text())["budgets"][0]
             self.assertGreater(budget["input_tokens"], 10)

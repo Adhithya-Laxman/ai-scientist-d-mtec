@@ -14,6 +14,26 @@ from ai_scientist.storage import fingerprint
 
 
 class RetryPapersTests(unittest.TestCase):
+    def test_retry_launcher_uses_the_same_persistent_quota_as_baselines(self):
+        from scripts import retry_papers
+        from ai_scientist.runner import Execution
+        from ai_scientist.pipeline import _checkpoint
+        async def retry(repo, parent, run_id, **kwargs):
+            await kwargs['execution'].post({}, lambda: None)
+            root = repo/'results/pipelines'/run_id
+            _checkpoint(repo, root/'status.json', {'papers': []})
+            return root
+        def execution(*args, **kwargs):
+            import httpx
+            return Execution(*args, **kwargs, transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+        with patch.object(retry_papers, 'inspect_run', return_value=True), patch.object(
+                retry_papers, '_api_key', return_value='synthetic'), patch.object(
+                retry_papers, 'Execution', side_effect=execution), patch.object(
+                retry_papers, 'retry_pipeline', side_effect=retry):
+            code, _ = self.command('--run', '--run-id', 'recovery')
+        self.assertEqual(code, 0)
+        self.assertTrue((self.repo/'data/rag/rate_limits'/(fingerprint('synthetic')+'.quota')).exists())
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -88,19 +88,19 @@ class SSEChatTransport(httpx.AsyncBaseTransport):
         wire = httpx.Request(request.method, request.url, headers=headers,
             json={**payload, **overrides}, extensions=request.extensions)
         began = time.monotonic()
-        response = await self.inner.handle_async_request(wire)
         trace = {'mode':'sse-chat-v1', 'wire_request_overrides':overrides,
-                 'headers_seconds':time.monotonic()-began, 'stream_received':False}
-        if not response.is_success or 'text/event-stream' not in response.headers.get('content-type', '').lower():
-            response.extensions['transport_trace'] = trace
-            return response
-        trace['stream_received'] = True
-        parts = []
+                 'headers_seconds':None, 'stream_received':False}
+        response, parts = None, []
         try:
-            timeout = self.total_timeout
-            remaining = max(0, timeout - (time.monotonic()-began)) if timeout is not None else None
-            # Read timeouts measure silence; a token stream also needs a total deadline.
-            async with asyncio.timeout(remaining):
+            # The total deadline covers headers and body; HTTP read timeouts measure silence.
+            async with asyncio.timeout(self.total_timeout):
+                response = await self.inner.handle_async_request(wire)
+                trace['headers_seconds'] = time.monotonic()-began
+                if not response.is_success or 'text/event-stream' not in response.headers.get('content-type', '').lower():
+                    response.extensions['transport_trace'] = trace
+                    await response.aread()
+                    return response
+                trace['stream_received'] = True
                 async for part in response.aiter_bytes():
                     if part and not parts:
                         trace['first_chunk_seconds'] = time.monotonic()-began
@@ -116,12 +116,17 @@ class SSEChatTransport(httpx.AsyncBaseTransport):
                 trace['total_deadline_exceeded'] = True
                 error = httpx.ReadTimeout('Stream total request deadline exceeded', request=request)
             body = b''.join(parts)
-            trace.update(chunks=len(parts), bytes=len(body), received_seconds=time.monotonic()-began)
+            if not trace['stream_received']:
+                body = getattr(error, 'wire_response_body', body)
+                trace.update(getattr(error, 'transport_trace', {}))
+            trace.update(chunks=len(parts) if parts else trace.get('chunks', 0),
+                         bytes=len(body), received_seconds=time.monotonic()-began)
             error.wire_response_body = body
             error.transport_trace = trace
             raise error
         finally:
-            await response.aclose()
+            if response is not None:
+                await response.aclose()
         headers = response.headers.copy()
         for key in ('content-length', 'content-encoding', 'transfer-encoding'):
             headers.pop(key, None)

@@ -375,20 +375,24 @@ async def run(inputs, model_keys, **kwargs):
 
 async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=None, transport=None,
               options=RunOptions(), resume=False, strategy=baseline, sleep=asyncio.sleep, clock=time.monotonic,
-              deployment_limits=None, input_counter=None, execution=None, preserve_images=False, on_record=None):
+              deployment_limits=None, input_counter=None, execution=None, preserve_images=False, on_record=None,
+              rate_limit_dir=None):
     """Execute explicit prepared artifacts; role-scoped callers control their inputs."""
     if execution is None and (not api_key or "\n" in api_key or "\r" in api_key):
         raise PipelineError("Set SWISSAI_RESEARCH_API_KEY in the environment before running.")
     if execution is not None:
         options, sleep, clock = execution.options, execution.sleep, execution.clock
     repo = Path(repo).resolve()
+    if rate_limit_dir is not None:
+        require_private(repo, [rate_limit_dir])
     if resume and not run_id:
         raise PipelineError("Resume requires the original run ID.")
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id):
         raise PipelineError("Run IDs must use letters, numbers, hyphens, or underscores.")
     if (options.remote_tokenizer or model_keys == ["all"]) and execution is None:
-        async with Execution(api_key, options=options, transport=transport, sleep=sleep, clock=clock) as shared:
+        async with Execution(api_key, options=options, transport=transport, sleep=sleep, clock=clock,
+                             rate_limit_dir=rate_limit_dir) as shared:
             return await run_prepared(papers, model_keys, repo=repo, run_id=run_id, resume=resume,
                 strategy=strategy, deployment_limits=deployment_limits, input_counter=input_counter, execution=shared,
                 preserve_images=preserve_images, on_record=on_record)
@@ -471,7 +475,7 @@ async def run_prepared(papers, model_keys, *, repo: Path, run_id=None, api_key=N
         async with AsyncExitStack() as stack:
             if execution is None:
                 execution = await stack.enter_async_context(Execution(api_key, options=options, transport=transport,
-                                                                      sleep=sleep, clock=clock))
+                    sleep=sleep, clock=clock, rate_limit_dir=rate_limit_dir))
             async def execute(path, paper, model):
                 job_id = job_identity(paper, model)
                 started_at, start = datetime.now(timezone.utc).isoformat(), clock()

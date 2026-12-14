@@ -366,25 +366,35 @@ async def grade_live_batches(pipeline, grade_cell, sources, owner, publish, *, p
         rows[key]=row
         write_json(pipeline.directory/'grades-private.json',list(rows.values()))
         publish(len(sources),list(rows.values()))
-    while True:
-        for source in sources:
-            key=source['model'],source['qid']
-            if key in tasks:continue
-            directory=repo/'results'/source['run_id']
-            paths=list((directory/'jobs').glob('*.json'))
-            if not paths:continue
-            if len(paths)!=1:raise PipelineError('Unexpected batch native job count.')
-            path=paths[0]
-            checkpoint=dict(run_id=source['run_id'],records={path.name:file_hash(path)},states={})
-            record=next(pipeline.records(checkpoint))
-            if record['model_key']!=key[0] or record['strategy']!='question-batched-baseline-v1':
-                raise PipelineError('Batch native identity changed.')
-            tasks[key]=asyncio.create_task(grade(source,record,path))
-        for task in tasks.values():
-            if task.done() and task.exception() is not None:raise task.exception()
-        if len(tasks)==len(sources):break
-        if not alive(owner):
-            raise PipelineError('Batch owner exited before all targeted saves; saved grades retained.')
-        await asyncio.sleep(poll_seconds)
-    await asyncio.gather(*tasks.values())
+    try:
+        while True:
+            for source in sources:
+                key=source['model'],source['qid']
+                if key in tasks:continue
+                directory=repo/'results'/source['run_id']
+                paths=list((directory/'jobs').glob('*.json'))
+                if not paths:continue
+                if len(paths)!=1:raise PipelineError('Unexpected batch native job count.')
+                path=paths[0]
+                checkpoint=dict(run_id=source['run_id'],records={path.name:file_hash(path)},states={})
+                record=next(pipeline.records(checkpoint))
+                if record['model_key']!=key[0] or record['strategy']!='question-batched-baseline-v1':
+                    raise PipelineError('Batch native identity changed.')
+                tasks[key]=asyncio.create_task(grade(source,record,path))
+            for task in tasks.values():
+                if task.done() and task.exception() is not None:raise task.exception()
+            if len(tasks)==len(sources):break
+            if not alive(owner):
+                raise PipelineError('Batch owner exited before all targeted saves; saved grades retained.')
+            await asyncio.sleep(poll_seconds)
+    finally:
+        pending = asyncio.gather(*tasks.values(), return_exceptions=True)
+        try:
+            settled = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await pending
+            raise
+        for result in settled:
+            if isinstance(result, BaseException):
+                raise result
     return list(rows.values())

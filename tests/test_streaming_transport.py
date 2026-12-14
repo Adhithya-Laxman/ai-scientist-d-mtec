@@ -22,6 +22,51 @@ def events(*chunks, done=True):
 
 
 class StreamingTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_error_body_deadline_closes_response(self):
+        closed = []
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                await asyncio.Event().wait()
+                yield b''
+            async def aclose(self):
+                closed.append(True)
+        class Respond(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                return httpx.Response(503, stream=Body())
+        async with httpx.AsyncClient(transport=SSEChatTransport(Respond(), total_timeout=.02)) as client:
+            with self.assertRaises(httpx.ReadTimeout):
+                await asyncio.wait_for(client.post('https://synthetic.invalid/chat/completions', json={}), .5)
+        self.assertEqual(closed, [True])
+
+    async def test_header_failure_preserves_evidence_from_inner_transport(self):
+        def serve(request):
+            error = httpx.RemoteProtocolError('Synthetic failure', request=request)
+            error.wire_response_body = b'synthetic preserved partial wire'
+            error.transport_trace = {'stream_received': True, 'chunks': 1}
+            raise error
+        async with httpx.AsyncClient(transport=SSEChatTransport(httpx.MockTransport(serve))) as client:
+            with self.assertRaises(httpx.RemoteProtocolError) as caught:
+                await client.post('https://synthetic.invalid/chat/completions', json={})
+        self.assertEqual(caught.exception.wire_response_body, b'synthetic preserved partial wire')
+        self.assertTrue(caught.exception.transport_trace['stream_received'])
+        self.assertEqual(caught.exception.transport_trace['chunks'], 1)
+
+    async def test_total_deadline_covers_waiting_for_headers(self):
+        cancelled = asyncio.Event()
+        class Waiting(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+        async with httpx.AsyncClient(transport=SSEChatTransport(Waiting(), total_timeout=.02)) as client:
+            with self.assertRaises(httpx.ReadTimeout) as caught:
+                await asyncio.wait_for(client.post('https://synthetic.invalid/chat/completions', json={}), .5)
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(caught.exception.transport_trace['stream_received'])
+        self.assertTrue(caught.exception.transport_trace['total_deadline_exceeded'])
+        self.assertEqual(caught.exception.wire_response_body, b'')
+
     async def test_active_stream_cannot_extend_total_request_deadline(self):
         class Endless(httpx.AsyncByteStream):
             async def __aiter__(self):
