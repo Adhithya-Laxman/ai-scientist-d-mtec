@@ -38,11 +38,12 @@ Only the Python standard library is needed. Outputs go under `results/`, which i
 ## Real results (read-only)
 ```bash
 python3 -m ai_scientist_eval.from_results results results/eval/real-data
-python3 -m ai_scientist_eval evaluate results/eval/real-data/c3-branch.jsonl --reference results/eval/real-data/baseline.jsonl
-python3 -m ai_scientist_eval.report results/eval/report.html results/eval/real-data/baseline.jsonl results/eval/real-data/c3-branch.jsonl --provenance results/eval/real-data/provenance.json
+python3 -m ai_scientist_eval evaluate results/eval/real-data/c3-branch__calc-web-rag.jsonl --reference results/eval/real-data/baseline.jsonl
+python3 -m ai_scientist_eval.report results/eval/report.html results/eval/real-data/baseline.jsonl results/eval/real-data/c3-branch__calc-web-rag.jsonl --provenance results/eval/real-data/provenance.json
 ```
 - It reads the finished `final-c3-calc-web-rag-r1-paper*` matrix runs and their frozen baselines, and writes per-question attempts plus `provenance.json`. Provenance holds the code hash, the baseline run, each case run and whether the rubric fingerprints match.
-- Each combination in a matrix is read from its own case run. With one combination the output is `c3-branch.jsonl`; with several, each gets its own policy id and file (`c3-branch:calc` → `c3-branch__calc.jsonl`). The baseline is written once per model and question.
+- Each combination is read from its own case run and always gets its own policy id and file (`c3-branch:calc` → `c3-branch__calc.jsonl`), even in a single-case matrix. The same combination keeps that identity across papers; different combinations remain separate. If the combination is missing, the case-run id is used instead. The baseline is written once per model and question.
+- Use a new output directory when regenerating older exports: previously generated `c3-branch.jsonl` files are not rewritten or removed by this naming change.
 - A matrix must hold one paper and one baseline run; anything else is refused.
 - `matrix.csv` records no request count, so requests are unknown. Blank token counts stay unknown too.
 - Only numbers are read. Answer and grader text are not.

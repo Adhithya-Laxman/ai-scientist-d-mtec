@@ -86,14 +86,43 @@ class Converter(unittest.TestCase):
             run = [a for a in harness if a.policy_id == policy]
             self.assertEqual(compare(run, base, n_boot=0)["pairs"], 2)
 
-    def test_one_combination_keeps_the_plain_label(self):
+    def test_combination_identity_is_stable_in_single_and_multiple_case_matrices(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             write_paper(root, "caseA", {"m1": {"Q1.a": 2, "Q1.b": 2, "Q2.a": 6}})
+            write_paper(root, "caseB", {"m1": {"Q1.a": 0, "Q1.b": 0, "Q2.a": 0}})
             write_paper(root, "base", {"m1": {"Q1.a": 1, "Q1.b": 1, "Q2.a": 3}})
-            matrix = self.make_matrix(root, [dict(model_key="m1", combination="calc+web+rag", case_run="caseA")])
-            harness, _, _ = convert_matrix(root, matrix)
-        self.assertEqual({a.policy_id for a in harness}, {"c3-branch"})
+            calc = dict(model_key="m1", combination="calc", case_run="caseA")
+            single = self.make_matrix(root, [calc])
+            multiple = self.make_matrix(root, [calc, dict(model_key="m1", combination="web", case_run="caseB")],
+                                        "run-r1-paper8")
+            harness, _, prov = convert_matrix(root, single)
+            combined, _, _ = convert_matrix(root, multiple)
+        self.assertEqual({a.policy_id for a in harness}, {"c3-branch:calc"})
+        self.assertEqual(prov["case_runs"][0]["policy_id"], "c3-branch:calc")
+        self.assertEqual({a.policy_id for a in combined}, {"c3-branch:calc", "c3-branch:web"})
+
+    def test_command_keeps_single_combination_papers_in_separate_policy_files(self):
+        from ai_scientist_eval.from_results import main
+        from ai_scientist_eval.schema import load_attempts
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            write_paper(root, "caseA", {"m1": {"Q1.a": 2, "Q1.b": 2, "Q2.a": 6}})
+            write_paper(root, "caseB", {"m1": {"Q1.a": 0, "Q1.b": 0, "Q2.a": 0}})
+            write_paper(root, "base", {"m1": {"Q1.a": 1, "Q1.b": 1, "Q2.a": 3}})
+            for paper, combination, case in ((7, "calc", "caseA"), (8, "web", "caseB"), (9, "calc", "caseA")):
+                matrix = self.make_matrix(root, [dict(model_key="m1", combination=combination, case_run=case)],
+                                          f"final-c3-calc-web-rag-r1-paper{paper}")
+                (matrix / "status.json").write_text("{}")
+            out = root / "out"
+            main([str(root), str(out)])
+            calc = load_attempts(out / "c3-branch__calc.jsonl")
+            web = load_attempts(out / "c3-branch__web.jsonl")
+            self.assertEqual({a.case_id for a in calc}, {"p7:Q1", "p7:Q2", "p9:Q1", "p9:Q2"})
+            self.assertEqual({a.case_id for a in web}, {"p8:Q1", "p8:Q2"})
+            self.assertEqual({a.policy_id for a in calc}, {"c3-branch:calc"})
+            self.assertEqual({a.policy_id for a in web}, {"c3-branch:web"})
+            self.assertFalse((out / "c3-branch.jsonl").exists())
 
     def test_more_than_one_paper_or_a_repeated_model_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -123,7 +152,7 @@ class Converter(unittest.TestCase):
             main([str(root), str(root / "out")])
             provenance = json.loads((root / "out/provenance.json").read_text())
             self.assertEqual([p["paper"] for p in provenance], ["7"])
-            self.assertTrue((root / "out/c3-branch.jsonl").exists())
+            self.assertTrue((root / "out/c3-branch__caseA.jsonl").exists())
 
     def test_unrecorded_usage_stays_unknown(self):
         with tempfile.TemporaryDirectory() as d:

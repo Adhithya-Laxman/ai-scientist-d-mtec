@@ -1,7 +1,7 @@
 """Turn real matrix results into per-question attempts, read-only.
 
-For each finished matrix run (e.g. final-c3-calc-web-rag-r1-paper13) it writes two
-attempt files: the harness run and its frozen baseline (the matrix's parent run).
+For finished matrix runs (e.g. final-c3-calc-web-rag-r1-paper13) it writes one
+attempt file per harness combination and its frozen baseline (the parent run).
 Numbers only: question ids, points, status, tokens. Answer and explanation text are
 never read into the attempts.
 
@@ -70,9 +70,9 @@ def convert_matrix(results, matrix_dir, harness_label="c3-branch", baseline_labe
     """One matrix run -> (harness attempts, baseline attempts, provenance).
 
     A matrix can hold several combinations (calc, web, rag, ...). Each has its own
-    case run, so each is read from its own folder and gets its own policy id
-    (harness_label when there is one combination, harness_label:combination when
-    there are several). The baseline is written once per model and question.
+    case run, so each is read from its own folder and gets the stable policy id
+    harness_label:combination, independent of how many cases a matrix contains.
+    The baseline is written once per model and question.
     """
     results, matrix_dir = Path(results), Path(matrix_dir)
     config = json.loads((matrix_dir / "config.json").read_text())
@@ -94,7 +94,6 @@ def convert_matrix(results, matrix_dir, harness_label="c3-branch", baseline_labe
     combination = {case: case_rows[0].get("combination") or case for case, case_rows in by_case.items()}
     if len(set(combination.values())) != len(by_case):
         raise ValueError(f"{matrix_dir.name}: two case runs share one combination name")
-    several = len(by_case) > 1
 
     base_paper = results / "pipelines" / parent / "papers" / paper_id
     base_grading = json.loads((base_paper / "rubric/grading.json").read_text())
@@ -110,7 +109,7 @@ def convert_matrix(results, matrix_dir, harness_label="c3-branch", baseline_labe
         elif case_questions != questions:
             raise ValueError(f"{matrix_dir.name}: case run {case} has a different question set")
         points = _points(harness_paper / "criteria.csv") if (harness_paper / "criteria.csv").exists() else {}
-        policy_id = f"{harness_label}:{combination[case]}" if several else harness_label
+        policy_id = f"{harness_label}:{combination[case]}"
         seen = set()
         for r in case_rows:
             model = r["model_key"]
