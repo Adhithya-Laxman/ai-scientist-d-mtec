@@ -424,3 +424,18 @@ It scans source `.env`/credential environment values only inside its process to
 refuse accidental credential bytes in artifacts; it never prints those values.
 The destination must be new. A failed transfer leaves an unpublished `.partial`
 artifact for local diagnosis; only a fully hash-verified ZIP is published.
+
+## Cleanup and dead-code verification inventory
+
+No whole application module is certified safe to delete. The three helpers below
+were verified to have no callers in tracked `src/`, `scripts/`, `dashboard/`,
+`docs/`, `tests/`, `pyproject.toml`, or `compose.yaml`:
+
+| Candidate | Approximate size | Verification & decision |
+|---|---|---|
+| `dashboard/experiments.py::course_boards()` | ~48 lines | Unreferenced in tracked files and configs; **retain** for compatibility/frozen-recovery safety (not removed in this pass). |
+| `scripts/optimizer_quality_episode.py::active_quality_launch()` | ~10 lines | Unreferenced in tracked files and configs; **retain** for compatibility/frozen-recovery safety (not removed in this pass). |
+| `src/ai_scientist_harness/coaching_exam_followup.py::prepare_exam_queues()` | ~45 lines | Unreferenced in tracked files and configs; **retain** for compatibility/frozen-recovery safety (not removed in this pass). |
+
+Verify any external/local supervisor or cron launchers outside git before
+scheduling future removal.

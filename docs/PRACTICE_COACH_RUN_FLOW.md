@@ -1,7 +1,10 @@
 # Practice Coach run and recovery
 
-The dashboard is local at http://127.0.0.1:8768/. It reports saved work every
-10 seconds. A running dashboard does not imply that the worker is running.
+Saved coaching and exam outcomes can be inspected locally on the maintained
+results dashboard (`dashboard/app.py` at <http://127.0.0.1:8773/>; see
+[RETAINED_RESULTS_DASHBOARD.md](RETAINED_RESULTS_DASHBOARD.md)). A running
+dashboard only displays saved checkpoints and does not imply that a worker is
+currently running.
 
 ```mermaid
 flowchart TD

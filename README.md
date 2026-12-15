@@ -127,24 +127,31 @@ flowchart TD
 
 ## Setup
 
-Linux, macOS or WSL2 with Python 3.11+. The runner relies on POSIX file locks, so
-native Windows Python is not supported. Use Docker or WSL2 there; see
-[docs/WINDOWS_DOCKER.md](docs/WINDOWS_DOCKER.md). No GPU is needed for remote
-model calls or for the cached RAG path.
+Follow these steps in order from a clean checkout:
 
-```bash
-uv sync --locked --extra test --extra toolkit --extra harness
-# optional: --extra dashboard (Streamlit), --extra vision (local image encoders)
-```
+1. **Checkout and system prerequisites:** clone this repository and enter the
+   project root. Linux, macOS or WSL2 with Python 3.11+ is required (the runner
+   relies on POSIX file locks, so native Windows Python is not supported; use
+   Docker or WSL2 per [docs/WINDOWS_DOCKER.md](docs/WINDOWS_DOCKER.md)). No GPU
+   is needed for remote model calls or for the cached RAG path.
+2. **Install Python dependencies:**
 
-- **Scoring toolkit:** clone it as the sibling folder `../command_line_scoring`.
-  Grading uses its validator and compiler.
-- **Data:** papers go under `data/organized/` (`questions/`, `solutions/`,
-  optional `rubrics/`). Teammates restore the shared data and results snapshot
-  with `scripts/transfer_harness_snapshot.py`
-  ([docs/TEAM_HANDOFF.md](docs/TEAM_HANDOFF.md)).
-- **Credentials:** put them in a local, gitignored `.env`. Never paste its
-  contents anywhere.
+   ```bash
+   uv sync --locked --extra test --extra toolkit --extra harness
+   # optional: --extra dashboard (Streamlit), --extra vision (local image encoders)
+   ```
+
+3. **Scoring toolkit:** clone the supervisor's `command_line_scoring` repository
+   as the sibling folder `../command_line_scoring` at the verified revision
+   referenced by your run's `config.json` / team handoff manifest. Grading uses
+   its validator and compiler.
+4. **Private inputs or snapshot restoration:** place local papers under
+   `data/organized/` (`questions/`, `solutions/`, optional `rubrics/`), or
+   restore a shared private data-and-results archive into a fresh checkout using
+   `scripts/transfer_harness_snapshot.py`
+   ([docs/TEAM_HANDOFF.md](docs/TEAM_HANDOFF.md)).
+5. **Credentials:** put keys in a local, gitignored `.env` (never paste or
+   commit its contents):
 
   ```dotenv
   SWISSAI_RESEARCH_API_KEY=YOUR_OWN_KEY
@@ -171,6 +178,19 @@ uv sync --locked --extra test --extra toolkit --extra harness
 - **Qdrant (for RAG):**
   `docker compose -f compose.handoff.yaml up -d qdrant`
   (`http://localhost:6333`; use `http://qdrant:6333` from inside Compose).
+
+### Fresh experiment vs. reproducing historical results
+
+- **Reproducing or inspecting historical results:** restore the private
+  snapshot (`scripts/transfer_harness_snapshot.py`), inspect saved outcomes on
+  the dashboard (`dashboard/app.py` on port `8773`), or re-run offline
+  evaluator comparisons (`ai_scientist_eval`). Do **not** edit historical
+  `results/` or `config.json` files; each historical run records its own
+  frozen runtime hashes and settings in `config.json`.
+- **Starting a fresh experiment:** use a new `--run-id`, confirm scope and
+  non-overlapping paper assignments before making live provider calls, and
+  resume interruptions only with `--resume` and identical flags (or recover
+  into a new run ID with `--from-run`).
 
 ## 1. Baseline
 
