@@ -47,13 +47,13 @@ preview. If all listed papers are already assigned, it exits successfully withou
 starting a pipeline. Missing/disallowed or duplicate sources retain their usual
 skip reasons. This uses the paired whitelist; it does not discover new pairs.
 
-Four starts per minute leaves room alongside an existing run configured for ten.
-**Note (December 2026):** this baseline runner limits request starts only
-within its own process (`--requests-per-minute`, at most 15 per key). It does
-not use the shared quota files of the Practice Coach, held-out, pilot and
-recovery commands, so a baseline run and such a job on the same key must keep
-their combined rate within 15 starts per minute. Concurrency is a separate
-in-flight limit and is not guaranteed throughput. Start only one new `--unstarted` selection at a
+**Update (15 December 2026):** baseline CLI and retry entry points now use the
+same persistent quota directory (`data/rag/rate_limits/`) as Practice Coach,
+held-out, pilot and recovery commands. Earlier frozen workers keep their old
+limiter behavior. Keep the combined rate within 15 starts per minute per key;
+separate clones do not coordinate unless they share the quota directory.
+Concurrency is a separate in-flight limit and is not guaranteed throughput.
+Start only one new `--unstarted` selection at a
 time: simultaneous launches are not atomically reserved across different run IDs.
 Run recovery separately for previously failed papers. The wrapper and options
 also work with `.venv/bin/python scripts/run_papers.py` on Linux. Keep the same

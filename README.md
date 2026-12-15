@@ -23,19 +23,10 @@ paper and question, graded in both), and state the differences in input
 protocol, resources and interventions (see
 [How to report numbers](#how-to-report-numbers)).
 
-**Status (December 2026).** The pipeline was frozen at commit `c5cf36ce`
-(9 December 2026). Commit `4933ad2` (13 December 2026) added bounded recovery
-of missing baseline and pilot answers and the MIT license. This README
-describes that code.
-
-- That commit includes the last transport and batching fixes:
-  - a truncated streamed reply can trigger question batching;
-  - an empty final answer uses a remaining attempt;
-  - batch answers are graded as soon as each is saved.
-- Runs that started earlier used earlier code versions. Each run records its
-  own frozen runtime (code hashes and settings in its `config.json`). That
-  record, not this README, defines how a particular result was produced.
-- Work now focuses on the poster and report.
+**Current code.** This guide follows the maintained source on `main`, including
+shared baseline quotas and stable evaluator identities for each tool combination.
+Historical runs keep their own frozen code and settings in `config.json`; updating
+this checkout does not change or restart them.
 
 All data, results and credentials stay local and are never committed (see
 [Rules](#rules)).
@@ -45,6 +36,7 @@ All data, results and credentials stay local and are never committed (see
 - [Courses and exam papers](#courses-and-exam-papers)
 - [How the pipeline fits together](#how-the-pipeline-fits-together)
 - [Repository map](#repository-map)
+- [Try it offline](#try-it-offline)
 - [Setup](#setup)
 - [1. Baseline](#1-baseline)
 - [2. Harness conditions](#2-harness-conditions)
@@ -81,35 +73,21 @@ its course, for example "Econometrics (papers 4, 5)".
 
 ## How the pipeline fits together
 
-```mermaid
-flowchart TD
-    D[Question papers, reference solutions, optional rubrics] --> P[Preparation: literal text and page images]
-    P --> G[Frozen grading guide: supplied rubric or Qwen-authored]
-    P --> B[Baseline: whole paper per model]
-    G --> J[Grading: local checks + Qwen judge]
-    B --> J
-    P --> H[Harness: question by question]
-    H --> T{Tools per condition}
-    T --> C1[calc]
-    T --> C2[web]
-    T --> C3[rag]
-    T --> C4[calc+web+rag]
-    C1 --> J
-    C2 --> J
-    C3 --> J
-    C4 --> J
-    J --> R[Recovery runs for failed requests or grades]
-    R --> E[Matched comparison, coverage, cost]
-    E --> V[Reports, dashboard, evaluator]
-```
+![Architecture: preparation, coaching and selection, exam execution, grading and reporting](docs/architecture/architecture-final.png)
 
-- Solvers only ever see the questions. Reference solutions and rubrics go only
-  to rubric authoring and grading.
+Read the diagram from top to bottom: prepare and freeze inputs; optionally coach
+and select policies on practice; run baseline or harness; grade and compare saved
+answers. The extra unused-practice study evaluates frozen policies without
+changing their ranks. This is a schematic overview, not evidence that every
+historical run completed every stage.
+
+- Solvers see questions and only the resources allowed by their condition.
+  Reference solutions and rubrics go only to rubric authoring and grading.
 - Every run freezes its sources, model cohort, prompts, code hashes and
   settings. `--resume` continues the same run. A changed setup needs a new run
   ID, usually with `--recover-from` to reuse matching successful work.
-- A failed request or missing grade stays visible as a failure. It is never
-  turned into a score of zero.
+- Transport failures and missing grades stay visible as failures, not scores of
+  zero. Genuine unanswered responses follow the frozen scoring policy.
 
 ## Repository map
 
@@ -125,72 +103,134 @@ flowchart TD
 | `config/` | Example deployment-limits file. |
 | `compose*.yaml`, `Dockerfile` | Docker setup, including Qdrant for RAG and an optional GPU profile. |
 
+## Try it offline
+
+From the repository root, these commands generate invented results, compare them,
+and write an HTML report. They need only Python 3.11+ — no keys, private data,
+scoring toolkit or model calls.
+
+```bash
+export PYTHONPATH=src
+python3 -m ai_scientist_eval fake results/eval/demo
+python3 -m ai_scientist_eval evaluate results/eval/demo/c3-review.jsonl \
+  --reference results/eval/demo/baseline.jsonl
+python3 -m ai_scientist_eval.report results/eval/demo/report.html \
+  results/eval/demo/baseline.jsonl results/eval/demo/c3-review.jsonl
+```
+
+Open `results/eval/demo/report.html` in your browser. These are synthetic examples,
+not reproduced exam scores. To run the real pipeline, continue below.
+
 ## Setup
 
-Follow these steps in order from a clean checkout:
+Use Linux, macOS or WSL2 with Git and Python 3.11+. Native Windows users should
+follow [Windows/Docker setup](docs/WINDOWS_DOCKER.md). Remote model calls and the
+restored-cache RAG path need no GPU.
 
-1. **Checkout and system prerequisites:** clone this repository and enter the
-   project root. Linux, macOS or WSL2 with Python 3.11+ is required (the runner
-   relies on POSIX file locks, so native Windows Python is not supported; use
-   Docker or WSL2 per [docs/WINDOWS_DOCKER.md](docs/WINDOWS_DOCKER.md)). No GPU
-   is needed for remote model calls or for the cached RAG path.
-2. **Install Python dependencies:**
+### 1. Install the project
 
-   ```bash
-   uv sync --locked --extra test --extra toolkit --extra harness
-   # optional: --extra dashboard (Streamlit), --extra vision (local image encoders)
-   ```
+Install `uv` using its [official installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+The Linux/macOS standalone installer is:
 
-3. **Scoring toolkit:** clone the supervisor's `command_line_scoring` repository
-   as the sibling folder `../command_line_scoring` at the verified revision
-   referenced by your run's `config.json` / team handoff manifest. Grading uses
-   its validator and compiler.
-4. **Private inputs or snapshot restoration:** place local papers under
-   `data/organized/` (`questions/`, `solutions/`, optional `rubrics/`), or
-   restore a shared private data-and-results archive into a fresh checkout using
-   `scripts/transfer_harness_snapshot.py`
-   ([docs/TEAM_HANDOFF.md](docs/TEAM_HANDOFF.md)).
-5. **Credentials:** put keys in a local, gitignored `.env` (never paste or
-   commit its contents):
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
 
-  ```dotenv
-  SWISSAI_RESEARCH_API_KEY=YOUR_OWN_KEY
-  # additional independently authorized keys, if any (select with --api-key-count N):
-  SWISSAI_RESEARCH_API_KEY2=...
-  ```
+Follow the installer's PATH instructions, then check `uv --version`. If you
+already have a working installation, skip the installer.
 
-  If a shell has an old `SWISSAI_RESEARCH_API_KEY` exported, it is used instead
-  of `.env`. Run `unset` on it first.
-- **Rate limits:** at most 15 HTTP request starts per minute per key; with five
-  distinct keys, 75 in total.
-  - The Practice Coach, held-out, pilot and recovery commands share each key's
-    allowance through locked quota files in `data/rag/rate_limits/`, so they
-    coordinate with each other on the same checkout. Their limit covers
-    tokenization, solving, judging, embeddings and reranking.
-  - The baseline pipeline (`ai-scientist`, `scripts/run_papers.py`) does not
-    use these files: it limits only its own process (`--requests-per-minute`).
-    If it runs next to another job on the same key, keep their combined rate
-    within 15 starts per minute.
-  - Concurrency is a separate in-flight limit, and neither is guaranteed
-    throughput.
-  - Local quota files cannot coordinate two machines, so do not run the same
-    key from two machines.
-- **Qdrant (for RAG):**
-  `docker compose -f compose.handoff.yaml up -d qdrant`
-  (`http://localhost:6333`; use `http://qdrant:6333` from inside Compose).
+Clone the repository, then run every command from its root:
 
-### Fresh experiment vs. reproducing historical results
+```bash
+git clone https://github.com/Adhithya-Laxman/ai-scientist-d-mtec.git
+cd ai-scientist-d-mtec
+uv --version
+uv sync --locked --extra test --extra toolkit --extra harness --extra dashboard
+.venv/bin/python -m ai_scientist --help
+```
 
-- **Reproducing or inspecting historical results:** restore the private
-  snapshot (`scripts/transfer_harness_snapshot.py`), inspect saved outcomes on
-  the dashboard (`dashboard/app.py` on port `8773`), or re-run offline
-  evaluator comparisons (`ai_scientist_eval`). Do **not** edit historical
-  `results/` or `config.json` files; each historical run records its own
-  frozen runtime hashes and settings in `config.json`.
-- **Starting a fresh experiment:** use a new `--run-id`, confirm scope and
-  non-overlapping paper assignments before making live provider calls, and
-  resume interruptions only with `--resume` and identical flags (or recover
-  into a new run ID with `--from-run`).
+Already in a checkout? Skip `git clone` and `cd`.
+If `uv --version` fails with a Snap permission error, fix that host installation
+before continuing; the project environment has not been installed. The lockfile
+must remain unchanged. Do not sync an environment used by an active run.
+
+Chrome/Chromium is also needed for answer-PDF rendering. Complex DOCX inputs need
+LibreOffice. The [Docker setup](docs/WINDOWS_DOCKER.md) supplies these system tools;
+Python dependencies alone do not install them.
+
+### 2. Get the scoring toolkit
+
+From this repository root, create the sibling checkout used for validation and
+compilation (requires access to the supervisor's repository):
+
+```bash
+git clone --branch openai-compatible-endpoints \
+  https://gitlab.ethz.ch/adevos/command_line_scoring.git ../command_line_scoring
+git -C ../command_line_scoring checkout be82e05
+```
+
+`be82e05` is the tested revision recorded in the [Docker guide](docs/WINDOWS_DOCKER.md).
+For a historical reproduction, use the toolkit revision recorded in that run's
+private handoff instead. Preserve an existing toolkit checkout rather than
+cloning over it or switching it while a job is using it.
+
+### 3. Restore the private inputs
+
+A Git clone contains code, not the dataset or saved results. Ask the owner for
+the private handoff archive and restore it into a **fresh checkout**, following
+[TEAM_HANDOFF.md](docs/TEAM_HANDOFF.md). Do not overwrite an active checkout.
+
+| What you want to do | What you need in addition to code |
+|---|---|
+| Start a baseline | Question/solution pairs and the paired-paper whitelist `data/pipeline/hardcoded/tree-605b7493.json` (or your own `--papers-file`) |
+| Run the cached harness | Frozen baseline results, `results/diagnostics/team-handoff-plan.json`, RAG caches and restored Qdrant vectors |
+| Inspect historical results | The private results snapshot and its required data/cache stores |
+| Start course coaching | A prepared private study manifest; see the [coaching guide](docs/PRACTICE_COACH_RUN_FLOW.md) |
+
+Placing PDFs under `data/organized/` alone does not provide the whitelist, frozen
+rubrics or cached retrieval state. A data-only symlink does not restore saved
+results or Qdrant vectors. Avoid sharing a writable data tree between independent
+experiments; use the handoff restoration workflow.
+
+### 4. Configure live services only when needed
+
+For model calls, create a local, gitignored `.env` with your own authorized key:
+
+```dotenv
+SWISSAI_RESEARCH_API_KEY=YOUR_OWN_KEY
+# Optional additional independent credential, selected with --api-key-count:
+# SWISSAI_RESEARCH_API_KEY2=YOUR_SECOND_KEY
+```
+
+An exported shell key takes precedence over `.env`; unset an old value first.
+Never commit keys or copy someone else's credentials.
+
+For course RAG, start Qdrant and restore its vectors as described in the handoff:
+
+```bash
+docker compose -f compose.handoff.yaml up -d qdrant
+```
+
+Qdrant listens at `http://localhost:6333` (inside Compose: `http://qdrant:6333`).
+Starting an empty service does not restore the frozen retrieval cache.
+
+**Request limits.** Baseline CLI, retry, pilot, coach and held-out entry points
+coordinate credentials through `data/rag/rate_limits/` in the same checkout.
+Tokenization and completion calls share that allowance. Keep each key at no more
+than 15 starts/minute; five distinct keys permit a combined ceiling of 75, not
+promised throughput. Some commands default to a lower rate. Concurrency is a
+separate in-flight limit. Separate clones or machines have separate quota files:
+do not use the same key concurrently across them without a shared limiter.
+
+### 5. Choose your next step
+
+- **New experiment:** preview the baseline selection below, agree the paper/model
+  scope, then use a new run ID. Live commands consume provider quota.
+- **Historical results:** restore the private snapshot and open the dashboard;
+  do not replay archived launch scripts or edit frozen configs.
+- **Resume:** repeat the original command with `--resume` and unchanged settings.
+  Recovery with changed code/settings uses a new run ID and the workflow-specific
+  `--from-run` or `--recover-from` option described below.
 
 ## 1. Baseline
 
@@ -198,7 +238,10 @@ Whole-paper baseline for selected papers of the paired whitelist: preparation,
 rubric freezing, solving, automatic grading, toolkit export and report.
 
 ```bash
-# Accounting for Managers (paper 1)
+# Preview Accounting for Managers (paper 1): no model calls
+.venv/bin/python scripts/run_papers.py --run-id accounting-001 --paper 1 --models all
+
+# Start the same selection only after agreeing scope
 .venv/bin/python scripts/run_papers.py --run-id accounting-001 --paper 1 --models all --run
 # Econometrics (papers 4, 5)
 .venv/bin/python scripts/run_papers.py --run-id econometrics-001 --papers 4 5 \
@@ -342,7 +385,9 @@ Checkpoints, resume rules and course groups are in:
 - [docs/HARNESS_OPTIMIZATION_DESIGN.md](docs/HARNESS_OPTIMIZATION_DESIGN.md)
 - [docs/README_HYBRID_TOOL_SEARCH_IMPLEMENTATION.md](docs/README_HYBRID_TOOL_SEARCH_IMPLEMENTATION.md)
 
-### One-off experiment commands
+<details>
+<summary>Advanced: historical one-off and recovery commands</summary>
+
 
 The final results also used these bounded, one-off commands. They are kept so
 the saved results can be traced back to the code that produced them. Commands
@@ -374,6 +419,8 @@ Related scripts: `scripts/optimizer_quality_episode.py`
 `scripts/optimizer_quality_fullstage.py` (read-only paper history collection,
 also used by the tests).
 
+</details>
+
 ## 4. Results, dashboard and evaluation
 
 **Results dashboard.** This is the single maintained dashboard. It shows
@@ -381,7 +428,6 @@ baselines, harness runs, the Practice Coach H1–H3 policies and coverage. It is
 local only and exports only numbers.
 
 ```bash
-.venv/bin/python -m pip install -e '.[dashboard]'
 .venv/bin/python -m streamlit run dashboard/app.py --server.address 127.0.0.1 \
   --server.port 8773 --server.headless true --browser.gatherUsageStats false
 ```
@@ -408,13 +454,19 @@ model × question pairs. It reports:
 It reads results only and makes no model calls.
 
 ```bash
-python3 -m ai_scientist_eval.from_results results results/eval/real-data
-python3 -m ai_scientist_eval evaluate results/eval/real-data/c3-branch.jsonl \
-  --reference results/eval/real-data/baseline.jsonl
-python3 -m ai_scientist_eval.report results/eval/report.html \
-  results/eval/real-data/baseline.jsonl results/eval/real-data/c3-branch.jsonl \
-  --provenance results/eval/real-data/provenance.json
+.venv/bin/python -m ai_scientist_eval.from_results results results/eval/matrix-export
+.venv/bin/python -m ai_scientist_eval evaluate results/eval/matrix-export/c3-branch__calc-web-rag.jsonl \
+  --reference results/eval/matrix-export/baseline.jsonl
+.venv/bin/python -m ai_scientist_eval.report results/eval/matrix-report.html \
+  results/eval/matrix-export/baseline.jsonl results/eval/matrix-export/c3-branch__calc-web-rag.jsonl \
+  --provenance results/eval/matrix-export/provenance.json
 ```
+
+Use a **new export directory**: old `c3-branch.jsonl` files are not rewritten or
+removed. Each combination always has its own file, even in a single-case matrix:
+`calc` → `c3-branch__calc.jsonl`, `web` → `c3-branch__web.jsonl`, and
+`calc+web+rag` → `c3-branch__calc-web-rag.jsonl`. Choose a file that was actually
+exported; do not combine different policies under one label.
 
 **Scope of the evaluator.**
 
