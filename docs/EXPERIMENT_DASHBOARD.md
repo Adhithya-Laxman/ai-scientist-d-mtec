@@ -1,15 +1,17 @@
 # Local experiment dashboard
 
-Install the optional UI dependency and run from the repository root:
+> **Retired launcher notice:** `scripts/experiment_dashboard.py` and port `8772` have
+> been retired. Use the sole maintained dashboard in `dashboard/app.py` on port
+> `8773` (full guide: [RETAINED_RESULTS_DASHBOARD.md](RETAINED_RESULTS_DASHBOARD.md)):
 
 ```bash
 .venv/bin/python -m pip install -e '.[dashboard]'
-.venv/bin/python -m streamlit run scripts/experiment_dashboard.py --server.address 127.0.0.1 --server.port 8772 --server.headless true --browser.gatherUsageStats false --server.fileWatcherType none
+.venv/bin/python -m streamlit run dashboard/app.py --server.address 127.0.0.1 --server.port 8773 --server.headless true --browser.gatherUsageStats false
 ```
 
-Open <http://127.0.0.1:8772/>. The page refreshes every 30 seconds while open.
+Open <http://127.0.0.1:8773/>.
 It reads local numeric checkpoints and performs no model calls or worker mutations.
-The separate run monitor remains responsible for hourly reporting.
+The separate run monitor remains responsible for periodic reporting.
 
 The held-out/exam view aligns exact frozen policies and shared models. It uses
 completed original held-out rosters, not incomplete retry supplements. Exam scores
