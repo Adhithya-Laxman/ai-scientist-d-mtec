@@ -184,6 +184,11 @@ class QueryPrecomputeTests(unittest.IsolatedAsyncioTestCase):
             async with Execution('invented', transport=httpx.MockTransport(handler), sleep=lambda _: _done()) as execution, \
                     httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as vectors:
                 first = await prepare_library(repo, 'bulk-one', execution, vectors, encoder, workers=2)
+                selected = await prepare_library(repo, 'selected', execution, vectors, encoder, workers=2,
+                    selected_papers=[repo/'data/organized/questions/Invented A/paper.pdf'])
+                self.assertEqual(selected['total_courses'], 1)
+                self.assertEqual(selected['total_papers'], 1)
+                self.assertEqual(selected['counts'], {'courses_complete':1,'papers_complete':1,'failed':0})
                 before = len(remote), encoder.calls
                 second = await prepare_library(repo, 'bulk-two', execution, vectors, encoder, workers=2)
                 points.clear()

@@ -317,6 +317,58 @@ An exported shell key overrides `.env`; unset an old value first. The wrappers
 never source `.env` as shell code or print keys. `data/`, `.env` and `results/`
 are ignored by Git.
 
+### Run the whole flow with one command
+
+After software, data and credentials are set up, this starts a **new single-paper
+end-to-end run**:
+
+```bash
+./run_pipeline.sh all --skip-build \
+  --run-id accounting-flow-001 \
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json \
+  --paper 1 --models apertus-v1.5-70b
+```
+
+Use `--skip-build` with your existing GPU image and installed dependencies. Omit
+it to build the image first. This mode runs the current checkout's application
+source in the GPU container, starts its isolated Qdrant, and makes model calls.
+It requires the same NVIDIA/Docker setup as RAG generation and three configured
+Swiss AI credentials for the existing coaching panel.
+
+The stages run in order:
+
+1. Baseline: preprocessing, solving and grading for the selected paper/models.
+2. RAG: prepare/reuse vectors for that paper and its matching course only.
+3. Coaching: generate six coaching and six held-out selection cases; coach on
+   the first split, freeze the top three on the second, then evaluate those
+   frozen policies on the original exam automatically.
+4. Fixed-tool harness: run `calc`, `web`, `rag` and `calc+web+rag` separately.
+   These are additional tool comparisons, separate from the coached policies.
+
+Practice uses the existing six-family panel; exam solvers use `--models` from
+the baseline. Course materials must be eligible and match the paper's course.
+Keep solutions and rubrics outside the course-material folder.
+
+A failed or partial stage stops the flow before the next one starts. Progress
+and verified stage receipts are in `results/workflows/accounting-flow-001/`.
+Child IDs are `accounting-flow-001-baseline`, `-rag`, `-coaching` and `-harness`.
+This creates its own baseline; it does not migrate the earlier interrupted
+standalone coaching run.
+
+To resume this same full flow, repeat the command with `--resume`:
+
+```bash
+./run_pipeline.sh all --skip-build \
+  --run-id accounting-flow-001 \
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json \
+  --paper 1 --models apertus-v1.5-70b --resume
+```
+
+Completed stages are hash-checked and skipped. An incomplete child resumes with
+its original ID and finite allowances; interrupted starts are never reset.
+Changed source/options or exhausted allowances still stop honestly. The four
+individual scripts remain available for running stages separately below.
+
 ### 4. Run the baseline
 
 After previewing the selection, start the full preparation → solving → grading
@@ -457,6 +509,15 @@ The command below runs a separate fixed-tool comparison; it does not apply the
 coached H1–H3 prompt edits. Skip it unless you also want that comparison.
 
 For a fixed-tool run, first finish the baseline and prepare/reuse its RAG resources:
+
+Use a baseline from this same checkout. A run with only `config.json` is not
+ready: preprocessing must publish its frozen guide, and the baseline must
+publish `results/pipelines/<baseline-id>/scores.csv`. If those files are missing,
+finish/resume the original baseline with its original flags plus `--resume`;
+do not delete its checkpoints or start the harness yet. The wrapper checks for
+the parent config and scores before starting Docker. Existing score files are a
+prerequisite, not proof that every baseline model graded successfully; check the
+baseline's final coverage too.
 
 ```bash
 ./run_pipeline.sh harness --from-runs accounting-001 --papers 1 \

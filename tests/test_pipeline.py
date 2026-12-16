@@ -779,7 +779,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(json.loads((directory / "status.json").read_text())["papers"][0]["status"], "failed")
 
-    async def test_truncated_whole_paper_recovers_in_question_batches_and_reports_the_profile(self):
+    async def test_truncated_whole_paper_recovers_in_question_batches_and_reports_the_profile(self, whole_paper_failure=None):
         original = self.handler
         batches_started = asyncio.Event()
         pending_batches = set()
@@ -795,6 +795,9 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                 value = {"shared_pages": [], "questions": [{"id": "Q1", "pages": [1], "depends_on": []},
                                                           {"id": "Q2", "pages": [1], "depends_on": []}]}
                 return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(value)}, "finish_reason": "stop"}]})
+            if (whole_paper_failure and "[TASK:baseline]" in text and '[BATCH:' not in text
+                    and payload['model'].endswith('/Qwen3-8B')):
+                return httpx.Response(whole_paper_failure, json={'error':'synthetic gateway timeout'})
             response = original(request)
             if "[TASK:baseline]" in text and payload["model"].endswith('/Qwen3-8B'):
                 body = response.json()
@@ -886,6 +889,19 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer['final_answer'], 'A')
         self.assertEqual(batch_answer(dict(status='error', error_category='transport_error'), 'Q2'),
                          (None, 'transport_error'))
+
+    def test_gateway_timeout_enters_existing_question_batching(self):
+        from ai_scientist.batching import needs_batches
+        record = dict(status='error', error_category='http_504', attempt_count=3)
+        self.assertTrue(needs_batches(self.repo, record))
+        self.assertFalse(needs_batches(self.repo, dict(record, error_category='http_503')))
+
+    async def test_gateway_timeout_recovers_in_question_batches(self):
+        from itertools import count
+        clock = count(step=60)
+        execution = Execution
+        with patch('test_pipeline.Execution', side_effect=lambda *a, **kw: execution(*a, **kw, clock=lambda: next(clock))):
+            await self.test_truncated_whole_paper_recovers_in_question_batches_and_reports_the_profile(whole_paper_failure=504)
 
     def test_connection_failures_and_empty_streams_do_not_trigger_batching(self):
         from ai_scientist.batching import needs_batches

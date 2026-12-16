@@ -154,6 +154,15 @@ class EntrypointScriptsTests(unittest.TestCase):
         self.assertEqual(call['argv'][1:], ['-m', 'ai_scientist_harness.optimizer_course_command',
             '--repo', str(self.repo), '--from-run', 'baseline', '--paper', '1', '--run-id', 'coach'])
 
+    def test_full_cycle_reuses_gpu_image_and_delegates_one_command(self):
+        self.executable(self.bin/'docker')
+        result = self.run_script('run_pipeline.sh', 'all', '--skip-build', '--run-id', 'flow', '--paper', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        start, run = [call['argv'][1:] for call in self.calls()]
+        self.assertEqual(start[-3:], ['up','-d','qdrant'])
+        self.assertEqual(run[-7:], ['python','-m','scripts.run_full_cycle','--run-id','flow','--paper','1'])
+        self.assertIn('PYTHONPATH=/workspace/ai-scientist-d-mtec/src', run)
+
     def test_help_for_every_wrapper_has_no_side_effects(self):
         for script in ('setup.sh', 'run_pipeline.sh', 'prepare_rag.sh', 'run_coaching.sh'):
             result = self.run_script(script, '--help')
@@ -167,4 +176,34 @@ class EntrypointScriptsTests(unittest.TestCase):
             result = self.run_script('prepare_rag.sh', mode, '--help')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('Usage:', result.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_harness_blocks_before_docker_when_baseline_scores_are_missing(self):
+        self.executable(self.bin/'docker')
+        parent = self.repo/'results/pipelines/parent'
+        parent.mkdir(parents=True)
+        (parent/'config.json').write_text('{}')
+        result = self.run_script('run_pipeline.sh', 'harness', '--from-runs', 'parent',
+                                 '--papers', '1', '--run-id', 'exam')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('results/pipelines/parent/scores.csv', result.stderr)
+        self.assertEqual(self.calls(), [])
+        (parent/'scores.csv').write_text('synthetic fixture')
+        result = self.run_script('run_pipeline.sh', 'harness', '--from-runs', 'parent',
+                                 '--papers', '1', '--run-id', 'exam')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call, = self.calls()
+        self.assertEqual(call['argv'][-8:], ['python', 'scripts/run_harness_matrix.py',
+                         '--from-runs', 'parent', '--papers', '1', '--run-id', 'exam'])
+
+    def test_harness_checks_every_parent_before_starting_docker(self):
+        self.executable(self.bin/'docker')
+        parent = self.repo/'results/pipelines/ready'
+        parent.mkdir(parents=True)
+        for name in ('config.json', 'scores.csv'):
+            (parent/name).write_text('synthetic fixture')
+        result = self.run_script('prepare_rag.sh', 'harness', '--from-runs', 'ready', 'missing',
+                                 '--run-id', 'exam')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('results/pipelines/missing/config.json', result.stderr)
         self.assertEqual(self.calls(), [])

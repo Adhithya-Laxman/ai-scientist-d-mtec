@@ -33,7 +33,7 @@ def main(argv=None):
     parser.add_argument('--request-timeout', type=float, default=600)
     parser.add_argument('--qdrant-url', default=os.environ.get('QDRANT_URL', 'http://qdrant:6333'))
     parser.add_argument('--benchmark-run', help='optional paper-1 RAG run to execute concurrently with preparation')
-    parser.add_argument('--from-run', help='baseline for the optional benchmark')
+    parser.add_argument('--from-run', help='Prepare only the selected paper and course from this baseline')
     parser.add_argument('--paper', type=int, default=1)
     parser.add_argument('--models', nargs='+', default=['all'])
     parser.add_argument('--toolkit', type=Path, default=Path('../command_line_scoring'))
@@ -47,6 +47,16 @@ def main(argv=None):
             if not args.from_run:
                 raise PipelineError('--from-run is required with --benchmark-run.')
             _identifier(args.from_run)
+        selected_papers = None
+        if args.from_run and not args.benchmark_run:
+            from ai_scientist_harness.run import parent_papers
+            _identifier(args.from_run)
+            parent = repo/'results/pipelines'/args.from_run/'config.json'
+            require_private(repo, [parent])
+            papers = parent_papers(repo, read_json(parent))
+            if not 1 <= args.paper <= len(papers):
+                raise PipelineError('Select an existing paper inside the baseline.')
+            selected_papers = [papers[args.paper-1]]
         keys = _api_keys(repo, args.api_key_count)
         options = {}
         if args.benchmark_run:
@@ -68,7 +78,7 @@ def main(argv=None):
         async def run():
             async with Execution(keys[0], api_keys=keys[1:], options=options, rate_limit_dir=limits) as execution, \
                     vector_client(args.qdrant_url) as vectors:
-                jobs = [prepare_library(repo, args.run_id, execution, vectors, encoder, workers=args.workers)]
+                jobs = [prepare_library(repo, args.run_id, execution, vectors, encoder, workers=args.workers, **({'selected_papers': selected_papers} if selected_papers is not None else {}))]
                 if args.benchmark_run:
                     from scripts.run_course_rag import execute
                     toolkit = args.toolkit if args.toolkit.is_absolute() else repo / args.toolkit

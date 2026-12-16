@@ -39,6 +39,9 @@ def _map(value, ids, count):
 
 
 def needs_batches(repo, record):
+    # Smaller question packets can complete before the gateway's whole-paper deadline.
+    if record['error_category'] == 'http_504' and record.get('attempt_count', 0) > 0:
+        return True
     if record['status'] == 'incomplete' or record['error_category'] == 'context_limit':
         return True
     if record['error_category'] != 'transport_error' or not record.get('attempt_count'):

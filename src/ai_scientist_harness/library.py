@@ -40,7 +40,7 @@ def course_collection(repo, course, excluded_hashes=(), visual_encoder=None):
     return manifest, index, documents
 
 
-async def prepare_library(repo, run_id, execution, vectors, visual_encoder, *, workers=2):
+async def prepare_library(repo, run_id, execution, vectors, visual_encoder, *, workers=2, selected_papers=None):
     """One bounded parallel pass over context and question roots; never solutions."""
     import asyncio
     from collections import Counter
@@ -71,6 +71,16 @@ async def prepare_library(repo, run_id, execution, vectors, visual_encoder, *, w
         require_private(repo, [path])
         excluded.update(read_json(path).get('sources', {}).values())
     courses = sorted(p.name for p in context.iterdir() if p.is_dir())
+    if selected_papers is not None:
+        selected = [Path(path).absolute() for path in selected_papers]
+        if not selected or len(set(selected)) != len(selected) or any(path not in papers for path in selected):
+            raise PipelineError('Select existing distinct organized question papers.')
+        papers = selected
+        names = {path.relative_to(questions).parts[0] for path in papers}
+        if not names <= set(courses):
+            raise PipelineError('Each selected paper needs matching course materials.')
+        courses = sorted(names)
+
     directory = repo / 'data/rag/library_runs' / run_id
     require_private(repo, [directory / 'status.json', directory / '.lock'])
     directory.mkdir(parents=True, exist_ok=True)
