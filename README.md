@@ -123,10 +123,11 @@ not reproduced exam scores. To run the real pipeline, continue below.
 
 ## Setup
 
-The normal path is **organized inputs → setup → baseline → RAG → harness exams**.
-Course coaching is optional; its controller includes selection and coached exam
-execution. The four wrappers below use the existing Python entry points and
-preserve their checkpoints, policies and finite attempts.
+The path is **organized inputs → setup → baseline → RAG resources → optional
+coaching/selection → exam execution**. Skip coaching for a fixed-tool comparison;
+the scoped coaching controller includes its own selected exam execution. The four
+wrappers below use the existing Python entry points and preserve their checkpoints,
+policies and finite attempts.
 
 | Command | Purpose |
 |---|---|
@@ -383,35 +384,7 @@ Neither wrapper stops/prunes other projects. New target queries may still need
 embedding/reranker calls; prepared page vectors do not guarantee every future
 question query is cached. Full details: [COURSE_RAG.md](docs/COURSE_RAG.md).
 
-### 6. Run the actual harness exams
-
-After the baseline and new RAG generation finish:
-
-```bash
-./run_pipeline.sh harness --from-runs accounting-001 --papers 1 \
-  --run-id accounting-harness-001 --combinations calc web rag calc+web+rag \
-  --api-key-count 1
-```
-
-This is the real exam-solving and grading stage, not just embedding preparation.
-Here `--papers 1` is the first paper **inside the baseline run**, not global paper
-1. Results appear under `results/matrices/accounting-harness-001/` and its child
-pipelines. Repeat with `--resume` only under unchanged code/options.
-
-For **restored, complete caches**, use the CPU cache-only runner. Replace
-`RESTORED_BASELINE_ID` with a baseline actually included in the submission:
-
-```bash
-./run_pipeline.sh cached-harness --from-runs RESTORED_BASELINE_ID --papers 1 \
-  --run-id restored-harness-001 --preflight
-# If preflight passes, repeat without --preflight to solve and grade.
-```
-
-Preflight makes no model calls and blocks on missing required caches. It does
-not generate embeddings. A freshly prepared library may still need runtime
-query preparation; use the full GPU path for those missing queries.
-
-### 7. Optional: coach, select, then run coached exams
+### 6. Optional: coach, select, then run coached exams
 
 Course coaching is a frozen research workflow, not automatic dataset pairing.
 It additionally requires an approved version-two study manifest with course
@@ -440,6 +413,38 @@ same exams. It uses the controller's existing three-key profile and finite
 allowances; the wrapper does not change them. Study checkpoints/summary are under
 `results/optimizers/coached-study-001/`, with per-policy exam grades under
 `results/optimizer-pilots/`. Complete coaching is not complete exam grading.
+
+### 7. Run the actual harness exams
+
+**If you ran optional coaching above, its selected exam pilots run automatically.**
+The command below runs a separate fixed-tool comparison; it does not apply the
+coached H1–H3 prompt edits. Skip it unless you also want that comparison.
+
+For a fixed-tool run, first finish the baseline and prepare/reuse its RAG resources:
+
+```bash
+./run_pipeline.sh harness --from-runs accounting-001 --papers 1 \
+  --run-id accounting-harness-001 --combinations calc web rag calc+web+rag \
+  --api-key-count 1
+```
+
+This is the real exam-solving and grading stage, not just embedding preparation.
+Here `--papers 1` is the first paper **inside the baseline run**, not global paper
+1. Results appear under `results/matrices/accounting-harness-001/` and its child
+pipelines. Repeat with `--resume` only under unchanged code/options.
+
+For **restored, complete caches**, use the CPU cache-only runner. Replace
+`RESTORED_BASELINE_ID` with a baseline actually included in the submission:
+
+```bash
+./run_pipeline.sh cached-harness --from-runs RESTORED_BASELINE_ID --papers 1 \
+  --run-id restored-harness-001 --preflight
+# If preflight passes, repeat without --preflight to solve and grade.
+```
+
+Preflight makes no model calls and blocks on missing required caches. It does
+not generate embeddings. A freshly prepared library may still need runtime
+query preparation; use the full GPU path for those missing queries.
 
 ### Limits and fast checks
 
@@ -603,7 +608,7 @@ Exam grades never feed back into the search.
 ./run_coaching.sh --help
 ```
 
-Use the actual relative path of the approved manifest described in setup step 7;
+Use the actual relative path of the approved manifest described in setup step 6;
 no generic manifest filename is assumed. Resume that same scoped study with
 unchanged arguments plus `--resume`.
 
