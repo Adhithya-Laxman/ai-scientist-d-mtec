@@ -13,7 +13,7 @@ from ai_scientist.pipeline import _checkpoint
 from ai_scientist.runner import Execution, RunOptions
 from ai_scientist.scoring import _identifier
 from ai_scientist.storage import file_hash, fingerprint, read_json
-from ai_scientist_harness.hybrid_rag import sealed, vector_client, collection_exists
+from ai_scientist_harness.hybrid_rag import sealed, vector_client, collection_exists, EMBEDDING_MODEL, QUERY_INSTRUCTION
 from ai_scientist_harness.library import CourseContextUnavailable, course_collection
 from ai_scientist_harness.matrix import execute_matrix, select_combinations
 from ai_scientist_harness.run import parent_papers
@@ -70,30 +70,8 @@ async def preflight(repo, parents, papers, encoder, client):
             key = fingerprint([question_fp, ids, 'literal-queries-v1'])
             query_path = repo/'data/rag/queries'/(key+'.json')
             row = {'parent_local_paper': number, 'questions': len(ids), 'missing_visual_queries': 0,
-                   'query_preparation_required': not query_path.exists()}
-            if query_path.exists():
-                queries = _checkpoint(repo,query_path)['questions']
-                if sorted(q['id'] for q in queries) != ids:
-                    raise PipelineError('Saved query preparation has a different question set.')
-                collection = 'rag_queries_'+fingerprint(['visual',encoder.descriptor])[:24]
-                for query in queries:
-                    identity = fingerprint(['visual',encoder.descriptor,query['query']])
-                    point_id = str(uuid.UUID(identity[:32]))
-                    response = await client.get(f'/collections/{collection}/points/{point_id}')
-                    if response.status_code == 200:
-                        if response.json()['result']['payload']['identity'] != identity:
-                            raise PipelineError('Frozen query vector identity differs.')
-                    elif response.status_code == 404:
-                        cache = repo/'data/rag/query_embeddings'/(identity+'.json')
-                        if not cache.exists():
-                            row['missing_visual_queries'] += 1
-                        else:
-                            value = sealed(cache)
-                            if value['identity'] != identity or value['encoder'] != encoder.descriptor:
-                                raise PipelineError('Frozen query cache identity differs.')
-                    else:
-                        raise PipelineError('Local vector preflight failed.')
-            row['query_vectors_ready'] = not row['query_preparation_required'] and row['missing_visual_queries'] == 0
+                   'missing_text_queries': 0, 'query_preparation_required': not query_path.exists()}
+            saved = None
             try:
                 manifest, index, _ = course_collection(repo, prepared['course'], config.get('sources', {}).values(), encoder)
                 row.update(course_context_available=True, course_index_ready=False, course_vectors_ready=False)
@@ -104,12 +82,40 @@ async def preflight(repo, parents, papers, encoder, client):
                     if saved.get('visual_collection') and saved.get('visual_encoder') != encoder.descriptor:
                         raise PipelineError('Frozen course encoder differs.')
                     row['course_index_ready'] = saved.get('visual_status') != 'unavailable_text_retrieval_only'
-                    if row['query_vectors_ready']:
-                        row['course_vectors_ready'] = all([await collection_exists(client, saved.get(k))
-                                                           for k in ('collection', 'visual_collection')])
             except CourseContextUnavailable:
                 row.update(course_context_available=False, course_index_ready=False, course_vectors_ready=False,
                            rag_unavailable_reason='no_eligible_course_materials')
+            spaces = [('text', {'model': EMBEDDING_MODEL, 'instruction': QUERY_INSTRUCTION})]
+            if not saved or saved.get('visual_status') != 'disabled' or saved.get('visual_collection'):
+                spaces.append(('visual', encoder.descriptor))
+            if query_path.exists():
+                queries = _checkpoint(repo, query_path)['questions']
+                if sorted(q['id'] for q in queries) != ids:
+                    raise PipelineError('Saved query preparation has a different question set.')
+                for kind, descriptor in spaces:
+                    collection = 'rag_queries_'+fingerprint([kind, descriptor])[:24]
+                    for query in queries:
+                        identity = fingerprint([kind, descriptor, query['query']])
+                        point_id = str(uuid.UUID(identity[:32]))
+                        response = await client.get(f'/collections/{collection}/points/{point_id}')
+                        if response.status_code == 200:
+                            if response.json()['result']['payload']['identity'] != identity:
+                                raise PipelineError('Frozen query vector identity differs.')
+                        elif response.status_code == 404:
+                            cache = repo/'data/rag/query_embeddings'/(identity+'.json')
+                            if kind == 'text' or not cache.exists():
+                                row['missing_'+kind+'_queries'] += 1
+                            else:
+                                value = sealed(cache)
+                                if value['identity'] != identity or value['encoder'] != descriptor:
+                                    raise PipelineError('Frozen query cache identity differs.')
+                        else:
+                            raise PipelineError('Local vector preflight failed.')
+            row['query_vectors_ready'] = (not row['query_preparation_required'] and
+                                         row['missing_text_queries'] == row['missing_visual_queries'] == 0)
+            if row['query_vectors_ready'] and saved:
+                row['course_vectors_ready'] = all([await collection_exists(client, saved.get(k))
+                                                   for k in ('collection', 'visual_collection')])
             row['gpu_free_ready'] = row['query_vectors_ready'] and row['course_index_ready'] and row['course_vectors_ready']
             rows.append(row)
     return rows

@@ -44,12 +44,20 @@ class CachedHarnessTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(json.dumps({**value,'fingerprint':fingerprint(value)}))
 
+    def point_response(self, request):
+        from ai_scientist_harness.hybrid_rag import EMBEDDING_MODEL, QUERY_INSTRUCTION
+        descriptor = {'model': EMBEDDING_MODEL, 'instruction': QUERY_INSTRUCTION}
+        text_collection = 'rag_queries_'+fingerprint(['text', descriptor])[:24]
+        kind = 'text' if text_collection in request.url.path else 'visual'
+        identity = fingerprint([kind, descriptor if kind == 'text' else self.encoder.descriptor, 'Invented literal query'])
+        return httpx.Response(200, json={'result': {'payload': {'identity': identity}}})
+
     async def test_frozen_point_is_gpu_free_and_cache_gap_is_reported(self):
         identity=fingerprint(['visual',self.encoder.descriptor,'Invented literal query'])
         for found in (True,False):
             def handler(request):
                 self.assertEqual(request.method,'GET')
-                return httpx.Response(200,json={'result':{'payload':{'identity':identity}}}) if found else httpx.Response(404)
+                return self.point_response(request) if found else httpx.Response(404)
             async with httpx.AsyncClient(base_url='http://qdrant:6333',transport=httpx.MockTransport(handler)) as client:
                 rows=await preflight(self.repo,['parent'],[1],self.encoder,client)
             self.assertEqual(rows[0]['gpu_free_ready'],found)
@@ -63,11 +71,48 @@ class CachedHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rows[0]['query_preparation_required'])
         self.assertFalse(rows[0]['gpu_free_ready'])
 
+    async def test_text_only_course_needs_no_nonexistent_visual_collection(self):
+        from ai_scientist_harness.library import course_collection
+        _, index, _ = course_collection(self.repo, 'Invented', (), self.encoder)
+        saved = json.loads(index.read_text())
+        saved.pop('fingerprint')
+        saved.update(visual_status='disabled', visual_collection=None)
+        self.seal(index, saved)
+        identity = fingerprint(['visual', self.encoder.descriptor, 'Invented literal query'])
+        def handler(request):
+            self.assertNotIn('/None', request.url.path)
+            return self.point_response(request)
+        async with httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as client:
+            rows = await preflight(self.repo, ['parent'], [1], self.encoder, client)
+        self.assertTrue(rows[0]['gpu_free_ready'])
+
+    async def test_text_only_course_needs_text_queries_but_not_visual_queries(self):
+        from ai_scientist_harness.library import course_collection
+        from ai_scientist_harness.hybrid_rag import EMBEDDING_MODEL, QUERY_INSTRUCTION
+        _, index, _ = course_collection(self.repo, 'Invented', (), self.encoder)
+        saved = json.loads(index.read_text()); saved.pop('fingerprint')
+        saved.update(visual_status='disabled', visual_collection=None)
+        self.seal(index, saved)
+        descriptor = {'model': EMBEDDING_MODEL, 'instruction': QUERY_INSTRUCTION}
+        identity = fingerprint(['text', descriptor, 'Invented literal query'])
+        text_collection = 'rag_queries_'+fingerprint(['text', descriptor])[:24]
+        for text_found in (True, False):
+            def handler(request):
+                self.assertEqual(request.method, 'GET')
+                if '/points/' in request.url.path:
+                    if text_collection in request.url.path and text_found:
+                        return httpx.Response(200, json={'result': {'payload': {'identity': identity}}})
+                    return httpx.Response(404)
+                return httpx.Response(200)
+            async with httpx.AsyncClient(base_url='http://qdrant:6333', transport=httpx.MockTransport(handler)) as client:
+                rows = await preflight(self.repo, ['parent'], [1], self.encoder, client)
+            self.assertEqual(rows[0]['gpu_free_ready'], text_found)
+
     async def test_query_vectors_alone_do_not_make_missing_course_rag_ready(self):
         import shutil
         shutil.rmtree(self.repo/'data/organized/context/Invented')
         identity=fingerprint(['visual',self.encoder.descriptor,'Invented literal query'])
-        def handler(request):return httpx.Response(200,json={'result':{'payload':{'identity':identity}}})
+        def handler(request):return self.point_response(request)
         async with httpx.AsyncClient(base_url='http://qdrant:6333',transport=httpx.MockTransport(handler)) as client:
             rows=await preflight(self.repo,['parent'],[1],self.encoder,client)
         self.assertFalse(rows[0]['gpu_free_ready'])

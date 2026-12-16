@@ -123,114 +123,313 @@ not reproduced exam scores. To run the real pipeline, continue below.
 
 ## Setup
 
-Use Linux, macOS or WSL2 with Git and Python 3.11+. Native Windows users should
-follow [Windows/Docker setup](docs/WINDOWS_DOCKER.md). Remote model calls and the
-restored-cache RAG path need no GPU.
+The normal path is **organized inputs → setup → baseline → RAG → harness exams**.
+Course coaching is optional; its controller includes selection and coached exam
+execution. The four wrappers below use the existing Python entry points and
+preserve their checkpoints, policies and finite attempts.
 
-### 1. Install the project
+| Command | Purpose |
+|---|---|
+| `./setup.sh` | Install locked dependencies and clone the scoring toolkit if absent |
+| `./run_pipeline.sh` | Preview/run a baseline, or run actual harness exam conditions |
+| `./prepare_rag.sh` | Generate new embeddings, or restore the submitted cache/vector bundle |
+| `./run_coaching.sh` | Run the approved course study: coaching → selection → actual exams |
 
-Install `uv` using its [official installation guide](https://docs.astral.sh/uv/getting-started/installation/).
-The Linux/macOS standalone installer is:
+Each supports `--help` and works from any working directory. Run the setup in a
+fresh checkout, never in an environment used by an active job.
 
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-Follow the installer's PATH instructions, then check `uv --version`. If you
-already have a working installation, skip the installer.
-
-Clone the repository, then run every command from its root:
+Start by cloning the code (skip this if you already have a checkout):
 
 ```bash
 git clone https://github.com/Adhithya-Laxman/ai-scientist-d-mtec.git
 cd ai-scientist-d-mtec
-uv --version
-uv sync --locked --extra test --extra toolkit --extra harness --extra dashboard
-.venv/bin/python -m ai_scientist --help
 ```
 
-Already in a checkout? Skip `git clone` and `cd`.
-If `uv --version` fails with a Snap permission error, fix that host installation
-before continuing; the project environment has not been installed. The lockfile
-must remain unchanged. Do not sync an environment used by an active run.
+### 1. Put the dataset in place
 
-Chrome/Chromium is also needed for answer-PDF rendering. Complex DOCX inputs need
-LibreOffice. The [Docker setup](docs/WINDOWS_DOCKER.md) supplies these system tools;
-Python dependencies alone do not install them.
+Copy the supplied **organized folder** to `data/organized/`. Use a real local
+copy, not a symlink or hard links to another experiment. Example layout:
 
-### 2. Get the scoring toolkit
+```text
+ai-scientist-d-mtec/
+├── setup.sh
+├── run_pipeline.sh
+├── prepare_rag.sh
+├── run_coaching.sh
+└── data/
+    ├── organized/
+    │   ├── questions/
+    │   │   └── Accounting for Managers/
+    │   │       ├── exam01.pdf
+    │   │       └── exam02.pdf
+    │   ├── solutions/
+    │   │   └── Accounting for Managers/
+    │   │       ├── exam01-solutions.pdf
+    │   │       └── exam02-solutions.pdf
+    │   ├── rubrics/                 # optional supplied rubrics
+    │   │   └── Accounting for Managers/
+    │   │       └── exam01-rubric.pdf
+    │   └── context/                 # required for course RAG
+    │       └── Accounting for Managers/
+    │           └── lecture-notes.pdf
+    └── papers.json                  # optional numbered-paper mapping below
+```
 
-From this repository root, create the sibling checkout used for validation and
-compilation (requires access to the supervisor's repository):
+These filenames are examples, not supplied data. The first subfolder beneath
+`questions/` determines the course; its name must match the folder beneath
+`context/`. A PDF directly under `questions/` gets course `unassigned`, so it
+cannot retrieve from `context/Accounting for Managers/`. Keep exam solutions and
+rubrics outside `context/`; do not index them as solver resources.
+
+**An organized folder is sufficient to start a new baseline with explicit paths:**
+no old manifest, cached results or private hardcoded paper list is needed.
 
 ```bash
-git clone --branch openai-compatible-endpoints \
-  https://gitlab.ethz.ch/adevos/command_line_scoring.git ../command_line_scoring
-git -C ../command_line_scoring checkout be82e05
+# Preview only; no model calls
+./run_pipeline.sh baseline --run-id accounting-001 \
+  --question "data/organized/questions/Accounting for Managers/exam01.pdf" \
+  --solution "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf" --models all
 ```
 
-`be82e05` is the tested revision recorded in the [Docker guide](docs/WINDOWS_DOCKER.md).
-For a historical reproduction, use the toolkit revision recorded in that run's
-private handoff instead. Preserve an existing toolkit checkout rather than
-cloning over it or switching it while a job is using it.
+Run that command **after setup**. Add `--rubric "data/organized/rubrics/Accounting for Managers/exam01-rubric.pdf"`
+if supplied. The live version is shown in step 4.
 
-### 3. Restore the private inputs
+<details>
+<summary>Optional: select several papers by number</summary>
 
-A Git clone contains code, not the dataset or saved results. Ask the owner for
-the private handoff archive and restore it into a **fresh checkout**, following
-[TEAM_HANDOFF.md](docs/TEAM_HANDOFF.md). Do not overwrite an active checkout.
+Create an ignored `data/papers.json` containing your explicit pairs:
 
-| What you want to do | What you need in addition to code |
-|---|---|
-| Start a baseline | Question/solution pairs and the paired-paper whitelist `data/pipeline/hardcoded/tree-605b7493.json` (or your own `--papers-file`) |
-| Run the cached harness | Frozen baseline results, `results/diagnostics/team-handoff-plan.json`, RAG caches and restored Qdrant vectors |
-| Inspect historical results | The private results snapshot and its required data/cache stores |
-| Start course coaching | A prepared private study manifest; see the [coaching guide](docs/PRACTICE_COACH_RUN_FLOW.md) |
+```json
+[
+  {
+    "questions": "data/organized/questions/Accounting for Managers/exam01.pdf",
+    "solutions": "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf",
+    "rubrics": "data/organized/rubrics/Accounting for Managers/exam01-rubric.pdf"
+  },
+  {
+    "questions": "data/organized/questions/Accounting for Managers/exam02.pdf",
+    "solutions": "data/organized/solutions/Accounting for Managers/exam02-solutions.pdf"
+  }
+]
+```
 
-Placing PDFs under `data/organized/` alone does not provide the whitelist, frozen
-rubrics or cached retrieval state. A data-only symlink does not restore saved
-results or Qdrant vectors. Avoid sharing a writable data tree between independent
-experiments; use the handoff restoration workflow.
+`questions` and `solutions` are required; `rubrics` is optional. Paths are relative
+to this checkout. Entry order defines `--paper 1`, `--paper 2`, etc. Use:
 
-### 4. Configure live services only when needed
+```bash
+./run_pipeline.sh baseline --run-id batch-001 \
+  --papers-file data/papers.json --papers 1 2 --models all
+```
 
-For model calls, create a local, gitignored `.env` with your own authorized key:
+The older default `data/pipeline/hardcoded/tree-605b7493.json` is a private
+paired-paper mapping with this same structure; it is not distributed by Git.
+If using the old `--paper 1` examples without `--papers-file`, copy that file
+from the supplied dataset first:
+
+```bash
+SOURCE_DATA=/absolute/path/to/supplied/data
+mkdir -p data/pipeline/hardcoded
+cp -n "$SOURCE_DATA/pipeline/hardcoded/tree-605b7493.json" data/pipeline/hardcoded/
+```
+
+Do not rename input files without updating their list. Explicit paths avoid this
+extra mapping entirely.
+
+</details>
+
+### 2. Install software once
+
+Use Linux/macOS/WSL2, Git, Python 3.11+, a working [uv installation](https://docs.astral.sh/uv/getting-started/installation/),
+Chrome/Chromium and LibreOffice. On Ubuntu, install the system tools first:
+
+```bash
+sudo apt-get update
+sudo apt-get install git curl chromium-browser libreoffice-writer libreoffice-impress
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Follow the installer's PATH instructions, then:
+uv --version
+./setup.sh
+./setup.sh --check
+```
+
+`setup.sh` runs `uv sync --locked` with test/toolkit/harness/dashboard extras. It
+clones `../command_line_scoring` on `openai-compatible-endpoints` at tested
+revision `be82e05` if absent; GitLab access is required. An existing toolkit is
+left unchanged: use its recorded revision when reproducing a historical run.
+It does not install system packages, change keys, copy datasets or call models.
+`--check` checks the installed software without downloads.
+
+If Snap-installed `uv` or Chromium fails on your host, fix that system
+installation first; use the [Windows/Docker guide](docs/WINDOWS_DOCKER.md) for the
+container alternative. GPU RAG preparation additionally needs Docker Engine,
+NVIDIA Container Toolkit and a CUDA-capable GPU. The wrappers report missing
+prerequisites; they do not run privileged installers automatically.
+
+### 3. Configure your credentials
+
+Create a private `.env` in the checkout root and set your own authorized key:
 
 ```dotenv
 SWISSAI_RESEARCH_API_KEY=YOUR_OWN_KEY
-# Optional additional independent credential, selected with --api-key-count:
+# Additional independent keys, only if your command/profile needs them:
 # SWISSAI_RESEARCH_API_KEY2=YOUR_SECOND_KEY
+# SWISSAI_RESEARCH_API_KEY3=YOUR_THIRD_KEY
 ```
-
-An exported shell key takes precedence over `.env`; unset an old value first.
-Never commit keys or copy someone else's credentials.
-
-For course RAG, start Qdrant and restore its vectors as described in the handoff:
 
 ```bash
-docker compose -f compose.handoff.yaml up -d qdrant
+chmod 600 .env
 ```
 
-Qdrant listens at `http://localhost:6333` (inside Compose: `http://qdrant:6333`).
-Starting an empty service does not restore the frozen retrieval cache.
+An exported shell key overrides `.env`; unset an old value first. The wrappers
+never source `.env` as shell code or print keys. `data/`, `.env` and `results/`
+are ignored by Git.
 
-**Request limits.** Baseline CLI, retry, pilot, coach and held-out entry points
-coordinate credentials through `data/rag/rate_limits/` in the same checkout.
-Tokenization and completion calls share that allowance. Keep each key at no more
-than 15 starts/minute; five distinct keys permit a combined ceiling of 75, not
-promised throughput. Some commands default to a lower rate. Concurrency is a
-separate in-flight limit. Separate clones or machines have separate quota files:
-do not use the same key concurrently across them without a shared limiter.
+### 4. Run the baseline
 
-### 5. Choose your next step
+After previewing the selection, start the full preparation → solving → grading
+pipeline by adding `--run`:
 
-- **New experiment:** preview the baseline selection below, agree the paper/model
-  scope, then use a new run ID. Live commands consume provider quota.
-- **Historical results:** restore the private snapshot and open the dashboard;
-  do not replay archived launch scripts or edit frozen configs.
-- **Resume:** repeat the original command with `--resume` and unchanged settings.
-  Recovery with changed code/settings uses a new run ID and the workflow-specific
-  `--from-run` or `--recover-from` option described below.
+```bash
+./run_pipeline.sh baseline --run-id accounting-001 \
+  --question "data/organized/questions/Accounting for Managers/exam01.pdf" \
+  --solution "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf" --models all --run
+```
+
+To resume, repeat the **same command** with `--resume`. Keep the source, models,
+flags and code unchanged. Look under `results/pipelines/accounting-001/` for
+`status.json`, `progress.log`, `scores.csv` and `report.html`. A running process
+is not proof all grades succeeded; inspect the final coverage and failure counts.
+
+### 5. Prepare or reuse RAG embeddings
+
+**Baseline without tools does not need RAG.** Choose exactly the path you need:
+
+| Your inputs | Action |
+|---|---|
+| Only `organized/`, no embeddings | Generate a new library below; GPU and provider calls required |
+| A submitted verified handoff containing caches, vectors and source mappings | Restore it; do not regenerate document embeddings |
+| Changed documents, chunks or encoder identity | Generate the affected embeddings as a new configuration; do not alter frozen historical caches |
+
+Generate text and image embeddings for course materials **and question papers**:
+
+```bash
+./prepare_rag.sh generate --run-id rag-library-001 \
+  --api-key-count 1 --workers 2 --concurrency 30
+```
+
+This wraps the existing `scripts/prepare_rag_library.py`: it builds a GPU image,
+starts a checkout-specific Qdrant container/volume, indexes eligible
+`data/organized/context/` and PDF/DOCX question papers, and caches outputs under
+`data/rag/`. It does not index the solutions folder or run the optional exam
+benchmark. Text vectors use the approved remote embedding endpoint; image
+vectors use the local encoder. Allow space for the image, model weights and
+vector caches. Once the matching image is built, `generate --skip-build ...`
+reuses it. Repeating preparation reuses valid cached embeddings.
+
+Progress: `data/rag/library_runs/rag-library-001/{status.json,progress.log}`.
+A failed item remains failed; a completed process alone is not full coverage.
+
+**Reuse the submitted bundle instead:** start in a fresh checkout with its
+matching source revision, installed dependencies and the private bundle:
+
+```bash
+./prepare_rag.sh reuse --archive /absolute/path/to/submitted-bundle.zip
+```
+
+This wraps `scripts/transfer_harness_snapshot.py restore`. It restores verified
+data/results/cache artifacts and Qdrant vectors with **zero model calls**. An
+organized-only delivery cannot follow this reuse path. Raw vector arrays alone
+are insufficient: the bundle must include chunk/source mappings, encoder
+identities and the required cache metadata/collections. Restoring into an
+already-used checkout can fail on conflicting files; do not overwrite them.
+
+Reuse starts CPU-only Qdrant on `http://localhost:6335`; set `QDRANT_PORT` if that
+port is occupied. Generation keeps Qdrant private to its Docker network. Docker
+projects, volumes and default GPU image names are unique to each checkout path.
+Neither wrapper stops/prunes other projects. New target queries may still need
+embedding/reranker calls; prepared page vectors do not guarantee every future
+question query is cached. Full details: [COURSE_RAG.md](docs/COURSE_RAG.md).
+
+### 6. Run the actual harness exams
+
+After the baseline and new RAG generation finish:
+
+```bash
+./run_pipeline.sh harness --from-runs accounting-001 --papers 1 \
+  --run-id accounting-harness-001 --combinations calc web rag calc+web+rag \
+  --api-key-count 1
+```
+
+This is the real exam-solving and grading stage, not just embedding preparation.
+Here `--papers 1` is the first paper **inside the baseline run**, not global paper
+1. Results appear under `results/matrices/accounting-harness-001/` and its child
+pipelines. Repeat with `--resume` only under unchanged code/options.
+
+For **restored, complete caches**, use the CPU cache-only runner. Replace
+`RESTORED_BASELINE_ID` with a baseline actually included in the submission:
+
+```bash
+./run_pipeline.sh cached-harness --from-runs RESTORED_BASELINE_ID --papers 1 \
+  --run-id restored-harness-001 --preflight
+# If preflight passes, repeat without --preflight to solve and grade.
+```
+
+Preflight makes no model calls and blocks on missing required caches. It does
+not generate embeddings. A freshly prepared library may still need runtime
+query preparation; use the full GPU path for those missing queries.
+
+### 7. Optional: coach, select, then run coached exams
+
+Course coaching is a frozen research workflow, not automatic dataset pairing.
+It additionally requires an approved version-two study manifest with course
+blueprints, model panel, resource eligibility, source mapping and prepared
+baseline pins. `organized/` alone cannot define those scientific choices. Use
+the supplied study manifest and matching snapshot/source revision; see
+[PRACTICE_COACH_RUN_FLOW.md](docs/PRACTICE_COACH_RUN_FLOW.md).
+This historical controller enforces a fixed course/paper roster; it is not a
+generic single-paper trainer. Do not fabricate a manifest to bypass that scope.
+
+```bash
+./run_coaching.sh --manifest data/study.json --run-id coached-study-001
+# Continue interrupted coaching OR exam work under the same frozen study:
+./run_coaching.sh --manifest data/study.json --run-id coached-study-001 --resume
+```
+
+The wrapper invokes `optimizer_course_command`: it coaches on development
+practice, selects and freezes the top policies on separate practice, **then runs
+the actual exam pilots automatically**. There is no second manual launch of the
+same exams. It uses the controller's existing three-key profile and finite
+allowances; the wrapper does not change them. Study checkpoints/summary are under
+`results/optimizers/coached-study-001/`, with per-policy exam grades under
+`results/optimizer-pilots/`. Complete coaching is not complete exam grading.
+
+### Limits and fast checks
+
+Baseline CLI, retry, pilot, coach and held-out entry points share credential
+quota files within one checkout. Tokenization and completion calls share that
+allowance. Keep each key within 15 starts/minute; five independent keys give a
+75/minute ceiling, not guaranteed throughput. Separate clones have separate
+quota files: do not run the same keys concurrently across them without a shared
+limiter. Concurrency is a separate in-flight limit.
+
+The wrappers do not start live model jobs during setup or `--help`. To test
+routing, resume/failure behavior and the existing coaching→exam controller
+without waiting for a study, run synthetic checks:
+
+```bash
+# Fast shell-routing, cache and bundle checks: no model calls
+PYTHONPATH=src:tests .venv/bin/python -m unittest -v \
+  test_entrypoint_scripts test_cached_harness test_handoff_queries test_harness_transfer
+
+# Wider synthetic coaching-to-exam and RAG checks
+PYTHONPATH=src:tests .venv/bin/python -m unittest -v \
+  test_optimizer_course_command test_course_rag_cli
+```
+
+The shell tests use temporary files and fake external executables. They validate
+orchestration, not provider availability, model quality or GPU compatibility.
+The [live one-question smoke report](docs/WORKFLOW_SMOKE_TEST.md) records what
+was verified with real model calls, the cache-only test and the remaining limits.
 
 ## 1. Baseline
 

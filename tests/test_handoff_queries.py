@@ -51,8 +51,14 @@ class HandoffQueryTests(unittest.IsolatedAsyncioTestCase):
         await _retrieval_queries(pipeline,source,question,ids)
         self.assertEqual(pipeline.call.await_count,1)
         encoder=CachedVisualEncoder({'model':'invented'})
-        identity=fingerprint(['visual',encoder.descriptor,'Invented literal query'])
-        def handler(request):return httpx.Response(200,json={'result':{'payload':{'identity':identity}}})
+        from ai_scientist_harness.hybrid_rag import EMBEDDING_MODEL, QUERY_INSTRUCTION
+        text_descriptor={'model':EMBEDDING_MODEL,'instruction':QUERY_INSTRUCTION}
+        text_collection='rag_queries_'+fingerprint(['text',text_descriptor])[:24]
+        def handler(request):
+            kind='text' if text_collection in request.url.path else 'visual'
+            descriptor=text_descriptor if kind=='text' else encoder.descriptor
+            identity=fingerprint([kind,descriptor,'Invented literal query'])
+            return httpx.Response(200,json={'result':{'payload':{'identity':identity}}})
         async with httpx.AsyncClient(base_url='http://qdrant:6333',transport=httpx.MockTransport(handler)) as client:
             rows=await preflight(self.repo,['parent'],[1],encoder,client)
         self.assertTrue(rows[0]['query_vectors_ready'])
