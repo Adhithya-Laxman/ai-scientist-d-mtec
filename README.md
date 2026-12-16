@@ -317,7 +317,7 @@ An exported shell key overrides `.env`; unset an old value first. The wrappers
 never source `.env` as shell code or print keys. `data/`, `.env` and `results/`
 are ignored by Git.
 
-### Run the whole flow with one command
+## Run the whole build and run flow with one command
 
 With the dataset, software and API keys configured above, run either command
 from the repository root. Both start the same **new single-paper end-to-end run**;
@@ -381,6 +381,8 @@ its original ID and finite allowances; interrupted starts are never reset.
 Changed source/options or exhausted allowances still stop honestly. The four
 individual scripts remain available for running stages separately below.
 
+
+### Running stage by stage
 ### 4. Run the baseline
 
 After previewing the selection, start the full preparation → solving → grading
