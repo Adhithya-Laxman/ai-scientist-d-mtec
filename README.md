@@ -386,21 +386,55 @@ question query is cached. Full details: [COURSE_RAG.md](docs/COURSE_RAG.md).
 
 ### 6. Optional: coach, select, then run coached exams
 
-Course coaching is a frozen research workflow, not automatic dataset pairing.
-It additionally requires an approved version-two study manifest with course
-blueprints, model panel, resource eligibility, source mapping and prepared
-baseline pins. `organized/` alone cannot define those scientific choices. Use
-the supplied study manifest and matching snapshot/source revision; see
-[PRACTICE_COACH_RUN_FLOW.md](docs/PRACTICE_COACH_RUN_FLOW.md).
-This historical controller enforces a fixed course/paper roster; it is not a
-generic single-paper trainer. Do not fabricate a manifest to bypass that scope.
+For one paper, reuse its completed baseline directly:
 
-The organized-folder delivery does **not** contain an approved coaching study
-manifest. There is no default `data/study.json` to run. First obtain the approved
-manifest and matching source-mapping artifacts from the study handoff. Then pass
-the manifest's **actual relative path** with `--manifest` and choose a new
-`--run-id`. To continue that study, repeat those same arguments with `--resume`.
-Until those prerequisites are supplied, inspect the available interface with:
+```bash
+./run_coaching.sh --from-run accounting-apertus-001 --paper 1 \
+  --run-id accounting-apertus-coaching-001
+```
+
+To resume the stopped run above while retaining saved progress:
+
+```bash
+./run_coaching.sh \
+  --from-run accounting-apertus-001 \
+  --paper 1 \
+  --run-id accounting-apertus-coaching-001 \
+  --resume
+```
+
+Use `--resume` only after the first launch, with the same arguments and code.
+Saved calls and consumed attempts are retained. This command includes selected-policy
+exam evaluation; it does not queue the separate fixed-tool harness comparison.
+An interrupted in-flight call can remain spent without a saved response. The
+current course controller stops if that native call reports `retry_budget_exhausted`;
+`--resume` does not grant fresh attempts or guarantee recovery of every interrupted
+stage. Preserve the run and diagnose that failure rather than deleting checkpoints
+or changing IDs to bypass its allowance.
+
+`--paper 1` selects the first paper inside that baseline run. The command generates
+separate coaching and selection practice sets from the course name, freezes the
+top three policies using selection practice, then runs those policies on the exam.
+Exam questions, solutions and grades are never used to generate practice or coach
+policies. Your baseline and its frozen grading guide are preserved.
+
+Practice uses the existing six-family model panel, DeepSeek coach and Qwen judge;
+exam evaluation uses the baseline's model cohort (Apertus only in this example).
+The existing three-key execution profile applies. This can still be a substantial
+study even when evaluating one paper. Optionally add `--topics "cash flow" "cost allocation"`
+to specify course topics; never paste exam questions or answers into this flag.
+Without it, practice generation uses the course name as its topic blueprint.
+
+Without `--rag-index`, this study selects non-RAG policies. To include RAG, supply
+`--rag-index` with the actual relative path of an existing approved course index;
+it is verified before model work. Resume with identical arguments plus `--resume`.
+Study checkpoints are under `results/optimizers/<run-id>/`; the three selected
+exam runs are under `results/pipelines/<run-id>-paper1-<policy-hash>/`.
+
+The existing multi-course study command remains available with
+`--manifest` and the supplied approved version-two manifest. That historical mode
+still requires its original fixed roster, baseline pins and source mappings;
+`organized/` alone is not that manifest. Inspect both modes with:
 
 ```bash
 ./run_coaching.sh --help
@@ -411,8 +445,9 @@ practice, selects and freezes the top policies on separate practice, **then runs
 the actual exam pilots automatically**. There is no second manual launch of the
 same exams. It uses the controller's existing three-key profile and finite
 allowances; the wrapper does not change them. Study checkpoints/summary are under
-`results/optimizers/coached-study-001/`, with per-policy exam grades under
-`results/optimizer-pilots/`. Complete coaching is not complete exam grading.
+`results/optimizers/<run-id>/`. Historical multi-course pilots use
+`results/optimizer-pilots/`; single-paper exams use `results/pipelines/` as above.
+Complete coaching is not complete exam grading.
 
 ### 7. Run the actual harness exams
 
@@ -608,9 +643,9 @@ Exam grades never feed back into the search.
 ./run_coaching.sh --help
 ```
 
-Use the actual relative path of the approved manifest described in setup step 6;
-no generic manifest filename is assumed. Resume that same scoped study with
-unchanged arguments plus `--resume`.
+For single-paper coaching, use `--from-run BASELINE --paper 1` as in setup step 6.
+Historical multi-course studies use `--manifest` with the actual approved relative
+path. Resume either mode with unchanged arguments plus `--resume`.
 
 Selection and later evaluation are kept apart:
 

@@ -147,6 +147,13 @@ class EntrypointScriptsTests(unittest.TestCase):
         self.assertEqual(call['argv'][1:], ['-m', 'ai_scientist_harness.optimizer_course_command',
                          '--repo', str(self.repo), '--run-id', 'study', '--manifest', 'study.json', '--resume'])
 
+    def test_coaching_accepts_single_baseline_without_historical_manifest(self):
+        result = self.run_script('run_coaching.sh', '--from-run', 'baseline', '--paper', '1', '--run-id', 'coach')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call, = self.calls()
+        self.assertEqual(call['argv'][1:], ['-m', 'ai_scientist_harness.optimizer_course_command',
+            '--repo', str(self.repo), '--from-run', 'baseline', '--paper', '1', '--run-id', 'coach'])
+
     def test_help_for_every_wrapper_has_no_side_effects(self):
         for script in ('setup.sh', 'run_pipeline.sh', 'prepare_rag.sh', 'run_coaching.sh'):
             result = self.run_script(script, '--help')

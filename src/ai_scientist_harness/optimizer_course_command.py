@@ -1,4 +1,4 @@
-"""Parallel preparation, then sequential practice and full papers 1, 3–8, 19 and 20."""
+"""Coach on separate practice, select policies, then evaluate frozen exam papers."""
 import argparse
 import asyncio
 from copy import deepcopy
@@ -103,6 +103,51 @@ async def verify_deployments(repo,directory,manifest,execution,*,performance_tok
     return proof
 
 
+def build_single_paper_manifest(repo, from_run, paper=1, *, topics=None, rag_index=None):
+    """Pin one completed baseline; practice sees course topics, never exam content."""
+    from ai_scientist.pipeline import _checkpoint
+    from .run import parent_papers
+    repo = Path(repo).resolve()
+    _identifier(from_run)
+    parent = repo/'results/pipelines'/from_run
+    config_path = parent/'config.json'
+    require_private(repo, [config_path, parent/'scores.csv'])
+    config = read_json(config_path)
+    sources = parent_papers(repo, config)
+    if type(paper) is not int or not 1 <= paper <= len(sources):
+        raise PipelineError('Select an existing paper number inside the baseline run.')
+    source = sources[paper-1]
+    prepared = parent/'papers'/fingerprint(str(source.relative_to(repo)))[:24]/'preprocessed.json'
+    require_private(repo, [prepared])
+    value = _checkpoint(repo, prepared)
+    course = value.get('course')
+    if not isinstance(course, str) or not course.strip() or course == 'unassigned':
+        raise PipelineError('Single-paper coaching requires a named course.')
+    if config.get('judge') != 'qwen3.8-27b':
+        raise PipelineError('Keep the existing course judge qwen3.8-27b.')
+    pins = {str(path.relative_to(repo)):file_hash(path) for path in (config_path, parent/'scores.csv', prepared)}
+    pins.update(config['sources'])
+    for name, digest in value['grading_artifacts'].items():
+        if Path(name).name != name:
+            raise PipelineError('Invalid frozen grading artifact name.')
+        pins[str((prepared.parent/'rubric'/name).relative_to(repo))] = digest
+    entry = dict(number=paper, ready=True, course=course, has_context=rag_index is not None,
+        prepared=str(prepared.relative_to(repo)), prepared_sha256=file_hash(prepared),
+        config=str(config_path.relative_to(repo)), config_sha256=file_hash(config_path), modules_file=None)
+    if rag_index is not None:
+        index = repo/rag_index
+        require_private(repo, [index])
+        entry.update(rag_index=str(index.relative_to(repo)), rag_index_sha256=file_hash(index))
+        pins[entry['rag_index']] = entry['rag_index_sha256']
+    manifest = dict(schema_version=2, baseline_source=dict(run_id=from_run, paper=paper),
+        paper_scope=[paper], panel=list(PANEL), coach='deepseek-v4.1-flash-1017',
+        judge=config['judge'], exam_models=list(config['models']), limits=config.get('limits', {}),
+        answer_budget={'mode':'adaptive'}, pins=pins, courses=[dict(id='course-'+fingerprint(course)[:12],
+        blueprint=dict(course=course, topics=topics or [course]), has_context=entry['has_context'],
+        resources={'mode':'isolated_synthetic_sources'}, papers=[entry])])
+    return validate_manifest(repo, manifest)
+
+
 def validate_manifest(repo, manifest):
     if not isinstance(manifest, dict) or manifest.get('schema_version') != 2:
         raise PipelineError('Use a frozen version-two scoped manifest.')
@@ -113,7 +158,14 @@ def validate_manifest(repo, manifest):
     if deferred and (scope!=list(range(11,19)) or deferred!=[14] or manifest.get('allow_review') is not False
             or manifest.get('coach_all_before_pilots') is not True or manifest.get('pilot_workflows')!=1):
         raise PipelineError('Only the explicitly deferred Paper14 is permitted for the ready exam prefix.')
-    if scope not in (list(SCOPED_PAPERS),list(range(11,19))) or numbers != [n for n in scope if n not in deferred]:
+    single = manifest.get('baseline_source')
+    if single is not None:
+        if (not isinstance(single, dict) or set(single) != {'run_id','paper'}
+                or type(single['paper']) is not int or single['paper'] < 1
+                or scope != [single['paper']] or numbers != scope or len(courses) != 1 or deferred):
+            raise PipelineError('A baseline-scoped study requires exactly its selected paper.')
+        _identifier(single['run_id'])
+    elif scope not in (list(SCOPED_PAPERS),list(range(11,19))) or numbers != [n for n in scope if n not in deferred]:
         raise PipelineError('The scoped study requires papers 1, 3–8, 19 and 20 exactly once in that order.')
     if (len(manifest.get('panel', [])) != 6 or len(set(manifest['panel'])) != 6
             or manifest.get('coach') != 'deepseek-v4.1-flash-1017' or manifest.get('judge') != 'qwen3.8-27b'):
@@ -171,6 +223,14 @@ def validate_manifest(repo, manifest):
 
 
 def verify_source_mapping(repo, manifest):
+    if 'baseline_source' in manifest:
+        source = manifest['baseline_source']
+        course = manifest['courses'][0]
+        expected = build_single_paper_manifest(repo, source['run_id'], source['paper'],
+            topics=course['blueprint']['topics'], rag_index=course['papers'][0].get('rag_index'))
+        if expected != manifest:
+            raise PipelineError('The single-paper baseline lineage changed.')
+        return
     from .optimizer_pilot import TRIAL
     from .optimizer_course_resources import paper_course
     trial = Path(manifest.get('trial',TRIAL))
@@ -282,6 +342,24 @@ def verify_completion(repo, directory):
     from .optimizer_pilot import verify_pilot_completion
     for row in rows:
         _identifier(row['pilot_id'])
+        if 'baseline_source' in manifest:
+            from ai_scientist.pipeline import _checkpoint
+            from .course_export import validate_export
+            exam_dir = repo/'results/pipelines'/row['pilot_id']
+            required = [exam_dir/name for name in ('config.json','status.json','scores.csv','comparison.csv','report.md')]
+            if any(str(path.relative_to(repo)) not in artifacts for path in required):
+                raise PipelineError('A single-paper completion is missing exam artifacts.')
+            config = read_json(exam_dir/'config.json')
+            export = config['optimization']
+            validate_export(repo, export)
+            policy = export['policy']
+            workflow = policy['condition']['id']+('-review' if policy['review'] else '-format')
+            states = _checkpoint(repo, exam_dir/'status.json')['papers']
+            state = 'complete' if states and all(v['status']=='complete' for v in states) else 'partial'
+            if (config['from_run'] != manifest['baseline_source']['run_id'] or row['paper'] != manifest['baseline_source']['paper']
+                    or workflow != row['workflow'] or row['summary']['status'] != state):
+                raise PipelineError('A single-paper summary differs from its frozen exam.')
+            continue
         pilot_dir = repo/'results/optimizer-pilots'/row['pilot_id']
         required = [pilot_dir/name for name in ('config.json','completion.json','summary.json','grades-private.json','report.md')]
         if any(str(path.relative_to(repo)) not in artifacts for path in required):
@@ -475,6 +553,27 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
                             if not any(p['pilot_id'] == pilot_id for p in status['papers']):
                                 status['papers'].append(dict(number=paper['number'], pilot_id=pilot_id, workflow_id=workflow_id))
                             publish('paper')
+                            if 'baseline_source' in manifest:
+                                from .run import run_harness
+                                from .optimizer_course_runtime import variant_for
+                                baseline = manifest['baseline_source']
+                                exam_dir, states, comparison = await account_stage(repo, directory,
+                                    'selected-exam-workflow', fingerprint([paper, export]), execution,
+                                    lambda: run_harness(repo, pilot_id, baseline['run_id'], variant_for(policy).name,
+                                        execution=execution, toolkit=repo.parent/'command_line_scoring',
+                                        papers=[baseline['paper']], models=manifest['exam_models'],
+                                        resume=(repo/'results/pipelines'/pilot_id/'config.json').exists(),
+                                        harness_c3=True, policy=export, modules_file=resources['modules_file'] if policy['condition']['rag'] else None,
+                                        module_resources=resources['module_resources'], course_paper_entry=paper,
+                                        course_resource_descriptor=resources['descriptor'], course_answer_budget_mode='adaptive'))
+                                summary = dict(status='complete' if states and all(v['status']=='complete' for v in states.values()) else 'partial',
+                                    comparison=comparison)
+                                for name in ('config.json','status.json','scores.csv','comparison.csv','report.md'):
+                                    path = exam_dir/name
+                                    require_private(repo, [path])
+                                    artifacts[str(path.relative_to(repo))] = file_hash(path)
+                                summaries.append(dict(paper=paper['number'], workflow=workflow_id, pilot_id=pilot_id, summary=summary))
+                                continue
                             pilot_dir, summary = await account_stage(repo,directory,'selected-exam-workflow',fingerprint([paper,export]),execution,
                                 lambda: (pilot or run_pilot)(repo, pilot_id, export, execution,
                                 paper_number=paper['number'], paper_entry=paper, modules_file=resources['modules_file'] if policy['condition']['rag'] else None,
@@ -525,14 +624,23 @@ async def run_scoped_study(repo, run_id, execution, manifest, *, resume=False, r
 def _main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path.cwd())
-    parser.add_argument('--manifest', type=Path)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--manifest', type=Path)
+    scope.add_argument('--from-run', help='Coach and evaluate one paper from this completed baseline')
+    parser.add_argument('--paper', type=int, default=1)
+    parser.add_argument('--topics', nargs='+', help='Course topics only; never paste exam questions or answers')
+    parser.add_argument('--rag-index', type=Path, help='Optional existing approved course index')
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--recovery-proof', type=Path)
     parser.add_argument('--performance-proof', type=Path)
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
-    if args.manifest:
+    if not args.from_run and (args.paper != 1 or args.topics is not None or args.rag_index is not None):
+        parser.error('--paper, --topics and --rag-index require --from-run')
+    if args.from_run:
+        manifest = build_single_paper_manifest(repo, args.from_run, args.paper, topics=args.topics, rag_index=args.rag_index)
+    elif args.manifest:
         require_private(repo, [args.manifest.absolute()])
         manifest = validate_manifest(repo, read_json(args.manifest))
     else:
@@ -557,8 +665,8 @@ def _main(argv=None):
                 transport=SSEChatTransport()) as execution:
             return await run_scoped_study(repo, args.run_id, execution, manifest, resume=args.resume,
                                           recovery_descriptor=recovery_descriptor,performance_descriptor=performance_descriptor)
-    asyncio.run(run())
-    return 0
+    _, summary = asyncio.run(run())
+    return 2 if args.from_run and summary["status"] != "complete" else 0
 
 
 def main(argv=None):
