@@ -270,57 +270,22 @@ extra mapping entirely.
 
 </details>
 
-### 2. Install software once
-
-Use Linux/macOS/WSL2, Git, Python 3.11+, a working [uv installation](https://docs.astral.sh/uv/getting-started/installation/),
-Chrome/Chromium and LibreOffice. On Ubuntu, install the system tools first:
-
-```bash
-sudo apt-get update
-sudo apt-get install git curl chromium-browser libreoffice-writer libreoffice-impress
-curl -LsSf https://astral.sh/uv/install.sh | sh
-# Follow the installer's PATH instructions, then:
-uv --version
-./setup.sh
-./setup.sh --check
-```
-
-`setup.sh` runs `uv sync --locked` with test/toolkit/harness/dashboard extras. It
-clones `../command_line_scoring` on `openai-compatible-endpoints` at tested
-revision `be82e05` if absent; GitLab access is required. An existing toolkit is
-left unchanged: use its recorded revision when reproducing a historical run.
-It does not install system packages, change keys, copy datasets or call models.
-`--check` checks the installed software without downloads.
-
-If Snap-installed `uv` or Chromium fails on your host, fix that system
-installation first; use the [Windows/Docker guide](docs/WINDOWS_DOCKER.md) for the
-container alternative. GPU RAG preparation additionally needs Docker Engine,
-NVIDIA Container Toolkit and a CUDA-capable GPU. The wrappers report missing
-prerequisites; they do not run privileged installers automatically.
-
-### 3. Configure your credentials
-
-Create a private `.env` in the checkout root and set your own authorized key:
-
-```dotenv
-SWISSAI_RESEARCH_API_KEY=YOUR_OWN_KEY
-# Additional independent keys, only if your command/profile needs them:
-# SWISSAI_RESEARCH_API_KEY2=YOUR_SECOND_KEY
-# SWISSAI_RESEARCH_API_KEY3=YOUR_THIRD_KEY
-```
-
-```bash
-chmod 600 .env
-```
-
-An exported shell key overrides `.env`; unset an old value first. The wrappers
-never source `.env` as shell code or print keys. `data/`, `.env` and `results/`
-are ignored by Git.
-
 ### Run the whole flow with one command
 
-After software, data and credentials are set up, this starts a **new single-paper
-end-to-end run**:
+After placing the dataset, complete software and credential setup in steps 2–3
+below before running either command. Both start the same **new single-paper
+end-to-end run**; choose the version appropriate to your image setup.
+
+**Build the GPU image first, then run the full flow:**
+
+```bash
+./run_pipeline.sh all \
+  --run-id accounting-flow-001 \
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json \
+  --paper 1 --models apertus-v1.5-70b
+```
+
+**Reuse an existing GPU image without building:**
 
 ```bash
 ./run_pipeline.sh all --skip-build \
@@ -368,6 +333,53 @@ Completed stages are hash-checked and skipped. An incomplete child resumes with
 its original ID and finite allowances; interrupted starts are never reset.
 Changed source/options or exhausted allowances still stop honestly. The four
 individual scripts remain available for running stages separately below.
+
+### 2. Install software once
+
+Use Linux/macOS/WSL2, Git, Python 3.11+, a working [uv installation](https://docs.astral.sh/uv/getting-started/installation/),
+Chrome/Chromium and LibreOffice. On Ubuntu, install the system tools first:
+
+```bash
+sudo apt-get update
+sudo apt-get install git curl chromium-browser libreoffice-writer libreoffice-impress
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Follow the installer's PATH instructions, then:
+uv --version
+./setup.sh
+./setup.sh --check
+```
+
+`setup.sh` runs `uv sync --locked` with test/toolkit/harness/dashboard extras. It
+clones `../command_line_scoring` on `openai-compatible-endpoints` at tested
+revision `be82e05` if absent; GitLab access is required. An existing toolkit is
+left unchanged: use its recorded revision when reproducing a historical run.
+It does not install system packages, change keys, copy datasets or call models.
+`--check` checks the installed software without downloads.
+
+If Snap-installed `uv` or Chromium fails on your host, fix that system
+installation first; use the [Windows/Docker guide](docs/WINDOWS_DOCKER.md) for the
+container alternative. GPU RAG preparation additionally needs Docker Engine,
+NVIDIA Container Toolkit and a CUDA-capable GPU. The wrappers report missing
+prerequisites; they do not run privileged installers automatically.
+
+### 3. Configure your credentials
+
+Create a private `.env` in the checkout root and set your own authorized key:
+
+```dotenv
+SWISSAI_RESEARCH_API_KEY=YOUR_OWN_KEY
+# Additional independent keys, only if your command/profile needs them:
+# SWISSAI_RESEARCH_API_KEY2=YOUR_SECOND_KEY
+# SWISSAI_RESEARCH_API_KEY3=YOUR_THIRD_KEY
+```
+
+```bash
+chmod 600 .env
+```
+
+An exported shell key overrides `.env`; unset an old value first. The wrappers
+never source `.env` as shell code or print keys. `data/`, `.env` and `results/`
+are ignored by Git.
 
 ### 4. Run the baseline
 
