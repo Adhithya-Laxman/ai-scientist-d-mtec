@@ -406,11 +406,12 @@ To resume the stopped run above while retaining saved progress:
 Use `--resume` only after the first launch, with the same arguments and code.
 Saved calls and consumed attempts are retained. This command includes selected-policy
 exam evaluation; it does not queue the separate fixed-tool harness comparison.
-An interrupted in-flight call can remain spent without a saved response. The
-current course controller stops if that native call reports `retry_budget_exhausted`;
-`--resume` does not grant fresh attempts or guarantee recovery of every interrupted
-stage. Preserve the run and diagnose that failure rather than deleting checkpoints
-or changing IDs to bypass its allowance.
+An interrupted in-flight call remains spent without a saved response. The
+controller advances past `retry_budget_exhausted` to the next remaining attempt
+within that role's original finite allowance; it never replays the interrupted
+request. Exhausting every role attempt still fails. Source identities remain
+pinned: a run started before a code fix needs a verified compatible continuation,
+not edited checkpoints or reset budgets.
 
 `--paper 1` selects the first paper inside that baseline run. The command generates
 separate coaching and selection practice sets from the course name, freezes the

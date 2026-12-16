@@ -221,7 +221,7 @@ async def bounded_json_call(pipeline, source, paper, model, name, prompt, valida
         if record['status'] != 'success':
             feedback = record['error_category'] or record['status']
             if feedback not in {'http_429', 'http_499', 'http_500', 'http_502', 'http_503', 'http_504',
-                                'transport_error', 'http_408', 'http_425'}:
+                                'transport_error', 'http_408', 'http_425', 'retry_budget_exhausted'}:
                 raise PipelineError(name + ' request failed: ' + feedback)
             continue
         try:
