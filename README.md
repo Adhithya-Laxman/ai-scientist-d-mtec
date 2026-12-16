@@ -160,51 +160,86 @@ ai-scientist-d-mtec/
     ├── organized/
     │   ├── questions/
     │   │   └── Accounting for Managers/
-    │   │       ├── exam01.pdf
-    │   │       └── exam02.pdf
+    │   │       ├── exam01.pdf                 # example filename: replace it
+    │   │       └── exam02.pdf                 # example filename: replace it
     │   ├── solutions/
     │   │   └── Accounting for Managers/
-    │   │       ├── exam01-solutions.pdf
-    │   │       └── exam02-solutions.pdf
-    │   ├── rubrics/                 # optional supplied rubrics
-    │   │   └── Accounting for Managers/
-    │   │       └── exam01-rubric.pdf
-    │   └── context/                 # required for course RAG
+    │   │       ├── exam01-solutions.pdf       # example filename: replace it
+    │   │       └── exam02-solutions.pdf       # example filename: replace it
+    │   ├── rubrics/                          # optional; do not assume a course rubric exists
+    │   ├── needs_review/                     # not released solver/reference inputs
+    │   └── context/
     │       └── Accounting for Managers/
-    │           └── lecture-notes.pdf
-    └── papers.json                  # optional numbered-paper mapping below
+    │           └── lecture-notes.pdf         # example filename: replace it
+    ├── pipeline/
+    │   └── hardcoded/
+    │       └── tree-605b7493.json             # actual private paired-paper list
+    └── rag/                                  # generated RAG/request caches
 ```
 
-These filenames are examples, not supplied data. The first subfolder beneath
+The directory names and paper-list filename above match the Desktop dataset
+copy. Exact PDF filenames are deliberately illustrative: replace them with your
+actual filenames; do not expect `exam01.pdf` to exist. The rubric directory has
+no supplied Accounting course rubric in this copy. Only include `--rubric` when
+you actually have that file. Other courses use their existing directory spelling,
+including `Market and games/` (lowercase `games`). The first subfolder beneath
 `questions/` determines the course; its name must match the folder beneath
 `context/`. A PDF directly under `questions/` gets course `unassigned`, so it
 cannot retrieve from `context/Accounting for Managers/`. Keep exam solutions and
 rubrics outside `context/`; do not index them as solver resources.
 
-**An organized folder is sufficient to start a new baseline with explicit paths:**
-no old manifest, cached results or private hardcoded paper list is needed.
+**For the supplied paper list, preview by number without guessing exam names:**
 
 ```bash
-# Preview only; no model calls
+# Run after software setup. This is a preview; no model calls.
 ./run_pipeline.sh baseline --run-id accounting-001 \
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json --paper 1 --models all
+```
+
+If you received **only** `organized/`, the paper list is a separate prerequisite
+for numbered selection. You can instead supply explicit paths with `--question`
+and `--solution`; replace the example PDF names below before running:
+
+```bash
+./run_pipeline.sh baseline --run-id explicit-001 \
   --question "data/organized/questions/Accounting for Managers/exam01.pdf" \
   --solution "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf" --models all
 ```
 
-Run that command **after setup**. Add `--rubric "data/organized/rubrics/Accounting for Managers/exam01-rubric.pdf"`
-if supplied. The live version is shown in step 4.
+Explicit paths need no old manifest or cached results. Numbered selection and
+the exact input-list schema are explained below.
 
 <details>
 <summary>Optional: select several papers by number</summary>
 
-Create an ignored `data/papers.json` containing your explicit pairs:
+**Using the supplied dataset:** its existing paired-paper list is
+`data/pipeline/hardcoded/tree-605b7493.json`. If that file was supplied/copied into
+your checkout, preview entries 1 and 2 with this exact filename:
+
+```bash
+./run_pipeline.sh baseline --run-id batch-001 \
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json --papers 1 2 --models all
+```
+
+The file must actually exist locally. Git does not include this private mapping,
+and copying `organized/` alone does not create it. The command above previews
+selection only; it makes no model calls.
+
+**If the mapping was not supplied:** create `data/pipeline/hardcoded/` and save
+your explicit pairs as `data/pipeline/hardcoded/tree-605b7493.json`, using the
+schema below. Do not overwrite a supplied list or a frozen run's selection.
+This file is **not generated automatically** by copying `organized/` or by the
+baseline command. The example PDF filenames below must be replaced.
+
+```bash
+mkdir -p data/pipeline/hardcoded
+```
 
 ```json
 [
   {
     "questions": "data/organized/questions/Accounting for Managers/exam01.pdf",
-    "solutions": "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf",
-    "rubrics": "data/organized/rubrics/Accounting for Managers/exam01-rubric.pdf"
+    "solutions": "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf"
   },
   {
     "questions": "data/organized/questions/Accounting for Managers/exam02.pdf",
@@ -213,24 +248,21 @@ Create an ignored `data/papers.json` containing your explicit pairs:
 ]
 ```
 
-`questions` and `solutions` are required; `rubrics` is optional. Paths are relative
-to this checkout. Entry order defines `--paper 1`, `--paper 2`, etc. Use:
+`questions` and `solutions` are required. Add `rubrics` only when a supplied
+rubric file exists, using its actual relative path. All paths are relative to
+this checkout. Entry order defines `--paper 1`, `--paper 2`, etc. After saving
+that file, use:
 
 ```bash
 ./run_pipeline.sh baseline --run-id batch-001 \
-  --papers-file data/papers.json --papers 1 2 --models all
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json --papers 1 2 --models all
 ```
 
-The older default `data/pipeline/hardcoded/tree-605b7493.json` is a private
-paired-paper mapping with this same structure; it is not distributed by Git.
-If using the old `--paper 1` examples without `--papers-file`, copy that file
-from the supplied dataset first:
-
-```bash
-SOURCE_DATA=/absolute/path/to/supplied/data
-mkdir -p data/pipeline/hardcoded
-cp -n "$SOURCE_DATA/pipeline/hardcoded/tree-605b7493.json" data/pipeline/hardcoded/
-```
+The actual input filename is `data/pipeline/hardcoded/tree-605b7493.json`.
+The CLI does not supply a second file named `papers.json` or `manifest.json` at
+`data/` root. Once selection succeeds, it creates a **different output** at
+`data/pipeline/paper_sets/<run-id>/papers.json` plus `selection.json`; these are
+saved run artifacts, not the initial paired-paper list.
 
 Do not rename input files without updating their list. Explicit paths avoid this
 extra mapping entirely.
@@ -291,8 +323,7 @@ pipeline by adding `--run`:
 
 ```bash
 ./run_pipeline.sh baseline --run-id accounting-001 \
-  --question "data/organized/questions/Accounting for Managers/exam01.pdf" \
-  --solution "data/organized/solutions/Accounting for Managers/exam01-solutions.pdf" --models all --run
+  --papers-file data/pipeline/hardcoded/tree-605b7493.json --paper 1 --models all --run
 ```
 
 To resume, repeat the **same command** with `--resume`. Keep the source, models,
@@ -330,10 +361,12 @@ Progress: `data/rag/library_runs/rag-library-001/{status.json,progress.log}`.
 A failed item remains failed; a completed process alone is not full coverage.
 
 **Reuse the submitted bundle instead:** start in a fresh checkout with its
-matching source revision, installed dependencies and the private bundle:
+matching source revision and installed dependencies. Place the delivered
+`organized-data-content-harness.zip` under the ignored `results/handoffs/`
+directory first; the archive is not included in Git or in `organized/`:
 
 ```bash
-./prepare_rag.sh reuse --archive /absolute/path/to/submitted-bundle.zip
+./prepare_rag.sh reuse --archive results/handoffs/organized-data-content-harness.zip
 ```
 
 This wraps `scripts/transfer_harness_snapshot.py restore`. It restores verified
@@ -389,10 +422,15 @@ the supplied study manifest and matching snapshot/source revision; see
 This historical controller enforces a fixed course/paper roster; it is not a
 generic single-paper trainer. Do not fabricate a manifest to bypass that scope.
 
+The organized-folder delivery does **not** contain an approved coaching study
+manifest. There is no default `data/study.json` to run. First obtain the approved
+manifest and matching source-mapping artifacts from the study handoff. Then pass
+the manifest's **actual relative path** with `--manifest` and choose a new
+`--run-id`. To continue that study, repeat those same arguments with `--resume`.
+Until those prerequisites are supplied, inspect the available interface with:
+
 ```bash
-./run_coaching.sh --manifest data/study.json --run-id coached-study-001
-# Continue interrupted coaching OR exam work under the same frozen study:
-./run_coaching.sh --manifest data/study.json --run-id coached-study-001 --resume
+./run_coaching.sh --help
 ```
 
 The wrapper invokes `optimizer_course_command`: it coaches on development
@@ -501,9 +539,11 @@ get a `-c3` suffix. It adds:
 C3 and non-C3 runs cannot be mixed in one resume or recovery chain. Details:
 [docs/HARNESS_C3.md](docs/HARNESS_C3.md).
 
-**GPU-free runner (normal team path).** It uses the restored, frozen RAG vectors
-and stops before solving if any cache is missing. Run the preflight first. It
-makes no model calls.
+**GPU-free runner (restored handoff only).** These commands require the actual
+`results/diagnostics/team-handoff-plan.json` from a matching private handoff. That
+file is not generated by copying `organized/`. For an organized-only start, use
+the setup steps above instead. This runner uses restored, frozen RAG vectors and
+stops before solving if any cache is missing. Preflight makes no model calls.
 
 ```bash
 # Macroeconomics (paper 13)
@@ -560,12 +600,12 @@ A bounded search over harness policies, run per course:
 Exam grades never feed back into the search.
 
 ```bash
-.venv/bin/python -m ai_scientist_harness.optimizer_course_command \
-  --repo "$PWD" --manifest <manifest.json> --run-id <study-id>
-# continue after interruption:
-.venv/bin/python -m ai_scientist_harness.optimizer_course_command \
-  --repo "$PWD" --run-id <study-id> --resume
+./run_coaching.sh --help
 ```
+
+Use the actual relative path of the approved manifest described in setup step 7;
+no generic manifest filename is assumed. Resume that same scoped study with
+unchanged arguments plus `--resume`.
 
 Selection and later evaluation are kept apart:
 
